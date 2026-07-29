@@ -340,14 +340,18 @@ async function loadScenarios() {
 }
 
 async function runScenario(id, el) {
-  const today = '{{ today }}';
+  // Target whatever date is set in the "Plan Date" field above (attendance roster),
+  // not the page's load-time date — scenarios must affect the date the user is actually
+  // working with (e.g. the date they're about to generate/regenerate a plan for), or
+  // they'll silently have zero visible effect.
+  const planDate = document.getElementById('roster-date').value || '{{ today }}';
   const nameEl = el.querySelector('.scenario-name');
   const origName = nameEl.textContent;
   el.classList.add('running');
   nameEl.innerHTML = '<span class="spinner"></span> ' + origName;
   try {
     const r = await fetch(`/api/v1/sandhar/simulation/scenario/${id}`, {
-      method: 'POST', headers: H, body: JSON.stringify({plan_date: today}),
+      method: 'POST', headers: H, body: JSON.stringify({plan_date: planDate}),
     });
     const d = await r.json();
     el.classList.remove('running');

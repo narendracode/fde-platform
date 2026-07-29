@@ -1,14 +1,15 @@
 """Sandhar simulation control endpoints (demo mode only)."""
+
 from __future__ import annotations
 
-import uuid
 import random
-from datetime import date, datetime, timezone, timedelta
+import uuid
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from pydantic import BaseModel
-from sqlalchemy import select, text, and_
+from sqlalchemy import and_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
@@ -16,7 +17,6 @@ from fde_agent.db.models import (
     SandharAlert,
     SandharAttendance,
     SandharCustomer,
-    SandharDailyKpi,
     SandharEmployee,
     SandharEmployeeSkill,
     SandharLine,
@@ -27,11 +27,8 @@ from fde_agent.db.models import (
     SandharPlanHeader,
     SandharProduct,
     SandharProductionActual,
-    SandharQualityHold,
-    SandharResourceAllocation,
     SandharShift,
     SandharWorkOrder,
-    SandharWorkOrderOperation,
 )
 from fde_agent.db.session import get_session
 
@@ -40,9 +37,27 @@ router = APIRouter(prefix="/api/v1/sandhar", tags=["sandhar"])
 # ── Seed data constants ────────────────────────────────────────────────────────
 
 _SHIFTS = [
-    {"shift_code": "A", "shift_name": "Morning Shift", "start_time": "06:00", "end_time": "14:00", "working_hours": 8.0},
-    {"shift_code": "B", "shift_name": "Afternoon Shift", "start_time": "14:00", "end_time": "22:00", "working_hours": 8.0},
-    {"shift_code": "C", "shift_name": "Night Shift", "start_time": "22:00", "end_time": "06:00", "working_hours": 8.0},
+    {
+        "shift_code": "A",
+        "shift_name": "Morning Shift",
+        "start_time": "06:00",
+        "end_time": "14:00",
+        "working_hours": 8.0,
+    },
+    {
+        "shift_code": "B",
+        "shift_name": "Afternoon Shift",
+        "start_time": "14:00",
+        "end_time": "22:00",
+        "working_hours": 8.0,
+    },
+    {
+        "shift_code": "C",
+        "shift_name": "Night Shift",
+        "start_time": "22:00",
+        "end_time": "06:00",
+        "working_hours": 8.0,
+    },
 ]
 
 _CUSTOMERS = [
@@ -76,34 +91,68 @@ _MACHINES_BY_LINE = {
 
 _PRODUCTS_BY_LINE = {
     "L001": [
-        {"product_code": "PROD-X", "product_name": "Mirror Bracket Assembly", "customer_code": "CUST-OEM-A", "standard_cycle_time": 2.5, "standard_manpower": 20},
-        {"product_code": "PROD-A", "product_name": "Wiper Arm Set", "customer_code": "CUST-OEM-A", "standard_cycle_time": 2.0, "standard_manpower": 18},
+        {
+            "product_code": "PROD-X",
+            "product_name": "Mirror Bracket Assembly",
+            "customer_code": "CUST-OEM-A",
+            "standard_cycle_time": 2.5,
+            "standard_manpower": 20,
+        },
+        {
+            "product_code": "PROD-A",
+            "product_name": "Wiper Arm Set",
+            "customer_code": "CUST-OEM-A",
+            "standard_cycle_time": 2.0,
+            "standard_manpower": 18,
+        },
     ],
     "L002": [
-        {"product_code": "PROD-Z", "product_name": "Indicator Housing", "customer_code": "CUST-OEM-C", "standard_cycle_time": 1.8, "standard_manpower": 12},
-        {"product_code": "PROD-B", "product_name": "Clutch Cable Set", "customer_code": "CUST-OEM-D", "standard_cycle_time": 4.0, "standard_manpower": 10},
+        {
+            "product_code": "PROD-Z",
+            "product_name": "Indicator Housing",
+            "customer_code": "CUST-OEM-C",
+            "standard_cycle_time": 1.8,
+            "standard_manpower": 12,
+        },
+        {
+            "product_code": "PROD-B",
+            "product_name": "Clutch Cable Set",
+            "customer_code": "CUST-OEM-D",
+            "standard_cycle_time": 4.0,
+            "standard_manpower": 10,
+        },
     ],
     "L003": [
-        {"product_code": "PROD-Y", "product_name": "Door Handle Assembly", "customer_code": "CUST-OEM-B", "standard_cycle_time": 3.0, "standard_manpower": 15},
+        {
+            "product_code": "PROD-Y",
+            "product_name": "Door Handle Assembly",
+            "customer_code": "CUST-OEM-B",
+            "standard_cycle_time": 3.0,
+            "standard_manpower": 15,
+        },
     ],
 }
 
 
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
 
+
 class AttendanceInjectionRequest(BaseModel):
     plan_date: str
     absent_employee_ids: list[str] = []  # UUIDs of employees to mark absent; all others → present
 
 
+class ScenarioRequest(BaseModel):
+    plan_date: str | None = None  # target date for the scenario; defaults to real today if omitted
+
+
 # ── Seed helper ────────────────────────────────────────────────────────────────
+
 
 async def _seed_master_data(session: AsyncSession) -> dict[str, Any]:
     """Seed all master data. Idempotent — returns 'already seeded' if data exists."""
     # Check if already seeded
-    existing = await session.execute(
-        select(SandharShift).where(SandharShift.shift_code == "A")
-    )
+    existing = await session.execute(select(SandharShift).where(SandharShift.shift_code == "A"))
     if existing.scalar_one_or_none():
         return {"status": "already seeded"}
 
@@ -182,7 +231,14 @@ async def _seed_master_data(session: AsyncSession) -> dict[str, Any]:
     # Shift A: 18 operators + 2 supervisors → L001
     # Shift B: 18 operators + 2 supervisors → L002
     # Shift C: 12 operators + 2 supervisors → L003
-    employee_map: dict[str, list[uuid.UUID]] = {"A_ops": [], "A_sups": [], "B_ops": [], "B_sups": [], "C_ops": [], "C_sups": []}
+    employee_map: dict[str, list[uuid.UUID]] = {
+        "A_ops": [],
+        "A_sups": [],
+        "B_ops": [],
+        "B_sups": [],
+        "C_ops": [],
+        "C_sups": [],
+    }
     emp_counter = 1
 
     def _make_emp(shift: str, role: str, idx: int) -> SandharEmployee:
@@ -252,52 +308,86 @@ async def _seed_master_data(session: AsyncSession) -> dict[str, Any]:
 
     # Shift A operators → primary L001, first 5 also cross-skilled to L002
     for i, emp_id in enumerate(employee_map["A_ops"]):
-        session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l001_id, skill_level=2, active_flag=True))
+        session.add(
+            SandharEmployeeSkill(
+                employee_id=emp_id, line_id=l001_id, skill_level=2, active_flag=True
+            )
+        )
         skill_count += 1
         if i < 5:
-            session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l002_id, skill_level=1, active_flag=True))
+            session.add(
+                SandharEmployeeSkill(
+                    employee_id=emp_id, line_id=l002_id, skill_level=1, active_flag=True
+                )
+            )
             skill_count += 1
 
     # Shift A supervisors → L001 level 3
     for emp_id in employee_map["A_sups"]:
-        session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l001_id, skill_level=3, active_flag=True))
+        session.add(
+            SandharEmployeeSkill(
+                employee_id=emp_id, line_id=l001_id, skill_level=3, active_flag=True
+            )
+        )
         skill_count += 1
 
     # Shift B operators → primary L002, first 5 also cross-skilled to L001
     for i, emp_id in enumerate(employee_map["B_ops"]):
-        session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l002_id, skill_level=2, active_flag=True))
+        session.add(
+            SandharEmployeeSkill(
+                employee_id=emp_id, line_id=l002_id, skill_level=2, active_flag=True
+            )
+        )
         skill_count += 1
         if i < 5:
-            session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l001_id, skill_level=1, active_flag=True))
+            session.add(
+                SandharEmployeeSkill(
+                    employee_id=emp_id, line_id=l001_id, skill_level=1, active_flag=True
+                )
+            )
             skill_count += 1
 
     # Shift B supervisors → L002 level 3
     for emp_id in employee_map["B_sups"]:
-        session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l002_id, skill_level=3, active_flag=True))
+        session.add(
+            SandharEmployeeSkill(
+                employee_id=emp_id, line_id=l002_id, skill_level=3, active_flag=True
+            )
+        )
         skill_count += 1
 
     # Shift C operators → primary L003
     for emp_id in employee_map["C_ops"]:
-        session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l003_id, skill_level=2, active_flag=True))
+        session.add(
+            SandharEmployeeSkill(
+                employee_id=emp_id, line_id=l003_id, skill_level=2, active_flag=True
+            )
+        )
         skill_count += 1
 
     # Shift C supervisors → L003 level 3
     for emp_id in employee_map["C_sups"]:
-        session.add(SandharEmployeeSkill(employee_id=emp_id, line_id=l003_id, skill_level=3, active_flag=True))
+        session.add(
+            SandharEmployeeSkill(
+                employee_id=emp_id, line_id=l003_id, skill_level=3, active_flag=True
+            )
+        )
         skill_count += 1
 
     counts["skills"] = skill_count
 
     # 8. Seed all machines as 'running'
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     for machine_code, machine_id in machine_map.items():
-        session.add(SandharMachineStatus(
-            machine_id=machine_id,
-            status_datetime=now,
-            machine_status="running",
-            reason="Initial seeding",
-            reported_by="system",
-        ))
+        session.add(
+            SandharMachineStatus(
+                machine_id=machine_id,
+                status_datetime=now,
+                machine_status="running",
+                reason="Initial seeding",
+                reported_by="system",
+            )
+        )
     counts["machine_statuses"] = len(machine_map)
 
     # 9. Create 20 open work orders spread across products
@@ -310,15 +400,17 @@ async def _seed_master_data(session: AsyncSession) -> dict[str, Any]:
         prod_id = product_ids[i % len(product_ids)]
         cust_id = customer_ids[i % len(customer_ids)]
         due = today + timedelta(days=random.randint(2, 14))
-        session.add(SandharWorkOrder(
-            wo_number=f"WO-SEED-{i:04d}",
-            product_id=prod_id,
-            customer_id=cust_id,
-            order_qty=random.randint(200, 1000),
-            due_date=due,
-            priority=priorities[i % len(priorities)],
-            status="open",
-        ))
+        session.add(
+            SandharWorkOrder(
+                wo_number=f"WO-SEED-{i:04d}",
+                product_id=prod_id,
+                customer_id=cust_id,
+                order_qty=random.randint(200, 1000),
+                due_date=due,
+                priority=priorities[i % len(priorities)],
+                status="open",
+            )
+        )
         wo_count += 1
     await session.flush()
     counts["work_orders"] = wo_count
@@ -329,6 +421,7 @@ async def _seed_master_data(session: AsyncSession) -> dict[str, Any]:
 
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
+
 
 @router.post("/simulation/seed")
 async def seed_data(
@@ -386,6 +479,7 @@ async def attendance_roster(
     status=null means no attendance record has been saved yet for that date.
     """
     from datetime import date as _date
+
     try:
         att_date = _date.fromisoformat(date)
     except ValueError:
@@ -411,14 +505,16 @@ async def attendance_roster(
         if shift not in shifts:
             continue
         status = att_map.get(emp.id)
-        shifts[shift].append({
-            "id": str(emp.id),
-            "employee_code": emp.employee_code,
-            "name": emp.name,
-            "designation": emp.designation,
-            "grade": emp.grade,
-            "status": status,
-        })
+        shifts[shift].append(
+            {
+                "id": str(emp.id),
+                "employee_code": emp.employee_code,
+                "name": emp.name,
+                "designation": emp.designation,
+                "grade": emp.grade,
+                "status": status,
+            }
+        )
         key = status if status in ("present", "absent") else "unset"
         summary[shift][key] += 1
 
@@ -469,13 +565,15 @@ async def inject_attendance(
     absent_count = 0
     for emp in employees:
         status = "absent" if emp.id in absent_ids else "present"
-        session.add(SandharAttendance(
-            employee_id=emp.id,
-            attendance_date=att_date,
-            shift_code=emp.shift_group,  # always from roster, never an input
-            status=status,
-            is_manual_override=False,
-        ))
+        session.add(
+            SandharAttendance(
+                employee_id=emp.id,
+                attendance_date=att_date,
+                shift_code=emp.shift_group,  # always from roster, never an input
+                status=status,
+                is_manual_override=False,
+            )
+        )
         if status == "present":
             present_count += 1
         else:
@@ -499,42 +597,42 @@ async def list_scenarios(
         {
             "id": "s1-normal",
             "name": "Normal Day",
-            "description": "Create 3 work orders and seed full attendance for all shifts. All machines running.",
+            "description": "Create 3 work orders and seed full attendance for all shifts on the Plan Date above. All machines running.",
         },
         {
             "id": "s2-absenteeism",
             "name": "High Absenteeism (Shift A)",
-            "description": "Mark first 4 Shift A employees absent for today (~20%). Deterministic — same 4 employees every run.",
+            "description": "Mark first 4 Shift A employees absent for the Plan Date above (~20%). Deterministic — same 4 employees every run.",
         },
         {
             "id": "s3-breakdown",
             "name": "Machine Breakdown",
-            "description": "Simulate hydraulic press (M005) breakdown on L003.",
+            "description": "Simulate hydraulic press (M005) breakdown on L003 (current status, not date-scoped).",
         },
         {
             "id": "s4-material-shortage",
             "name": "Material Shortage",
-            "description": "Create material shortfall for PROD-Y (Door Handle Assembly).",
+            "description": "Create material shortfall for PROD-Y (Door Handle Assembly) on the Plan Date above.",
         },
         {
             "id": "s5-priority-conflict",
             "name": "Priority Conflict",
-            "description": "Create two competing high-priority work orders for L001 due today.",
+            "description": "Create two competing high-priority work orders for L001 due on the Plan Date above.",
         },
         {
             "id": "s6-skill-gap",
             "name": "Skill Gap on L003",
-            "description": "Deactivate all L003 operator skills, simulating a certification gap.",
+            "description": "Deactivate all L003 operator skills, simulating a certification gap (current state, not date-scoped).",
         },
         {
             "id": "s7-underachievement",
             "name": "Underachievement",
-            "description": "Submit actuals at 65% of planned qty for L003 (triggers alert).",
+            "description": "Submit actuals at 65% of planned qty for L003's plan on the Plan Date above (triggers alert). Requires a plan for that date to already exist.",
         },
         {
             "id": "s8-full-day",
             "name": "Full Day Simulation",
-            "description": "Seed 5 work orders and attendance for all shifts.",
+            "description": "Seed 5 work orders and attendance for all shifts on the Plan Date above.",
         },
     ]
 
@@ -542,13 +640,26 @@ async def list_scenarios(
 @router.post("/simulation/scenario/{scenario_id}")
 async def run_scenario(
     scenario_id: str = Path(...),
+    req: ScenarioRequest | None = None,
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    """Execute a named simulation scenario."""
-    today = date.today()
+    """Execute a named simulation scenario against `req.plan_date` (defaults to real today).
+
+    Every scenario that writes attendance, work orders, or material/constraint data does
+    so against this date — it must match whatever plan_date the rest of the app (deals,
+    plan generation, floor view) is actually working with, or the scenario will have no
+    visible effect on anything the user is looking at.
+    """
+    if req and req.plan_date:
+        try:
+            today = date.fromisoformat(req.plan_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid plan_date format, use YYYY-MM-DD")
+    else:
+        today = date.today()
     tomorrow = today + timedelta(days=1)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     # ── s1-normal ──────────────────────────────────────────────────────────────
     if scenario_id == "s1-normal":
@@ -558,7 +669,7 @@ async def run_scenario(
 
         wo_created = 0
         for i, product in enumerate(products):
-            wo_num = f"WO-S1-{today.isoformat()}-{i+1:03d}"
+            wo_num = f"WO-S1-{today.isoformat()}-{i + 1:03d}"
             existing = await session.execute(
                 select(SandharWorkOrder).where(SandharWorkOrder.wo_number == wo_num)
             )
@@ -585,35 +696,44 @@ async def run_scenario(
             select(SandharEmployee).where(SandharEmployee.status == "active")
         )
         for emp in all_emp_result.scalars().all():
-            session.add(SandharAttendance(
-                employee_id=emp.id,
-                attendance_date=today,
-                shift_code=emp.shift_group or "A",
-                status="present",
-                is_manual_override=False,
-            ))
+            session.add(
+                SandharAttendance(
+                    employee_id=emp.id,
+                    attendance_date=today,
+                    shift_code=emp.shift_group or "A",
+                    status="present",
+                    is_manual_override=False,
+                )
+            )
 
         # Set all machines running
         machine_result = await session.execute(select(SandharMachine))
         machines = machine_result.scalars().all()
         for machine in machines:
-            session.add(SandharMachineStatus(
-                machine_id=machine.id,
-                status_datetime=now,
-                machine_status="running",
-                reported_by="scenario-s1",
-            ))
+            session.add(
+                SandharMachineStatus(
+                    machine_id=machine.id,
+                    status_datetime=now,
+                    machine_status="running",
+                    reported_by="scenario-s1",
+                )
+            )
 
         await session.commit()
-        return {"scenario": "s1-normal", "work_orders_created": wo_created, "shifts_seeded": 3}
+        return {
+            "scenario": "s1-normal",
+            "plan_date": today.isoformat(),
+            "work_orders_created": wo_created,
+            "shifts_seeded": 3,
+        }
 
     # ── s2-absenteeism ─────────────────────────────────────────────────────────
     elif scenario_id == "s2-absenteeism":
         # Load Shift A employees sorted by code so absent set is deterministic
         shift_a_result = await session.execute(
-            select(SandharEmployee).where(
-                and_(SandharEmployee.shift_group == "A", SandharEmployee.status == "active")
-            ).order_by(SandharEmployee.employee_code)
+            select(SandharEmployee)
+            .where(and_(SandharEmployee.shift_group == "A", SandharEmployee.status == "active"))
+            .order_by(SandharEmployee.employee_code)
         )
         shift_a_employees = shift_a_result.scalars().all()
         # Mark first 4 of Shift A absent (~20% of 20)
@@ -632,13 +752,15 @@ async def run_scenario(
         absent_count = 0
         for emp in all_emp_result.scalars().all():
             status = "absent" if emp.id in absent_set else "present"
-            session.add(SandharAttendance(
-                employee_id=emp.id,
-                attendance_date=today,
-                shift_code=emp.shift_group or "A",
-                status=status,
-                is_manual_override=False,
-            ))
+            session.add(
+                SandharAttendance(
+                    employee_id=emp.id,
+                    attendance_date=today,
+                    shift_code=emp.shift_group or "A",
+                    status=status,
+                    is_manual_override=False,
+                )
+            )
             if status == "present":
                 present_count += 1
             else:
@@ -647,6 +769,7 @@ async def run_scenario(
         await session.commit()
         return {
             "scenario": "s2-absenteeism",
+            "plan_date": today.isoformat(),
             "total": len(shift_a_employees),
             "present": present_count,
             "absent": absent_count,
@@ -660,7 +783,9 @@ async def run_scenario(
         )
         m005 = m005_result.scalar_one_or_none()
         if not m005:
-            raise HTTPException(status_code=404, detail="Machine M005 not found. Run /simulation/seed first.")
+            raise HTTPException(
+                status_code=404, detail="Machine M005 not found. Run /simulation/seed first."
+            )
 
         status_record = SandharMachineStatus(
             machine_id=m005.id,
@@ -672,7 +797,13 @@ async def run_scenario(
         )
         session.add(status_record)
         await session.commit()
-        return {"scenario": "s3-breakdown", "machine": "M005", "status": "breakdown", "reason": "Hydraulic failure"}
+        return {
+            "scenario": "s3-breakdown",
+            "plan_date": today.isoformat(),
+            "machine": "M005",
+            "status": "breakdown",
+            "reason": "Hydraulic failure",
+        }
 
     # ── s4-material-shortage ───────────────────────────────────────────────────
     elif scenario_id == "s4-material-shortage":
@@ -681,7 +812,9 @@ async def run_scenario(
         )
         prod_y = prod_y_result.scalar_one_or_none()
         if not prod_y:
-            raise HTTPException(status_code=404, detail="Product PROD-Y not found. Run /simulation/seed first.")
+            raise HTTPException(
+                status_code=404, detail="Product PROD-Y not found. Run /simulation/seed first."
+            )
 
         # Upsert material availability
         existing_mat = await session.execute(
@@ -710,7 +843,14 @@ async def run_scenario(
             session.add(mat)
 
         await session.commit()
-        return {"scenario": "s4-material-shortage", "product": "PROD-Y", "available": 600, "required": 800, "shortfall": 200}
+        return {
+            "scenario": "s4-material-shortage",
+            "plan_date": today.isoformat(),
+            "product": "PROD-Y",
+            "available": 600,
+            "required": 800,
+            "shortfall": 200,
+        }
 
     # ── s5-priority-conflict ───────────────────────────────────────────────────
     elif scenario_id == "s5-priority-conflict":
@@ -721,13 +861,15 @@ async def run_scenario(
         l001 = l001_result.scalar_one_or_none()
 
         prod_result = await session.execute(
-            select(SandharProduct).where(SandharProduct.line_id == l001.id if l001 else None).limit(2)
+            select(SandharProduct)
+            .where(SandharProduct.line_id == l001.id if l001 else None)
+            .limit(2)
         )
         products = prod_result.scalars().all()
 
         wo_created = 0
         for i, product in enumerate(products[:2]):
-            wo_num = f"WO-S5-HIGH-{today.isoformat()}-{i+1}"
+            wo_num = f"WO-S5-HIGH-{today.isoformat()}-{i + 1}"
             existing = await session.execute(
                 select(SandharWorkOrder).where(SandharWorkOrder.wo_number == wo_num)
             )
@@ -746,7 +888,13 @@ async def run_scenario(
                 wo_created += 1
 
         await session.commit()
-        return {"scenario": "s5-priority-conflict", "work_orders_created": wo_created, "priority": "high", "line": "L001"}
+        return {
+            "scenario": "s5-priority-conflict",
+            "plan_date": today.isoformat(),
+            "work_orders_created": wo_created,
+            "priority": "high",
+            "line": "L001",
+        }
 
     # ── s6-skill-gap ───────────────────────────────────────────────────────────
     elif scenario_id == "s6-skill-gap":
@@ -755,7 +903,9 @@ async def run_scenario(
         )
         l003 = l003_result.scalar_one_or_none()
         if not l003:
-            raise HTTPException(status_code=404, detail="Line L003 not found. Run /simulation/seed first.")
+            raise HTTPException(
+                status_code=404, detail="Line L003 not found. Run /simulation/seed first."
+            )
 
         skills_result = await session.execute(
             select(SandharEmployeeSkill).where(SandharEmployeeSkill.line_id == l003.id)
@@ -765,7 +915,12 @@ async def run_scenario(
             skill.active_flag = False
 
         await session.commit()
-        return {"scenario": "s6-skill-gap", "line": "L003", "skills_deactivated": len(skills)}
+        return {
+            "scenario": "s6-skill-gap",
+            "plan_date": today.isoformat(),
+            "line": "L003",
+            "skills_deactivated": len(skills),
+        }
 
     # ── s7-underachievement ────────────────────────────────────────────────────
     elif scenario_id == "s7-underachievement":
@@ -774,19 +929,31 @@ async def run_scenario(
         )
         l003 = l003_result.scalar_one_or_none()
         if not l003:
-            raise HTTPException(status_code=404, detail="Line L003 not found. Run /simulation/seed first.")
+            raise HTTPException(
+                status_code=404, detail="Line L003 not found. Run /simulation/seed first."
+            )
 
-        # Find any plan detail for L003
+        # Find L003's plan detail for the target date specifically — not just any plan
+        # detail for L003 ever created, which could belong to a completely different date.
         detail_result = await session.execute(
-            select(SandharPlanDetail).where(SandharPlanDetail.line_id == l003.id).limit(1)
+            select(SandharPlanDetail)
+            .join(SandharPlanHeader, SandharPlanDetail.plan_header_id == SandharPlanHeader.id)
+            .where(
+                and_(
+                    SandharPlanDetail.line_id == l003.id,
+                    SandharPlanHeader.plan_date == today,
+                )
+            )
+            .limit(1)
         )
         detail = detail_result.scalar_one_or_none()
 
         if not detail:
             return {
                 "scenario": "s7-underachievement",
+                "plan_date": today.isoformat(),
                 "status": "skipped",
-                "message": "No plan found — generate a plan first",
+                "message": f"No plan found for L003 on {today.isoformat()} — generate a plan for this date first",
             }
 
         planned_qty = detail.planned_qty or 100
@@ -821,6 +988,7 @@ async def run_scenario(
         await session.commit()
         return {
             "scenario": "s7-underachievement",
+            "plan_date": today.isoformat(),
             "plan_detail_id": str(detail.id),
             "planned_qty": planned_qty,
             "produced_qty": produced_qty,
@@ -836,7 +1004,7 @@ async def run_scenario(
 
         wo_created = 0
         for i, product in enumerate(products):
-            wo_num = f"WO-S8-{today.isoformat()}-{i+1:03d}"
+            wo_num = f"WO-S8-{today.isoformat()}-{i + 1:03d}"
             existing = await session.execute(
                 select(SandharWorkOrder).where(SandharWorkOrder.wo_number == wo_num)
             )
@@ -864,18 +1032,21 @@ async def run_scenario(
         )
         total_att = 0
         for emp in all_emp_result.scalars().all():
-            session.add(SandharAttendance(
-                employee_id=emp.id,
-                attendance_date=today,
-                shift_code=emp.shift_group or "A",
-                status="present",
-                is_manual_override=False,
-            ))
+            session.add(
+                SandharAttendance(
+                    employee_id=emp.id,
+                    attendance_date=today,
+                    shift_code=emp.shift_group or "A",
+                    status="present",
+                    is_manual_override=False,
+                )
+            )
             total_att += 1
 
         await session.commit()
         return {
             "scenario": "s8-full-day",
+            "plan_date": today.isoformat(),
             "work_orders_created": wo_created,
             "attendance_records_created": total_att,
             "shifts": ["A", "B", "C"],
