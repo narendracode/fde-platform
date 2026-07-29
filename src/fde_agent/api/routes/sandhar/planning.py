@@ -1,13 +1,14 @@
 """Sandhar production plan endpoints."""
+
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select, and_, desc, delete
+from sqlalchemy import and_, delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
@@ -35,6 +36,7 @@ router = APIRouter(prefix="/api/v1/sandhar", tags=["sandhar"])
 
 # ── Serializers ────────────────────────────────────────────────────────────────
 
+
 def _header_out(h: SandharPlanHeader) -> dict[str, Any]:
     return {
         "id": str(h.id),
@@ -61,7 +63,9 @@ def _detail_out(d: SandharPlanDetail) -> dict[str, Any]:
         "planned_manpower": d.planned_manpower,
         "available_manpower": d.available_manpower,
         "manpower_gap": d.manpower_gap,
-        "supervisor_employee_id": str(d.supervisor_employee_id) if d.supervisor_employee_id else None,
+        "supervisor_employee_id": str(d.supervisor_employee_id)
+        if d.supervisor_employee_id
+        else None,
         "start_time": d.start_time.isoformat() if d.start_time else None,
         "end_time": d.end_time.isoformat() if d.end_time else None,
         "status": d.status,
@@ -108,6 +112,7 @@ def _alert_out(a: SandharAlert) -> dict[str, Any]:
 
 
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
+
 
 class GeneratePlanRequest(BaseModel):
     plan_date: str
@@ -166,6 +171,7 @@ class AddPlanDetailRequest(BaseModel):
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
 
+
 @router.post("/plan/generate")
 async def generate_plan(
     req: GeneratePlanRequest,
@@ -175,12 +181,14 @@ async def generate_plan(
     """Validate data and dispatch a planning agent run."""
     # 1. Check open WOs exist
     wo_result = await session.execute(
-        select(SandharWorkOrder).where(
+        select(SandharWorkOrder)
+        .where(
             and_(
                 SandharWorkOrder.status == "open",
                 SandharWorkOrder.quality_hold == False,
             )
-        ).limit(1)
+        )
+        .limit(1)
     )
     if not wo_result.scalar_one_or_none():
         raise HTTPException(
@@ -195,9 +203,7 @@ async def generate_plan(
         raise HTTPException(status_code=400, detail="Invalid plan_date format, use YYYY-MM-DD")
 
     att_result = await session.execute(
-        select(SandharAttendance).where(
-            SandharAttendance.attendance_date == plan_date
-        ).limit(1)
+        select(SandharAttendance).where(SandharAttendance.attendance_date == plan_date).limit(1)
     )
     if not att_result.scalar_one_or_none():
         raise HTTPException(
@@ -207,27 +213,42 @@ async def generate_plan(
 
     # 3a. Block if an active refinement session exists for any plan on this date
     header_ids_on_date = {
-        str(h) for h in (await session.execute(
-            select(SandharPlanHeader.id).where(SandharPlanHeader.plan_date == plan_date)
-        )).scalars().all()
+        str(h)
+        for h in (
+            await session.execute(
+                select(SandharPlanHeader.id).where(SandharPlanHeader.plan_date == plan_date)
+            )
+        )
+        .scalars()
+        .all()
     }
     if header_ids_on_date:
-        pending_plan_actions = (await session.execute(
-            select(AgentAction)
-            .where(AgentAction.status == "pending_review")
-            .where(AgentAction.agent_name == "sandhar-plan-generator")
-        )).scalars().all()
+        pending_plan_actions = (
+            (
+                await session.execute(
+                    select(AgentAction)
+                    .where(AgentAction.status == "pending_review")
+                    .where(AgentAction.agent_name == "sandhar-plan-generator")
+                )
+            )
+            .scalars()
+            .all()
+        )
         matching_ids = [
-            a.id for a in pending_plan_actions
-            if (a.approval_action or {}).get("url_params", {}).get("plan_header_id") in header_ids_on_date
+            a.id
+            for a in pending_plan_actions
+            if (a.approval_action or {}).get("url_params", {}).get("plan_header_id")
+            in header_ids_on_date
         ]
         if matching_ids:
-            active_refine = (await session.execute(
-                select(AgentRefineSession)
-                .where(AgentRefineSession.action_id.in_(matching_ids))
-                .where(AgentRefineSession.status == "active")
-                .limit(1)
-            )).scalar_one_or_none()
+            active_refine = (
+                await session.execute(
+                    select(AgentRefineSession)
+                    .where(AgentRefineSession.action_id.in_(matching_ids))
+                    .where(AgentRefineSession.status == "active")
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
             if active_refine:
                 raise HTTPException(
                     status_code=422,
@@ -286,13 +307,14 @@ async def generate_plan(
     # 5. Dispatch celery task
     try:
         from fde_agent.queue.tasks import run_agent_task
+
         run_agent_task.delay(
-            str(run.id),
-            "sandhar-planning-supervisor",
-            f"Generate production plan for {req.plan_date}, shifts: {req.shifts}",
-            {"plan_date": req.plan_date, "shifts": req.shifts},
+            run_id=str(run.id),
+            agent_name="sandhar-planning-supervisor",
+            user_message=f"Generate production plan for {req.plan_date}, shifts: {req.shifts}",
+            extra_context={"plan_date": req.plan_date, "shifts": req.shifts},
         )
-    except Exception as e:
+    except Exception:
         # Don't fail if celery is unavailable — run is queued in DB
         pass
 
@@ -318,6 +340,7 @@ async def list_plan_versions(
     """
     try:
         from datetime import date as _date
+
         plan_date = _date.fromisoformat(date)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format, use YYYY-MM-DD")
@@ -489,7 +512,9 @@ async def update_plan_detail(
             new_line = uuid.UUID(req.line_id)
         except ValueError:
             # Try looking up by line_code
-            lc = await session.execute(select(SandharLine).where(SandharLine.line_code == req.line_id))
+            lc = await session.execute(
+                select(SandharLine).where(SandharLine.line_code == req.line_id)
+            )
             line = lc.scalar_one_or_none()
             if not line:
                 raise HTTPException(status_code=404, detail=f"Line '{req.line_id}' not found")
@@ -542,7 +567,9 @@ async def add_plan_detail(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid header_id format")
 
-    header = (await session.execute(select(SandharPlanHeader).where(SandharPlanHeader.id == hid))).scalar_one_or_none()
+    header = (
+        await session.execute(select(SandharPlanHeader).where(SandharPlanHeader.id == hid))
+    ).scalar_one_or_none()
     if not header:
         raise HTTPException(status_code=404, detail="Plan header not found")
 
@@ -562,7 +589,9 @@ async def add_plan_detail(
             raise HTTPException(status_code=404, detail=f"Line '{req.line_id}' not found")
         line_id = line.id
 
-    wo_row = (await session.execute(select(SandharWorkOrder).where(SandharWorkOrder.id == wo_id))).scalar_one_or_none()
+    wo_row = (
+        await session.execute(select(SandharWorkOrder).where(SandharWorkOrder.id == wo_id))
+    ).scalar_one_or_none()
     product_id = wo_row.product_id if wo_row else None
 
     detail = SandharPlanDetail(
@@ -583,7 +612,9 @@ async def add_plan_detail(
 @router.get("/plan")
 async def list_plans(
     date: str = Query(...),
-    all_versions: bool = Query(False, description="Return all versions; default returns latest per shift"),
+    all_versions: bool = Query(
+        False, description="Return all versions; default returns latest per shift"
+    ),
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
@@ -593,6 +624,7 @@ async def list_plans(
     """
     try:
         from datetime import date as _date
+
         plan_date = _date.fromisoformat(date)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid date format, use YYYY-MM-DD")
@@ -610,16 +642,23 @@ async def list_plans(
     # Group by shift: return the latest version per shift as the primary entry,
     # with older versions embedded in a `history` field.
     from collections import defaultdict
+
     by_shift: dict[str, list] = defaultdict(list)
     for h in all_headers:
         by_shift[h.shift_code].append(h)  # already sorted desc by version
 
     # Batch-load pending_review actions to enrich each plan header with action_id
-    pending_actions = (await session.execute(
-        select(AgentAction)
-        .where(AgentAction.status == "pending_review")
-        .where(AgentAction.agent_name == "sandhar-plan-generator")
-    )).scalars().all()
+    pending_actions = (
+        (
+            await session.execute(
+                select(AgentAction)
+                .where(AgentAction.status == "pending_review")
+                .where(AgentAction.agent_name == "sandhar-plan-generator")
+            )
+        )
+        .scalars()
+        .all()
+    )
     action_map: dict[str, str] = {
         (a.approval_action or {}).get("url_params", {}).get("plan_header_id"): str(a.id)
         for a in pending_actions
@@ -632,10 +671,7 @@ async def list_plans(
         latest = versions[0]
         entry = _header_out(latest)
         entry["action_id"] = action_map.get(str(latest.id))
-        entry["history"] = [
-            {**_header_out(h), "is_superseded": True}
-            for h in versions[1:]
-        ]
+        entry["history"] = [{**_header_out(h), "is_superseded": True} for h in versions[1:]]
         result.append(entry)
     return result
 
@@ -661,7 +697,7 @@ async def approve_plan(
         raise HTTPException(status_code=404, detail=f"Plan header '{header_id}' not found")
 
     header.status = "approved"
-    header.approved_at = datetime.now(timezone.utc)
+    header.approved_at = datetime.now(UTC)
     header.planner_id = req.planner_id
 
     # Update included WOs to 'planned'
@@ -818,11 +854,34 @@ async def allocate_line(
 
     # 1. Create plan detail row
     manpower_count = len(operator_uuids)
+
+    # Planned quantity is always recomputed server-side from the WO's product spec,
+    # rather than trusting whatever the agent passed. The agent has to first call
+    # sandhar_calculate_planned_qty and then thread that number into this separate
+    # call, and it unreliably drops it (ends up 0) even when it computed the right
+    # value moments earlier — the same class of bug as Propguru's price calculation,
+    # which is why that one is also always computed server-side, never trusted from
+    # the LLM. shift_hours=7 matches sandhar_calculate_planned_qty's own formula.
+    planned_qty = req.planned_qty
+    wo_row = (
+        await session.execute(select(SandharWorkOrder).where(SandharWorkOrder.id == wo_id))
+    ).scalar_one_or_none()
+    if wo_row and wo_row.product_id:
+        prod_row = (
+            await session.execute(
+                select(SandharProduct).where(SandharProduct.id == wo_row.product_id)
+            )
+        ).scalar_one_or_none()
+        if prod_row and prod_row.standard_manpower and prod_row.standard_cycle_time:
+            manpower_ratio = manpower_count / prod_row.standard_manpower
+            units_per_hour = 60.0 / prod_row.standard_cycle_time
+            planned_qty = int(manpower_ratio * 7 * units_per_hour)
+
     plan_detail = SandharPlanDetail(
         plan_header_id=hid,
         line_id=line_id,
         wo_id=wo_id,
-        planned_qty=req.planned_qty,
+        planned_qty=planned_qty,
         planned_manpower=manpower_count,
         available_manpower=manpower_count,
         supervisor_employee_id=supervisor_id,
@@ -892,7 +951,9 @@ async def create_alert(
     related_line_id = await _resolve_fk(req.related_line_id, SandharLine, SandharLine.line_code)
     related_wo_id = await _resolve_fk(req.related_wo_id, SandharWorkOrder)
     related_employee_id = await _resolve_fk(req.related_employee_id, SandharEmployee)
-    related_machine_id = await _resolve_fk(req.related_machine_id, SandharMachine, SandharMachine.machine_code)
+    related_machine_id = await _resolve_fk(
+        req.related_machine_id, SandharMachine, SandharMachine.machine_code
+    )
 
     alert = SandharAlert(
         alert_type=req.alert_type,

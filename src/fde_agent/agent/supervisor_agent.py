@@ -33,12 +33,12 @@ State
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Literal, TypedDict, Any
+from typing import Annotated, Any, Literal, TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-from langgraph.graph import StateGraph, START, END
-from langgraph.graph.message import add_messages
 from langchain.agents import create_agent
+from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.message import add_messages
 from pydantic import BaseModel
 
 from fde_agent.agent.react_agent import _build_model
@@ -50,33 +50,42 @@ _log = logging.getLogger(__name__)
 
 # ── Shared graph state ────────────────────────────────────────────────────────
 
+
 class SupervisorState(TypedDict):
     messages: Annotated[list, add_messages]
-    next_worker: str        # "" = FINISH; otherwise a worker key from config.workers
-    next_instruction: str   # the instruction the supervisor wants to give the next worker
-    next_context: dict      # structured key-value context injected as [Runtime context] for the next worker
+    next_worker: str  # "" = FINISH; otherwise a worker key from config.workers
+    next_instruction: str  # the instruction the supervisor wants to give the next worker
+    next_context: (
+        dict  # structured key-value context injected as [Runtime context] for the next worker
+    )
     pipeline_context: dict  # immutable initial extra_context — auto-merged into every worker call
-    rounds: int             # incremented each time the supervisor node runs
-    worker_stats: list      # per-invocation token/cost tracking for each worker call
+    rounds: int  # incremented each time the supervisor node runs
+    worker_stats: list  # per-invocation token/cost tracking for each worker call
     # Verification loop ────────────────────────────────────────────────────────
-    verification_retries: int   # Phase 1: times code grader has rejected output
-    grader_flags: list          # issue codes from the most recent grader run
-    grader_verdict: str         # "pass" | "fail" | "escalate" — drives verifier routing
-    model_grader_retries: int   # Phase 2: times model grader has rejected reasoning
+    verification_retries: int  # Phase 1: times code grader has rejected output
+    grader_flags: list  # issue codes from the most recent grader run
+    grader_verdict: str  # "pass" | "fail" | "escalate" — drives verifier routing
+    model_grader_retries: int  # Phase 2: times model grader has rejected reasoning
+    # Final whole-plan check (sandhar only) ────────────────────────────────────
+    final_check_retries: int  # times the final check has rejected the whole-plan proposal state
+    final_check_verdict: str  # "pass" | "fail" | "escalate" — drives final-check routing
 
 
 # ── Supervisor routing decision (structured output) ───────────────────────────
 
+
 class SupervisorDecision(BaseModel):
     """The supervisor LLM must return one of these two shapes."""
+
     action: Literal["call_worker", "finish"]
-    worker: str | None = None   # must match a key in the workers dict when calling
-    instruction: str = ""       # task instruction for the worker, or final summary
+    worker: str | None = None  # must match a key in the workers dict when calling
+    instruction: str = ""  # task instruction for the worker, or final summary
     context: dict[str, Any] = {}  # structured params forwarded as [Runtime context] to the worker
-    reasoning: str = ""         # supervisor's reasoning (stored in messages, useful for debugging)
+    reasoning: str = ""  # supervisor's reasoning (stored in messages, useful for debugging)
 
 
 # ── Build helpers ─────────────────────────────────────────────────────────────
+
 
 def _build_worker_agent(config: AgentConfig):
     """Build a compiled ReAct agent for a worker from its AgentConfig."""
@@ -103,7 +112,8 @@ def _worker_node_fn(worker_agent, worker_name: str, worker_config: AgentConfig):
         # LLM-generated context can add new keys but must never override ground-truth
         # pipeline_context values (report_id, deal_id, etc.).  Also drop placeholders.
         extra_from_llm = {
-            k: v for k, v in llm_ctx.items()
+            k: v
+            for k, v in llm_ctx.items()
             if k not in pipeline_ctx
             and not (isinstance(v, str) and v.startswith("<") and v.endswith(">"))
         }
@@ -122,21 +132,29 @@ def _worker_node_fn(worker_agent, worker_name: str, worker_config: AgentConfig):
         parts.append(f"[Task]\n{instruction}")
 
         from langchain_core.runnables import RunnableConfig as _RC
+
         result = worker_agent.invoke(
             {"messages": [HumanMessage(content="\n\n".join(parts))]},
             config=_RC(recursion_limit=worker_config.guardrails.max_iterations),
         )
 
         # Extract final AI text from the worker's message list
-        ai_msgs = [m for m in result["messages"]
-                   if m.__class__.__name__ == "AIMessage" and m.content]
+        ai_msgs = [
+            m for m in result["messages"] if m.__class__.__name__ == "AIMessage" and m.content
+        ]
         result_text = ai_msgs[-1].content if ai_msgs else "(no output)"
         # Log whether tools were used
         has_tool_calls = any(
-            isinstance(m.content, list) for m in result["messages"]
+            isinstance(m.content, list)
+            for m in result["messages"]
             if m.__class__.__name__ in ("AIMessage", "ToolMessage")
         )
-        _log.info("worker '%s' tool_calls_used=%s msg_count=%d", worker_name, has_tool_calls, len(result["messages"]))
+        _log.info(
+            "worker '%s' tool_calls_used=%s msg_count=%d",
+            worker_name,
+            has_tool_calls,
+            len(result["messages"]),
+        )
 
         # Sum token usage from usage_metadata on every AI message in the worker result.
         # LangChain populates usage_metadata for Anthropic and OpenAI models.
@@ -155,7 +173,13 @@ def _worker_node_fn(worker_agent, worker_name: str, worker_config: AgentConfig):
             "output_tokens": out_tok,
         }
 
-        _log.info("worker '%s' finished: in=%d out=%d tokens — %s…", worker_name, in_tok, out_tok, result_text[:80])
+        _log.info(
+            "worker '%s' finished: in=%d out=%d tokens — %s…",
+            worker_name,
+            in_tok,
+            out_tok,
+            result_text[:80],
+        )
 
         return {
             "messages": [
@@ -179,10 +203,7 @@ def _supervisor_node_fn(supervisor_config: AgentConfig, workers: dict[str, dict]
     router = model.with_structured_output(SupervisorDecision, method="function_calling")
 
     # Build the worker menu once (it doesn't change between calls)
-    worker_menu = "\n".join(
-        f"  - {key}: {info['description']}"
-        for key, info in workers.items()
-    )
+    worker_menu = "\n".join(f"  - {key}: {info['description']}" for key, info in workers.items())
     max_rounds = supervisor_config.routing.max_rounds
 
     def supervisor_node(state: SupervisorState) -> dict[str, Any]:
@@ -192,10 +213,12 @@ def _supervisor_node_fn(supervisor_config: AgentConfig, workers: dict[str, dict]
         if rounds >= max_rounds:
             _log.warning("supervisor hit max_rounds=%d, forcing FINISH", max_rounds)
             return {
-                "messages": [AIMessage(
-                    content=f"[Supervisor] Reached maximum rounds ({max_rounds}). Stopping.",
-                    name="supervisor",
-                )],
+                "messages": [
+                    AIMessage(
+                        content=f"[Supervisor] Reached maximum rounds ({max_rounds}). Stopping.",
+                        name="supervisor",
+                    )
+                ],
                 "next_worker": "",
                 "next_instruction": "",
                 "next_context": {},
@@ -234,15 +257,20 @@ Be concise in your reasoning. Always provide an instruction."""
 
         _log.info(
             "supervisor round=%d decision=%s worker=%s reasoning=%s",
-            rounds + 1, decision.action, decision.worker, decision.reasoning[:80],
+            rounds + 1,
+            decision.action,
+            decision.worker,
+            decision.reasoning[:80],
         )
 
         if decision.action == "finish" or not decision.worker:
             return {
-                "messages": [AIMessage(
-                    content=decision.instruction or "Task complete.",
-                    name="supervisor",
-                )],
+                "messages": [
+                    AIMessage(
+                        content=decision.instruction or "Task complete.",
+                        name="supervisor",
+                    )
+                ],
                 "next_worker": "",
                 "next_instruction": "",
                 "next_context": {},
@@ -250,10 +278,12 @@ Be concise in your reasoning. Always provide an instruction."""
             }
 
         return {
-            "messages": [AIMessage(
-                content=f"[Supervisor → {decision.worker}] {decision.instruction} (reasoning: {decision.reasoning})",
-                name="supervisor",
-            )],
+            "messages": [
+                AIMessage(
+                    content=f"[Supervisor → {decision.worker}] {decision.instruction} (reasoning: {decision.reasoning})",
+                    name="supervisor",
+                )
+            ],
             "next_worker": decision.worker,
             "next_instruction": decision.instruction,
             "next_context": decision.context,
@@ -270,14 +300,134 @@ def _route_from_supervisor(state: SupervisorState) -> str:
 
 # ── Verification loop (Phase 1) ───────────────────────────────────────────────
 
+
 def _make_verifier_router(verification_worker: str):
     """Return a conditional-edge function that routes from the verifier node."""
+
     def _route(state: SupervisorState) -> str:
         verdict = state.get("grader_verdict", "pass")
         if verdict == "fail":
-            return verification_worker   # retry the evaluator
-        return "supervisor"              # pass or escalate → let supervisor finish
+            return verification_worker  # retry the evaluator
+        return "supervisor"  # pass or escalate → let supervisor finish
+
     return _route
+
+
+def _make_sandhar_verifier_node(verification_worker: str, max_retries: int):
+    """Return a LangGraph node function that runs the Sandhar plan completeness gate.
+
+    Unlike the Propguru verifier, this is a single deterministic check (no LLM
+    grading phase): does every requested shift have an allocated, proposed plan?
+    On FAIL it overrides next_instruction/next_context so the retry is scoped to
+    only the shift(s) that actually failed — both giving the worker explicit
+    corrective feedback and shrinking the fan-out of the retry call, which is
+    itself the most likely reason the first attempt silently did nothing.
+    """
+    from fde_agent.agent.sandhar_verifier import (
+        build_retry_instruction,
+        create_escalation_alerts,
+        extract_call_scope_ids,
+        run_sandhar_code_grader,
+    )
+    from fde_agent.config.settings import settings as _settings
+
+    def verifier_node(state: SupervisorState) -> dict[str, Any]:
+        retries = state.get("verification_retries", 0)
+
+        ids = extract_call_scope_ids(state)
+        if not ids:
+            _log.warning(
+                "sandhar verifier: could not extract plan_date/shifts from pipeline_context — passing through"
+            )
+            return {
+                "grader_verdict": "pass",
+                "grader_flags": [],
+                "messages": [
+                    AIMessage(
+                        content="[Verifier] plan_date not found in pipeline context — skipping checks.",
+                        name="verifier",
+                    )
+                ],
+            }
+
+        _log.info(
+            "sandhar verifier: checking plan %s shifts=%s (attempt %d/%d)",
+            ids["plan_date"],
+            ids["shifts"],
+            retries + 1,
+            max_retries + 1,
+        )
+        # require_proposed=False: this check runs right after sandhar-resource-allocator,
+        # before sandhar-plan-generator has had a chance to propose anything — only the
+        # header + allocations are this stage's responsibility.
+        result = run_sandhar_code_grader(
+            ids, _settings.api_base_url, _settings.api_key, require_proposed=False
+        )
+
+        if result.passed:
+            _log.info("sandhar verifier: PASS — plan %s", ids["plan_date"])
+            return {
+                "grader_verdict": "pass",
+                "grader_flags": [],
+                "messages": [
+                    AIMessage(
+                        content=f"[Verifier] PASS — plan {ids['plan_date']} has allocations and proposals for all requested shifts.",
+                        name="verifier",
+                    )
+                ],
+            }
+
+        flag_str = ", ".join(result.flags)
+
+        if retries >= max_retries:
+            _log.warning(
+                "sandhar verifier: ESCALATE — plan %s failed %d time(s): %s",
+                ids["plan_date"],
+                retries + 1,
+                flag_str,
+            )
+            create_escalation_alerts(ids, result, _settings.api_base_url, _settings.api_key)
+            return {
+                "grader_verdict": "escalate",
+                "grader_flags": result.flags,
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[Verifier] PLAN_INCOMPLETE — plan {ids['plan_date']} did not pass "
+                            f"completeness checks after {retries + 1} attempt(s): {flag_str}. "
+                            f"Escalation alerts created for shift(s): {', '.join(result.missing_shifts)}."
+                        ),
+                        name="verifier",
+                    )
+                ],
+            }
+
+        instruction, context = build_retry_instruction(ids, result)
+        _log.info(
+            "sandhar verifier: FAIL (retry %d/%d) — plan %s: %s",
+            retries + 1,
+            max_retries,
+            ids["plan_date"],
+            flag_str,
+        )
+        return {
+            "grader_verdict": "fail",
+            "grader_flags": result.flags,
+            "verification_retries": retries + 1,
+            "next_instruction": instruction,
+            "next_context": context,
+            "messages": [
+                AIMessage(
+                    content=(
+                        f"[Verifier] FAIL (attempt {retries + 1}/{max_retries + 1}) — "
+                        f"plan {ids['plan_date']} incomplete: {flag_str}."
+                    ),
+                    name="verifier",
+                )
+            ],
+        }
+
+    return verifier_node
 
 
 def _make_verifier_node(
@@ -298,13 +448,13 @@ def _make_verifier_node(
               so the HITL proposal reaches the analyst with a grader-flag marker.
     """
     from fde_agent.agent.propguru_verifier import (
+        dismiss_stale_action,
+        extract_action_id,
+        extract_report_id,
+        reset_report_to_draft,
         run_propguru_code_grader,
         run_propguru_model_grader,
         save_grader_result,
-        dismiss_stale_action,
-        reset_report_to_draft,
-        extract_report_id,
-        extract_action_id,
     )
     from fde_agent.config.settings import settings as _settings
 
@@ -324,10 +474,12 @@ def _make_verifier_node(
             return {
                 "grader_verdict": "pass",
                 "grader_flags": [],
-                "messages": [AIMessage(
-                    content="[Verifier] report_id not found in message history — skipping checks.",
-                    name="verifier",
-                )],
+                "messages": [
+                    AIMessage(
+                        content="[Verifier] report_id not found in message history — skipping checks.",
+                        name="verifier",
+                    )
+                ],
             }
 
         action_id = extract_action_id(messages)
@@ -335,7 +487,9 @@ def _make_verifier_node(
         # ── Phase 1: Code Grader ───────────────────────────────────────────────
         _log.info(
             "verifier: code-grading report %s (attempt %d/%d)",
-            report_id, retries + 1, max_retries + 1,
+            report_id,
+            retries + 1,
+            max_retries + 1,
         )
         code_result = run_propguru_code_grader(report_id, _settings.api_base_url, _settings.api_key)
 
@@ -344,35 +498,46 @@ def _make_verifier_node(
 
             # Save before deciding whether to escalate or retry
             save_grader_result(
-                report_id, retries + 1, code_result.flags,
-                _settings.api_base_url, _settings.api_key,
+                report_id,
+                retries + 1,
+                code_result.flags,
+                _settings.api_base_url,
+                _settings.api_key,
                 model_grader_retries=mg_retries,
             )
 
             if retries >= max_retries:
                 _log.warning(
                     "verifier: ESCALATE (code) — report %s failed %d time(s): %s",
-                    report_id, retries + 1, flag_str,
+                    report_id,
+                    retries + 1,
+                    flag_str,
                 )
                 return {
                     "grader_verdict": "escalate",
                     "grader_flags": code_result.flags,
-                    "messages": [AIMessage(
-                        content=(
-                            f"[Verifier] GRADER_FLAGGED — report {report_id} did not pass "
-                            f"code-grader checks after {retries + 1} attempt(s). Flags: {flag_str}. "
-                            f"Escalating to HITL with grader-flag marker."
-                        ),
-                        name="verifier",
-                    )],
+                    "messages": [
+                        AIMessage(
+                            content=(
+                                f"[Verifier] GRADER_FLAGGED — report {report_id} did not pass "
+                                f"code-grader checks after {retries + 1} attempt(s). Flags: {flag_str}. "
+                                f"Escalating to HITL with grader-flag marker."
+                            ),
+                            name="verifier",
+                        )
+                    ],
                 }
 
             _log.info(
                 "verifier: FAIL code (retry %d/%d) — report %s: %s",
-                retries + 1, max_retries, report_id, flag_str,
+                retries + 1,
+                max_retries,
+                report_id,
+                flag_str,
             )
             _do_dismiss_and_reset(
-                action_id, report_id,
+                action_id,
+                report_id,
                 f"Code grader rejected (attempt {retries + 1}/{max_retries + 1}): {flag_str}",
             )
             return {
@@ -395,33 +560,45 @@ def _make_verifier_node(
         if not model_grader_enabled:
             _log.info("verifier: PASS — report %s (model grader disabled)", report_id)
             save_grader_result(
-                report_id, retries, [],
-                _settings.api_base_url, _settings.api_key,
+                report_id,
+                retries,
+                [],
+                _settings.api_base_url,
+                _settings.api_key,
                 model_grader_retries=mg_retries,
             )
             return {
                 "grader_verdict": "pass",
                 "grader_flags": [],
-                "messages": [AIMessage(
-                    content=f"[Verifier] PASS — report {report_id} cleared all code-grader checks.",
-                    name="verifier",
-                )],
+                "messages": [
+                    AIMessage(
+                        content=f"[Verifier] PASS — report {report_id} cleared all code-grader checks.",
+                        name="verifier",
+                    )
+                ],
             }
 
         _log.info(
             "verifier: model-grading report %s (attempt %d/%d)",
-            report_id, mg_retries + 1, model_grader_max_retries + 1,
+            report_id,
+            mg_retries + 1,
+            model_grader_max_retries + 1,
         )
         mg_result = run_propguru_model_grader(
-            report_id, action_id,
-            _settings.api_base_url, _settings.api_key,
+            report_id,
+            action_id,
+            _settings.api_base_url,
+            _settings.api_key,
             model_grader_model,
         )
         combined_flags = mg_result.flags
 
         save_grader_result(
-            report_id, retries, combined_flags,
-            _settings.api_base_url, _settings.api_key,
+            report_id,
+            retries,
+            combined_flags,
+            _settings.api_base_url,
+            _settings.api_key,
             model_grader_retries=mg_retries + (0 if mg_result.passed else 1),
         )
 
@@ -435,13 +612,15 @@ def _make_verifier_node(
             return {
                 "grader_verdict": "pass",
                 "grader_flags": combined_flags,
-                "messages": [AIMessage(
-                    content=(
-                        f"[Verifier] PASS — report {report_id} cleared code-grader and "
-                        f"model-grader checks ({score_str})."
-                    ),
-                    name="verifier",
-                )],
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[Verifier] PASS — report {report_id} cleared code-grader and "
+                            f"model-grader checks ({score_str})."
+                        ),
+                        name="verifier",
+                    )
+                ],
             }
 
         # Model grader FAIL
@@ -449,28 +628,36 @@ def _make_verifier_node(
         if mg_retries >= model_grader_max_retries:
             _log.warning(
                 "verifier: ESCALATE (model) — report %s failed %d time(s): score=%.2f",
-                report_id, mg_retries + 1, mg_result.overall_score,
+                report_id,
+                mg_retries + 1,
+                mg_result.overall_score,
             )
             return {
                 "grader_verdict": "escalate",
                 "grader_flags": combined_flags,
                 "model_grader_retries": mg_retries + 1,
-                "messages": [AIMessage(
-                    content=(
-                        f"[Verifier] REASONING_FLAGGED — report {report_id} reasoning scored "
-                        f"{mg_result.overall_score:.1f}/10 after {mg_retries + 1} attempt(s). "
-                        f"Escalating to HITL with reasoning-quality marker."
-                    ),
-                    name="verifier",
-                )],
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[Verifier] REASONING_FLAGGED — report {report_id} reasoning scored "
+                            f"{mg_result.overall_score:.1f}/10 after {mg_retries + 1} attempt(s). "
+                            f"Escalating to HITL with reasoning-quality marker."
+                        ),
+                        name="verifier",
+                    )
+                ],
             }
 
         _log.info(
             "verifier: FAIL model (retry %d/%d) — report %s score=%.2f",
-            mg_retries + 1, model_grader_max_retries, report_id, mg_result.overall_score,
+            mg_retries + 1,
+            model_grader_max_retries,
+            report_id,
+            mg_result.overall_score,
         )
         _do_dismiss_and_reset(
-            action_id, report_id,
+            action_id,
+            report_id,
             f"Model grader rejected reasoning (attempt {mg_retries + 1}/{model_grader_max_retries + 1}): "
             f"score {mg_result.overall_score:.1f}/10",
         )
@@ -494,7 +681,120 @@ def _make_verifier_node(
     return verifier_node
 
 
+def _make_sandhar_final_check_node(max_retries: int):
+    """Return a node that checks EVERY originally-requested shift after sandhar-plan-generator.
+
+    Unlike the per-shift check after sandhar-resource-allocator, this one DOES require a
+    submitted proposal (require_proposed=True) — by this point in the pipeline, every
+    shift should have been proposed for review. Two distinct failure modes land here:
+
+    1. sandhar-plan-generator ran but produced only a text summary without actually
+       calling sandhar_propose_plan_for_review (the same "plausible narration instead
+       of real tool calls" failure mode the resource-allocator had). Retrying
+       sandhar-plan-generator with explicit feedback can fix this — it has every tool
+       it needs (sandhar_save_plan_header, sandhar_calculate_planned_qty,
+       sandhar_propose_plan_for_review).
+    2. A shift genuinely has no allocations (the per-shift loop upstream should have
+       caught this, but this is the residual safety net for when it didn't). Retrying
+       sandhar-plan-generator can't fix a missing allocation, but it's harmless to try —
+       the retry budget below still bounds how long this can loop before escalating.
+
+    On PASS or once retries are exhausted, this creates critical alerts for whatever is
+    still missing and lets the pipeline finish — the planner is guaranteed to see either
+    a real plan or a clearly visible alert, never a silently empty review screen.
+    """
+    from fde_agent.agent.sandhar_verifier import (
+        create_escalation_alerts,
+        extract_pipeline_ids,
+        run_sandhar_code_grader,
+    )
+    from fde_agent.config.settings import settings as _settings
+
+    def final_check_node(state: SupervisorState) -> dict[str, Any]:
+        retries = state.get("final_check_retries", 0)
+
+        ids = extract_pipeline_ids(state)
+        if not ids:
+            return {"final_check_verdict": "pass", "messages": []}
+
+        result = run_sandhar_code_grader(ids, _settings.api_base_url, _settings.api_key)
+        if result.passed:
+            _log.info(
+                "sandhar final check: PASS — plan %s complete for all shifts", ids["plan_date"]
+            )
+            return {
+                "final_check_verdict": "pass",
+                "messages": [
+                    AIMessage(
+                        content=f"[Final Check] PASS — plan {ids['plan_date']} is complete for shifts {ids['shifts']}.",
+                        name="verifier",
+                    )
+                ],
+            }
+
+        flag_str = ", ".join(result.flags)
+
+        if retries >= max_retries:
+            _log.warning(
+                "sandhar final check: ESCALATE — plan %s still incomplete after %d attempt(s): %s",
+                ids["plan_date"],
+                retries + 1,
+                flag_str,
+            )
+            create_escalation_alerts(ids, result, _settings.api_base_url, _settings.api_key)
+            return {
+                "final_check_verdict": "escalate",
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[Final Check] PLAN_INCOMPLETE — plan {ids['plan_date']} finished the pipeline "
+                            f"without a valid plan for shift(s) {', '.join(result.missing_shifts)}: {flag_str}. "
+                            f"Escalation alert(s) created."
+                        ),
+                        name="verifier",
+                    )
+                ],
+            }
+
+        instruction = (
+            f"RETRY — the production plan for {ids['plan_date']} was not fully submitted for "
+            f"review: {flag_str}. You must actually CALL sandhar_save_plan_header, "
+            f"sandhar_calculate_planned_qty, and sandhar_propose_plan_for_review for shift(s) "
+            f"{', '.join(result.missing_shifts)} in this turn — do not just describe the plan in "
+            f"prose. Use plan_header_id from sandhar_save_plan_header's response (a UUID), never "
+            f"a work order number."
+        )
+        _log.warning(
+            "sandhar final check: FAIL (retry %d/%d) — plan %s: %s",
+            retries + 1,
+            max_retries,
+            ids["plan_date"],
+            flag_str,
+        )
+        return {
+            "final_check_verdict": "fail",
+            "final_check_retries": retries + 1,
+            "next_instruction": instruction,
+            # Deliberately NOT touching next_context here — it still holds the real
+            # allocation_summary/active_alert_count from the supervisor's original call
+            # to sandhar-plan-generator, which the retry needs. Overwriting it with a
+            # placeholder would leave the retry with no real data to work from.
+            "messages": [
+                AIMessage(
+                    content=(
+                        f"[Final Check] FAIL (attempt {retries + 1}/{max_retries + 1}) — "
+                        f"plan {ids['plan_date']} incomplete: {flag_str}."
+                    ),
+                    name="verifier",
+                )
+            ],
+        }
+
+    return final_check_node
+
+
 # ── Public builder ────────────────────────────────────────────────────────────
+
 
 def build_supervisor_graph(config: AgentConfig):
     """Build and compile the supervisor + workers graph from an AgentConfig.
@@ -541,26 +841,50 @@ def build_supervisor_graph(config: AgentConfig):
     verification_enabled = bool(config.feature_flags.get("verification_loop", False))
     verification_worker = config.feature_flags.get("verification_after_worker", "")
     max_retries = int(config.feature_flags.get("verification_max_retries", 2))
-    # Phase 2: model grader feature flags
+    verification_domain = str(config.feature_flags.get("verification_domain", "propguru"))
+    # Phase 2: model grader feature flags (propguru domain only)
     mg_enabled = bool(config.feature_flags.get("verification_model_grader_enabled", False))
     mg_max_retries = int(config.feature_flags.get("verification_model_grader_max_retries", 1))
-    mg_model = str(config.feature_flags.get(
-        "verification_model_grader_model", "gpt-4o-mini"
-    ))
+    mg_model = str(config.feature_flags.get("verification_model_grader_model", "gpt-4o-mini"))
 
     if verification_enabled and verification_worker and verification_worker in workers:
         _log.info(
             "supervisor '%s': verification loop enabled after '%s' "
-            "(code_max_retries=%d model_grader=%s)",
-            config.name, verification_worker, max_retries, mg_enabled,
+            "(domain=%s code_max_retries=%d model_grader=%s)",
+            config.name,
+            verification_worker,
+            verification_domain,
+            max_retries,
+            mg_enabled,
         )
-        graph.add_node(
-            "__verifier__",
-            _make_verifier_node(
-                verification_worker, max_retries,
-                mg_enabled, mg_max_retries, mg_model,
-            ),
+        if verification_domain == "sandhar":
+            verifier_node_fn = _make_sandhar_verifier_node(verification_worker, max_retries)
+        else:
+            verifier_node_fn = _make_verifier_node(
+                verification_worker,
+                max_retries,
+                mg_enabled,
+                mg_max_retries,
+                mg_model,
+            )
+        graph.add_node("__verifier__", verifier_node_fn)
+
+    # Optional last-resort net (sandhar only): one whole-plan check after the final
+    # worker, catching the residual case where a shift was skipped by the supervisor
+    # entirely rather than failed mid-allocation.
+    final_check_worker = str(config.feature_flags.get("verification_final_check_after", ""))
+    final_check_enabled = bool(final_check_worker) and final_check_worker in workers
+    final_check_max_retries = int(
+        config.feature_flags.get("verification_final_check_max_retries", 2)
+    )
+    if final_check_enabled:
+        _log.info(
+            "supervisor '%s': sandhar final completeness check enabled after '%s' (max_retries=%d)",
+            config.name,
+            final_check_worker,
+            final_check_max_retries,
         )
+        graph.add_node("__final_check__", _make_sandhar_final_check_node(final_check_max_retries))
 
     # Edges
     graph.add_edge(START, "supervisor")
@@ -572,10 +896,17 @@ def build_supervisor_graph(config: AgentConfig):
         {worker_key: worker_key for worker_key in workers} | {END: END},
     )
 
-    # Worker → next node: verification target goes to verifier; others go back to supervisor
+    # Worker → next node: verification target goes to verifier; the final-check target
+    # goes to the final check; everything else goes back to supervisor.
     for worker_key in workers:
-        if verification_enabled and worker_key == verification_worker and verification_worker in workers:
+        if (
+            verification_enabled
+            and worker_key == verification_worker
+            and verification_worker in workers
+        ):
             graph.add_edge(worker_key, "__verifier__")
+        elif final_check_enabled and worker_key == final_check_worker:
+            graph.add_edge(worker_key, "__final_check__")
         else:
             graph.add_edge(worker_key, "supervisor")
 
@@ -587,10 +918,24 @@ def build_supervisor_graph(config: AgentConfig):
             {"supervisor": "supervisor", verification_worker: verification_worker},
         )
 
+    if final_check_enabled:
+
+        def _route_final_check(state: SupervisorState) -> str:
+            return (
+                final_check_worker if state.get("final_check_verdict") == "fail" else "supervisor"
+            )
+
+        graph.add_conditional_edges(
+            "__final_check__",
+            _route_final_check,
+            {"supervisor": "supervisor", final_check_worker: final_check_worker},
+        )
+
     return graph.compile()
 
 
 # ── High-level runner (mirrors react_agent.run_agent interface) ───────────────
+
 
 def run_supervisor(
     config: AgentConfig,
@@ -603,9 +948,12 @@ def run_supervisor(
     know which agent type they're running.
     Guardrail checks are handled by run_agent before this is called.
     """
-    import time, uuid
+    import time
+    import uuid
+
     from langchain_core.runnables import RunnableConfig
-    from fde_agent.agent.react_agent import _metrics_from_langsmith, _langsmith_url
+
+    from fde_agent.agent.react_agent import _langsmith_url, _metrics_from_langsmith
     from fde_agent.telemetry import current_trace_id, jaeger_url
 
     graph = build_supervisor_graph(config)
@@ -630,6 +978,8 @@ def run_supervisor(
         "grader_flags": [],
         "grader_verdict": "",
         "model_grader_retries": 0,
+        "final_check_retries": 0,
+        "final_check_verdict": "",
     }
 
     # Assign a stable run_id so LangSmith can aggregate the full trace cost
@@ -645,7 +995,8 @@ def run_supervisor(
 
     # The final output is the last AIMessage from the supervisor
     supervisor_msgs = [
-        m for m in result["messages"]
+        m
+        for m in result["messages"]
         if m.__class__.__name__ == "AIMessage" and getattr(m, "name", "") == "supervisor"
     ]
     output_text = supervisor_msgs[-1].content if supervisor_msgs else "(no output)"
@@ -682,6 +1033,7 @@ def run_supervisor(
         try:
             from fde_agent.agent.react_agent import _get_ls_client
             from fde_agent.config.settings import settings as _settings
+
             ls_client = _get_ls_client()
             if ls_client and worker_stats:
                 worker_names = {w.agent for w in config.workers}

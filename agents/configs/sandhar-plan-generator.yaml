@@ -6,9 +6,6 @@ agent:
   version: "1.0.0"
   companies: [sandhar]
 
-  feature_flags:
-    human_in_the_loop: true
-
   inputs:
     plan_date:
       type: string
@@ -44,11 +41,31 @@ agent:
        - "high"   if active_alert_count = 0
        - "medium" if active_alert_count 1-3
        - "low"    if active_alert_count >= 4
-    3. For each shift, call sandhar_propose_plan_for_review with:
-       - plan_header_id from allocation_summary
+    3. For each shift, call sandhar_save_plan_header(plan_date, shift_code, confidence) to get
+       the authoritative plan_header_id for that shift — this call is idempotent, it always
+       returns the SAME header that sandhar-resource-allocator already created and populated,
+       it will not create a duplicate or wipe existing data. Use the id field from THIS response
+       as plan_header_id. NEVER use a value that looks like a work order number (e.g.
+       "WO-SEED-0015") as plan_header_id — a plan_header_id is always a UUID
+       (e.g. "ea90f208-f943-4cd8-8fd4-bb95644e68b5"). Do not guess or reuse an ID mentioned
+       elsewhere in allocation_summary for this field.
+    4. For each shift, call sandhar_propose_plan_for_review with:
+       - plan_header_id from step 3 (the UUID, not a WO number)
        - summary: "{qty} units across {N} lines, {active_alert_count} alerts"
        - confidence, display_data as JSON array string, reasoning
-    4. Report: plan header IDs, total planned quantities per shift, confidence level.
+    5. Report: plan header IDs, total planned quantities per shift, confidence level.
+
+    You must complete steps 3-4 for EVERY shift in `shifts` in THIS SAME turn — do not stop
+    after the first shift and wait to be asked again. If shifts = "A,B,C", that means calling
+    sandhar_save_plan_header and sandhar_propose_plan_for_review three separate times each
+    (once per shift) before you write your final report. Handling only one shift and then
+    summarizing as if you were done is an incomplete run, even if that one shift is correct.
+
+    Never claim a shift's plan is "generated" or "proposed for review" in your final report
+    unless you actually called sandhar_propose_plan_for_review for that shift in this turn.
+    If allocation_summary contains no allocated lines for a shift, do NOT invent or estimate
+    a planned quantity for it — say plainly that the shift has no allocations and cannot be
+    proposed yet.
 
   tools:
     - name: sandhar_calculate_planned_qty
@@ -73,6 +90,7 @@ agent:
     log_tool_calls: true
 
   feature_flags:
+    human_in_the_loop: true
     enable_refinement: true
     refinement_agent: "sandhar-plan-refiner"
     refinement_preview: "sandhar-plan"

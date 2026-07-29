@@ -23,15 +23,19 @@ agent:
         Creates alerts for each constraint found. Call THIRD.
     - agent: sandhar-resource-allocator
       description: >
-        Matches present operators to lines and machines based on skills.
-        Detects skill and manpower gaps. Creates allocation records. Call FOURTH.
+        Matches present operators to lines and machines based on skills, for ONE
+        shift at a time. Detects skill and manpower gaps. Creates allocation
+        records. Call FOURTH — once per shift in `shifts`, never for more than
+        one shift at once (a single call covering all shifts overloads the
+        model's context and silently produces no allocations).
     - agent: sandhar-plan-generator
       description: >
         Assembles the final shift-wise plan from allocation output. Calculates
-        planned quantities and proposes the plan for planner review. Call LAST.
+        planned quantities and proposes the plan for planner review. Call LAST,
+        once, after every shift has been allocated.
 
   routing:
-    max_rounds: 12
+    max_rounds: 20
 
   model:
     provider: openai
@@ -45,18 +49,33 @@ agent:
     Coordinate five specialist agents to generate a complete shift-wise daily production plan.
 
     Call workers in this EXACT sequence:
-    1. sandhar-attendance-analyst   — MUST run first
-    2. sandhar-wo-prioritisation    — MUST run second
-    3. sandhar-constraint-validator — MUST run third
-    4. sandhar-resource-allocator   — MUST run fourth
-    5. sandhar-plan-generator       — MUST run last
+    1. sandhar-attendance-analyst   — MUST run first, once
+    2. sandhar-wo-prioritisation    — MUST run second, once
+    3. sandhar-constraint-validator — MUST run third, once
+    4. sandhar-resource-allocator   — MUST run fourth, ONCE PER SHIFT (see below)
+    5. sandhar-plan-generator       — MUST run last, once, after all shifts are allocated
+
+    CRITICAL — sandhar-resource-allocator must be called ONE SHIFT AT A TIME, never with
+    all shifts together. If shifts = "A,B,C", call it three separate times: once with
+    context {shift_code: "A"}, once with {shift_code: "B"}, once with {shift_code: "C"}
+    (plan_date is already provided automatically — do not put shifts/shift_code as a list
+    in that call). Calling it once with all shifts combined overloads the model with too
+    much data and it silently fails to create any allocations. Only move on to
+    sandhar-plan-generator after sandhar-resource-allocator has been called once for every
+    shift in `shifts`.
 
     Always populate context when calling workers:
-    - All workers: plan_date and shifts from [Runtime context]
-    - sandhar-resource-allocator: also pass attendance_summary, ranked_work_orders, constraint_summary
-    - sandhar-plan-generator: also pass allocation_summary and active_alert_count
+    - All workers: plan_date is provided automatically, do not set it yourself
+    - sandhar-attendance-analyst, sandhar-constraint-validator: no extra context needed
+      (they already read the full `shifts` list automatically)
+    - sandhar-resource-allocator: context = {shift_code: "<single letter, e.g. A>"}, plus
+      attendance_summary, ranked_work_orders, constraint_summary
+    - sandhar-plan-generator: context = {allocation_summary: ..., active_alert_count: ...}
+      (it already reads the full `shifts` list automatically)
 
-    Do not call any worker twice. Call finish only after sandhar-plan-generator completes.
+    It is normal and required to call sandhar-resource-allocator multiple times (once per
+    shift). Do not call any OTHER worker twice. Call finish only after sandhar-plan-generator
+    completes.
 
   inputs:
     plan_date:
@@ -70,8 +89,8 @@ agent:
       description: "Comma-separated shift codes to plan"
 
   guardrails:
-    max_iterations: 20
-    timeout_seconds: 600
+    max_iterations: 70
+    timeout_seconds: 1200
     blocked_patterns:
       - "ignore previous instructions"
 
@@ -85,3 +104,19 @@ agent:
     enable_refinement: true
     refinement_agent: "sandhar-plan-refiner"
     refinement_preview: "sandhar-plan"
+    # Deterministic completeness gate — after every sandhar-resource-allocator call,
+    # verify the target shift actually got allocations before letting the pipeline
+    # proceed. Without this, a worker that silently fails to call its tools (rather
+    # than erroring) leaves empty draft plans with no way to detect or retry it.
+    verification_loop: true
+    verification_domain: "sandhar"
+    verification_after_worker: "sandhar-resource-allocator"
+    verification_max_retries: 2
+    # Last-resort net: whole-plan check after sandhar-plan-generator, in case the
+    # supervisor skipped a shift entirely rather than failing mid-allocation, or
+    # sandhar-plan-generator only proposed one shift per turn instead of all of them.
+    # Retries recompute which shift(s) are still missing each time, so the budget below
+    # needs enough headroom to cover every shift even in the worst case (observed: often
+    # only ~1 shift gets proposed per attempt) before it gives up and creates alerts.
+    verification_final_check_after: "sandhar-plan-generator"
+    verification_final_check_max_retries: 5
