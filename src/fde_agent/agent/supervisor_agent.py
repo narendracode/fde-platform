@@ -69,6 +69,12 @@ class SupervisorState(TypedDict):
     # Final whole-plan check (sandhar only) ────────────────────────────────────
     final_check_retries: int  # times the final check has rejected the whole-plan proposal state
     final_check_verdict: str  # "pass" | "fail" | "escalate" — drives final-check routing
+    escalated_shifts: (
+        list  # shift codes the per-shift verifier gave up on — supervisor must not retry these
+    )
+    verification_shift_key: (
+        str  # which shift-scope verification_retries currently applies to (sandhar only)
+    )
 
 
 # ── Supervisor routing decision (structured output) ───────────────────────────
@@ -332,8 +338,6 @@ def _make_sandhar_verifier_node(verification_worker: str, max_retries: int):
     from fde_agent.config.settings import settings as _settings
 
     def verifier_node(state: SupervisorState) -> dict[str, Any]:
-        retries = state.get("verification_retries", 0)
-
         ids = extract_call_scope_ids(state)
         if not ids:
             _log.warning(
@@ -349,6 +353,16 @@ def _make_sandhar_verifier_node(verification_worker: str, max_retries: int):
                     )
                 ],
             }
+
+        # verification_retries is scoped to whichever shift(s) this call targets — reset
+        # to 0 whenever the supervisor moves on to a different shift, so one shift
+        # exhausting its retry budget doesn't silently steal the next shift's budget too.
+        shift_key = ",".join(sorted(ids["shifts"]))
+        retries = (
+            state.get("verification_retries", 0)
+            if state.get("verification_shift_key") == shift_key
+            else 0
+        )
 
         _log.info(
             "sandhar verifier: checking plan %s shifts=%s (attempt %d/%d)",
@@ -369,6 +383,8 @@ def _make_sandhar_verifier_node(verification_worker: str, max_retries: int):
             return {
                 "grader_verdict": "pass",
                 "grader_flags": [],
+                "verification_retries": 0,
+                "verification_shift_key": shift_key,
                 "messages": [
                     AIMessage(
                         content=f"[Verifier] PASS — plan {ids['plan_date']} has allocations and proposals for all requested shifts.",
@@ -387,15 +403,24 @@ def _make_sandhar_verifier_node(verification_worker: str, max_retries: int):
                 flag_str,
             )
             create_escalation_alerts(ids, result, _settings.api_base_url, _settings.api_key)
+            already_escalated = set(state.get("escalated_shifts") or [])
+            newly_escalated = sorted(already_escalated | set(result.missing_shifts))
             return {
                 "grader_verdict": "escalate",
                 "grader_flags": result.flags,
+                "escalated_shifts": newly_escalated,
+                "verification_retries": 0,
+                "verification_shift_key": shift_key,
                 "messages": [
                     AIMessage(
                         content=(
                             f"[Verifier] PLAN_INCOMPLETE — plan {ids['plan_date']} did not pass "
                             f"completeness checks after {retries + 1} attempt(s): {flag_str}. "
-                            f"Escalation alerts created for shift(s): {', '.join(result.missing_shifts)}."
+                            f"Escalation alert(s) created for shift(s): {', '.join(result.missing_shifts)}. "
+                            f"STOP — do NOT call sandhar-resource-allocator for shift(s) "
+                            f"{', '.join(result.missing_shifts)} again this run; retrying will not "
+                            f"succeed and only wastes rounds. Move on to any remaining unhandled "
+                            f"shift, or to sandhar-plan-generator if every shift has been attempted."
                         ),
                         name="verifier",
                     )
@@ -414,6 +439,7 @@ def _make_sandhar_verifier_node(verification_worker: str, max_retries: int):
             "grader_verdict": "fail",
             "grader_flags": result.flags,
             "verification_retries": retries + 1,
+            "verification_shift_key": shift_key,
             "next_instruction": instruction,
             "next_context": context,
             "messages": [
@@ -793,6 +819,49 @@ def _make_sandhar_final_check_node(max_retries: int):
     return final_check_node
 
 
+def _guard_escalated_shifts(inner_node, worker_name: str):
+    """Wrap a worker node so a repeat call targeting an already-escalated shift is a
+    free no-op instead of a real (expensive, doomed-to-fail) invocation.
+
+    The verifier's escalation message asks the supervisor not to retry a shift it just
+    gave up on, but the supervisor is a separate LLM decision each round and can ignore
+    that instruction — observed in testing: it kept re-calling sandhar-resource-allocator
+    for the same failed shift for a dozen+ rounds, burning the entire round budget and
+    starving other shifts of a turn before the pipeline ever got to them. This is the
+    hard backstop: even if the prompt is ignored, the loop can't actually repeat the
+    expensive work, so it converges quickly instead of stalling until max_rounds.
+    """
+
+    def guarded(state: SupervisorState) -> dict[str, Any]:
+        escalated = set(state.get("escalated_shifts") or [])
+        if escalated:
+            ctx = state.get("next_context") or {}
+            target_raw = ctx.get("shift_code") or ctx.get("shifts") or ""
+            targets = {s.strip() for s in str(target_raw).split(",") if s.strip()}
+            if targets and targets <= escalated:
+                _log.warning(
+                    "supervisor: blocked repeat call to '%s' for already-escalated shift(s) %s",
+                    worker_name,
+                    sorted(targets),
+                )
+                return {
+                    "messages": [
+                        AIMessage(
+                            content=(
+                                f"[{worker_name} result] Skipped — shift(s) {', '.join(sorted(targets))} "
+                                f"already escalated after exhausting retries earlier this run. "
+                                f"Retrying will not succeed. Move on to a different shift or to "
+                                f"the next step."
+                            ),
+                            name=worker_name,
+                        )
+                    ],
+                }
+        return inner_node(state)
+
+    return guarded
+
+
 # ── Public builder ────────────────────────────────────────────────────────────
 
 
@@ -830,13 +899,6 @@ def build_supervisor_graph(config: AgentConfig):
     # Supervisor node
     graph.add_node("supervisor", _supervisor_node_fn(config, workers))
 
-    # Worker nodes
-    for worker_key, worker_info in workers.items():
-        graph.add_node(
-            worker_key,
-            _worker_node_fn(worker_info["agent"], worker_key, worker_info["config"]),
-        )
-
     # Verification loop config — optional feature driven by feature_flags in the YAML
     verification_enabled = bool(config.feature_flags.get("verification_loop", False))
     verification_worker = config.feature_flags.get("verification_after_worker", "")
@@ -846,6 +908,20 @@ def build_supervisor_graph(config: AgentConfig):
     mg_enabled = bool(config.feature_flags.get("verification_model_grader_enabled", False))
     mg_max_retries = int(config.feature_flags.get("verification_model_grader_max_retries", 1))
     mg_model = str(config.feature_flags.get("verification_model_grader_model", "gpt-4o-mini"))
+
+    # Worker nodes. The verification target gets wrapped with a hard circuit-breaker
+    # (sandhar only): if the supervisor's own LLM ignores the verifier's "stop retrying
+    # this shift" instruction and calls it again anyway, this skips the real (expensive,
+    # doomed) invocation instead of letting it silently repeat until max_rounds is hit.
+    for worker_key, worker_info in workers.items():
+        base_node = _worker_node_fn(worker_info["agent"], worker_key, worker_info["config"])
+        if (
+            verification_enabled
+            and verification_domain == "sandhar"
+            and worker_key == verification_worker
+        ):
+            base_node = _guard_escalated_shifts(base_node, worker_key)
+        graph.add_node(worker_key, base_node)
 
     if verification_enabled and verification_worker and verification_worker in workers:
         _log.info(
@@ -980,6 +1056,8 @@ def run_supervisor(
         "model_grader_retries": 0,
         "final_check_retries": 0,
         "final_check_verdict": "",
+        "escalated_shifts": [],
+        "verification_shift_key": "",
     }
 
     # Assign a stable run_id so LangSmith can aggregate the full trace cost

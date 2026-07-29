@@ -292,9 +292,22 @@ async function loadAll() {
       return { lid, shift, data: null, line: allLines.find(l => l.id === lid) || {}, ok: false };
     }
   }));
+  // Each line is only ever planned for one shift per date — most line×shift combos in
+  // the "all lines × all shifts" grid are legitimately unplanned. Showing a placeholder
+  // card for every one of them buries the real plans in noise, so only render combos
+  // that actually have an allocation. A failed fetch is a real problem, though, so those
+  // still show (as an error card) rather than being silently dropped.
+  const plannedResults = results.filter(r => !r.ok || (r.data?.details?.length > 0));
+
+  if (plannedResults.length === 0) {
+    document.getElementById('floor-content').innerHTML =
+      '<div class="empty">No plans found for the selected date, lines, and shifts.</div>';
+    return;
+  }
+
   const container = document.createElement('div');
   container.className = 'combo-grid';
-  for (const r of results) {
+  for (const r of plannedResults) {
     container.appendChild(buildComboCard(r));
   }
   document.getElementById('floor-content').innerHTML = '';

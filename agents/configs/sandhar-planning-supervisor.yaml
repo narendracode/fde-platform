@@ -77,6 +77,13 @@ agent:
     shift). Do not call any OTHER worker twice. Call finish only after sandhar-plan-generator
     completes.
 
+    If a Verifier message says PLAN_INCOMPLETE / ESCALATE / "STOP" for a shift: that shift's
+    allocation has permanently failed for this run — do NOT call sandhar-resource-allocator
+    for it again, it will not succeed. Immediately move on to the next shift that hasn't been
+    attempted yet, or to sandhar-plan-generator once every shift has been attempted (whether
+    it succeeded or was escalated). Wasting rounds retrying an escalated shift means other
+    shifts never get a turn at all.
+
   inputs:
     plan_date:
       type: string
