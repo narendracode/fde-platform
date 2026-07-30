@@ -374,3 +374,67 @@ Phase 5 → 6                           — Track B, parallel to Track A
 Phase 7 → 9 (and 8 parallel to 7)     — Track C, needs Phase 1-2 from Track A
 Phase 10                              — last, needs 1, 2, 7, 9
 ```
+
+---
+
+## 12. UI changes, end to end
+
+Grounded in the actual current templates (`src/fde_agent/templates/propguru/`: `dashboard.html`, `deals.html`, `evaluation.html`, `master.html`, `simulation.html`, `_refine_preview_propguru-evaluation.html`) and the sidebar nav in `base.html` (Dashboard → Deals → Evaluation → Master Data → Simulation, all fetch-driven client-side rendering against JSON API endpoints, no server-side Jinja loops for data tables). New UI is additive and follows the same patterns already in place — tabbed sections in `master.html`, a fetch-and-render JS pattern for tables, a `price-display` hero block and `meta-grid` cards in `evaluation.html` — rather than introducing a new UI framework or convention.
+
+### 12.1 New: Inventory page (`/propguru/inventory`)
+
+One new sidebar entry, positioned between **Deals** and **Master Data** (it's upstream of a deal existing at all). Two views:
+
+**List view** — a `master.html`-style table (fetch-rendered) of everything in `propguru_inventory.reference`, with:
+- A **"Sync from CRM"** button (Phase 1) — calls the sync endpoint, shows a spinner, then a small result toast ("42 synced, 2 failed") backed by `sync_runs`.
+- Duplicate groups **visually collapsed**: only the canonical row shown by default, with a "3 duplicates" expandable link revealing the others and why they lost (`canonical_selection_reason`) — this is the UI surface for §3.5.
+- A per-row **readiness badge** (Phase 10, but the badge itself can exist from Phase 1 onward showing partial state): `⚪ Synced` → `🟡 Enriching` → `🟢 Ready to evaluate`, so Ops always knows where an inventory sits in the pipeline without opening it.
+- Filters for city/status, matching the existing tab/filter conventions in `master.html` and `deals.html`.
+
+**Detail view** (click a row) — the operational heart of Track A/C, laid out as a step checklist rather than a form, since the stages are now explicitly decoupled (§5.1.1):
+
+```
+① Mandatory data          ✅  (from CRM — read-only, mirrors MySQL exactly)
+② Enrichment               🟡  8/13 fields found  [Run Enrichment]
+③ Derived scores           ⚪  Not started          [Run Derived Scoring]
+④ Ready to evaluate        ⚪  blocked on ②③
+                                              [Create Deal →]
+```
+- Each scraped field in step ② shown with its value, confidence %, source URL, and a per-field **"Verify" / "Reject"** action for the analyst — same override discipline as the existing `source: agent|analyst` pattern on evaluation scores.
+- Step ③ lists each derived score (builder, society, water, vastu, distance-to-X, …) the same way scores are listed today, before any deal/report exists.
+- The **"Create Deal"** button (Phase 3) is disabled until steps ②③ clear the readiness gate (Phase 10) or is allowed with an explicit "proceed anyway, data incomplete" override for early phases before the gate is strict.
+- Once a deal exists, this page shows a **"View Deal →"** link instead, so Ops doesn't accidentally create duplicate deals from the same inventory.
+
+This page ships incrementally exactly along the phases: the list view and step ① exist from Phase 1; the "Run Enrichment" button lights up in Phase 7; "Run Derived Scoring" in Phase 9; the strict readiness gate in Phase 10. Nothing about the page's layout changes between phases — buttons just go from disabled/absent to functional.
+
+### 12.2 Changed: Deals page (`deals.html`)
+
+Each deal row gains a small back-link to its source inventory (`INV-1044 ↗`), and the "Evaluate" action, when clicked on a deal whose inventory isn't marked ready (Phase 10), shows a blocking toast — *"Enrichment/derived scoring incomplete — finish on the Inventory page first"* — with a direct link, instead of silently launching the LangGraph pipeline against defaults. Before Phase 10 ships, this is informational only (a warning, not a hard block).
+
+### 12.3 Changed: Evaluation report page (`evaluation.html`)
+
+The single biggest visual change, landing with **Phase 5**:
+
+- The current `price-display` hero (one big number, `id="rpt-price"`, labeled "recommended acquisition price") becomes a **three-point range display** — X (floor) — Y (ceiling) — Z (listing price) — e.g. a horizontal bar with three labeled ticks, X and Y as the acceptable band and Z marked above it as the opening/listing figure. `rpt-premium`/`rpt-score`/`rpt-confidence` meta-cards stay as-is; `rpt-base` stays as-is.
+- A new **"Price Adjustments" panel** (Phase 6, BRE) — a simple list, same visual weight as the existing `reasoning-box`, showing each fired BRE rule in plain English with its effect (mirrors how grader flags are already surfaced today): *"Y −5% — unregistered property · Z +8% — standard negotiation buffer."* This is the UI surface for `propguru_bre_rule_applications` and is what makes BRE adjustments legible to an analyst rather than a black-box shift in the numbers.
+- The existing per-category score blocks (`category-block`, currently amenity/location/property/society/vastu) gain new categories as they ship (builder, water, society-quality, distance-based) — no structural change, just more blocks, exactly how `vastu` was added.
+- Approve/Reject/Refine/Re-run action row is unchanged in shape; "Approve" now locks in `final_price` derived from the analyst's confirmed Y (or X/Y/Z trio, per how §7.4's schema lands) instead of a single number.
+
+### 12.4 Changed: Refine canvas (`_refine_preview_propguru-evaluation.html`)
+
+Same live-recalculation behavior as today, but the preview partial now recomputes and displays X/Y/Z together (never just one), so an analyst adjusting a score sees all three shift in sync — consistent with the single-source-of-truth requirement in §7.2 that this partial must never re-derive the formula independently of `calculate_price`.
+
+### 12.5 New tabs in Master Data (`master.html`)
+
+Two new tabs alongside the existing **Channel Partners / Evaluation Criteria / Properties / Market Comps**, using the exact same tab-switch + fetch-render JS pattern already implemented:
+- **⚖️ BRE Rules** (Phase 6) — list/add/edit rows from `propguru_bre_rules` (scope, condition, effect, priority, active toggle). A minimal table editor is enough for the POC; a friendlier condition-builder UI is a later nice-to-have, not a blocker.
+- **🌆 City / Locality Scores** (Phase 9) — simple editable table for `propguru_city_scores` / `propguru_locality_scores`, same shape as the existing Market Comps tab.
+
+### 12.6 End-to-end walkthrough (post all phases)
+
+1. Ops opens **Inventory**, clicks **Sync from CRM** — new/updated MySQL inventories appear, duplicates auto-collapsed to one canonical row each.
+2. Ops opens a canonical inventory, clicks **Run Enrichment** then **Run Derived Scoring** — badges turn green as each completes; scraped fields can be spot-verified inline.
+3. Once ready, Ops clicks **Create Deal** — it appears on the familiar **Deals** page like any deal today, tagged back to its source inventory.
+4. Deal Manager clicks **▶ Evaluate** exactly as today — the pipeline is now faster/cheaper since it only runs BRE + price calc + verify (all scoring was precomputed in step 2).
+5. Analyst opens the evaluation report, sees the **X–Y–Z range bar** and the **Price Adjustments** panel explaining any BRE-driven shifts, reviews category scores (now including builder/water/society/distance/vastu), and Approves/Refines/Rejects exactly as today.
+6. **After Phase 10**: steps 1–2 stop requiring clicks — new inventory flows straight to "ready to evaluate" automatically, and the Inventory page becomes a monitoring/exception view (Ops only opens it when something failed or a duplicate needs a manual override) rather than a per-record action queue.
