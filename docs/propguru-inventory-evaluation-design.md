@@ -120,9 +120,9 @@ The existing platform already trends toward **less LLM, more deterministic serve
 
 | Lifecycle stage (as described) | Implementation | LLM needed? | Trigger |
 |---|---|---|---|
-| 1. Read mandatory fields | Sync job (§3.3) + repurposed **`propguru-data-collector`** agent (revived, now reads the Postgres mirror, creates the draft report/property/deal) | No | Manual "Sync now" (Phase 1) → Celery beat schedule (Phase 2) — §3.3 |
-| 2. Scrape web + 99acres/housing.com | **`propguru-enrichment-scraper`** — standalone leaf agent, not a supervisor worker | Yes — unstructured web content genuinely needs extraction/judgment | Manual "Enrich" button per inventory (Phase 1) → auto-fired on new canonical inventory (Phase 2) — §5.1.1 |
-| 3. Calculate/predict/fill derived data | Deterministic Python for anything with a formula (distance buckets, floor/age/facing — extending `pre_evaluate`, no LLM, no separate trigger needed — runs inline whenever read); qualitative scores (builder/society/water/vastu) via standalone leaf agents, vastu pattern | Only for qualitative/reputation scores | Manual "Score" button per inventory (Phase 1) → auto-fired after enrichment completes (Phase 2) — §5.1.1 |
+| 1. Read mandatory fields | Sync job (§3.3) + repurposed **`propguru-data-collector`** agent (revived, now reads the Postgres mirror, creates the draft report/property/deal) | No | Manual "Sync now" (manual mode) → Celery beat schedule (automated mode) — §3.3 |
+| 2. Scrape web + 99acres/housing.com | **`propguru-enrichment-scraper`** — standalone leaf agent, not a supervisor worker | Yes — unstructured web content genuinely needs extraction/judgment | Manual "Enrich" button per inventory (manual mode) → auto-fired on new canonical inventory (automated mode) — §5.1.1 |
+| 3. Calculate/predict/fill derived data | Deterministic Python for anything with a formula (distance buckets, floor/age/facing — extending `pre_evaluate`, no LLM, no separate trigger needed — runs inline whenever read); qualitative scores (builder/society/water/vastu) via standalone leaf agents, vastu pattern | Only for qualitative/reputation scores | Manual "Score" button per inventory (manual mode) → auto-fired after enrichment completes (automated mode) — §5.1.1 |
 | 4. Read the BRE | Deterministic service/tool: `propguru_apply_bre_rules` | No — must be deterministic and auditable since it moves money | Automatic, inside the live evaluation run |
 | 5. Calculate final X, Y, Z | Extended `propguru-evaluator` + extended `calculate_price` endpoint | No new LLM logic — existing agent already calls `propguru_calculate_price`; only the endpoint's output shape changes | Automatic, inside the live evaluation run |
 | 6. Verify and refine | Existing verification loop (`propguru_verifier.py`) + refine canvas, both extended for 3 numbers and new criteria categories | Existing agents, extended thresholds | Automatic, inside the live evaluation run |
@@ -139,9 +139,9 @@ The existing platform already trends toward **less LLM, more deterministic serve
 - **Cost control before it's spent**: a manual button means Ops decides which inventories are worth the scrape/LLM spend *before* running a full evaluation, rather than every draft evaluation silently incurring it.
 - **No new platform mechanism required**: the platform already supports exactly this shape — `propguru-evaluation-refiner` is already a leaf agent invoked outside the supervisor graph, and `POST /api/v1/agents/{name}/run` (PFR-012) already exists as a generic one-off trigger. Enrichment and each qualitative scorer register the same way: a normal agent config, simply never added to `propguru-evaluation-supervisor.yaml`'s `workers:` list. The UI "button click" is just a call to this existing endpoint scoped to an `inventory_id`.
 
-**Phased trigger model** (manual → automatic, with zero pipeline redesign in between):
-- **Phase 1 (now)**: an Ops/analyst-facing button per inventory — "Sync from CRM", "Run enrichment", "Run derived scoring" — each a thin API call to `POST /agents/{name}/run` (or the plain sync endpoint for stage 1, which isn't an agent at all).
-- **Phase 2 (later)**: the same endpoints are called by a system trigger instead of a click — e.g. a Celery task fired immediately after a new canonical inventory is synced (§3.5), chaining sync → enrichment → derived scoring automatically. Because the trigger is external to the agent/job itself, this is a caller change only, not a redesign.
+**Trigger model** (manual → automatic, with zero pipeline redesign in between):
+- **Manual mode (built first)**: an Ops/analyst-facing button per inventory — "Sync from CRM", "Run enrichment", "Run derived scoring" — each a thin API call to `POST /agents/{name}/run` (or the plain sync endpoint for stage 1, which isn't an agent at all).
+- **Automated mode (built later — see §11 Phase 8)**: the same endpoints are called by a system trigger instead of a click — e.g. a Celery task fired immediately after a new canonical inventory is synced (§3.5), chaining sync → enrichment → derived scoring automatically. Because the trigger is external to the agent/job itself, this is a caller change only, not a redesign.
 
 **Retrofit note**: `propguru-vastu-scorer` is already a supervisor worker today and falls squarely into "derived/qualitative scoring" under this same reasoning — it should be pulled out of `propguru-evaluation-supervisor.yaml`'s worker list and converted to the same standalone-leaf-agent pattern as part of this work, not left as the one exception. It's re-scored on every evaluation run today for no benefit, since Vastu compliance doesn't change between an evaluation and its retries/refinements.
 
@@ -277,10 +277,100 @@ Add `price_floor_x`, `price_ceiling_y`, `listing_price_z` (`recommended_price`/`
 | N× qualitative derived-score agents (builder, society, water, …) | LangGraph react agents, vastu pattern, **standalone leaf** — not supervisor workers (§5.1.1) | New (repeat of existing pattern) |
 | `propguru-vastu-scorer` | Existing supervisor worker | **Retrofitted** to standalone leaf agent (§5.1.1) |
 | Manual trigger buttons/endpoints (sync, enrich, score) | Calls to existing `POST /agents/{name}/run` (PFR-012) + sync endpoint | New UI only — no new platform mechanism |
-| Automation trigger (Phase 2) | Celery task chaining sync → enrichment → derived scoring on new canonical inventory | New, deferred — same endpoints as manual trigger |
+| Automation trigger (automated mode) | Celery task chaining sync → enrichment → derived scoring on new canonical inventory | New, deferred — same endpoints as manual trigger |
 | Readiness/staleness gate | Pre-flight check ahead of "Evaluate" | New |
 | Deterministic distance scoring | Extension of `pre_evaluate` + POI/maps tool | New tool, existing pattern |
 | `propguru_apply_bre_rules` | Deterministic tool/endpoint | New |
 | `calculate_price` → X/Y/Z | Extended existing endpoint | Modified, not duplicated |
 | `propguru-data-collector`, `propguru-market-analyst` | Existing orphaned agents | Repurposed |
 | `simulation.py` seed data | Existing hardcoded lists | Replaced with inventory-derived generation |
+
+---
+
+## 11. Phased implementation plan
+
+Ordered so each phase is independently shippable and testable — nothing in an earlier phase requires a later phase to exist, and the riskiest/least-certain items (ToS review, geocoding, the X/Y/Z semantics question) are deferred to the phase that actually needs them rather than blocking everything up front. Four phases are called out as **parallel tracks** — they don't depend on each other and can be built in any order, or by different people at the same time, once their own prerequisites (noted per phase) are met.
+
+### Phase 0 — Vastu retrofit (quick win, no dependencies)
+
+Convert the already-shipped `propguru-vastu-scorer` from a supervisor worker to a standalone leaf agent (§5.1.1), triggered manually instead of running on every evaluation attempt.
+
+- **Ships**: updated `propguru-evaluation-supervisor.yaml` (worker removed), a manual "Score Vastu" trigger calling the existing `POST /agents/{name}/run`.
+- **Why first**: it's the cheapest possible way to prove the "standalone leaf agent + manual button" mechanism end-to-end, using an agent that already works — before betting the pattern on brand-new agents in Phases 5–6. Pure token-cost win with near-zero risk since no new agent logic is written.
+- **Depends on**: nothing.
+- **Test**: existing Vastu scoring still produces the same result, now via manual trigger; evaluation runs faster/cheaper since it's no longer re-scored per attempt.
+
+### Phase 1 — MySQL → Postgres inventory mirror
+
+- **Ships**: `propguru_inventory` schema, `reference` + `sync_runs` tables, migration; read-only MySQL driver/connection scoped to a strict column whitelist (§3.2 — mandatory `inventories` columns + the `inventory_societies → localities → micro_markets → cities` chain only, never `customers`); manual "Sync now" trigger endpoint.
+- **Ships nothing else** — zero change to the existing evaluation pipeline, deals, or properties. Purely additive.
+- **Depends on**: nothing.
+- **Test**: inspect `propguru_inventory.reference` after a manual sync; confirm row counts, confirm no PII columns present, confirm resolved locality/city/builder fields are correct for a handful of known societies.
+
+### Phase 2 — Duplicate resolution (canonicalization)
+
+- **Ships**: `duplicate_group_key`, `is_canonical`, `canonical_inventory_id`, `canonical_selection_reason` columns and the selection logic (§3.5) added to the Phase 1 sync job.
+- **Depends on**: Phase 1.
+- **Test**: pick a handful of known duplicate groups (same society/tower/flat_number across CPs) in `crm.sql`, confirm the expected row wins canonical status and the reason string is sensible.
+
+### Phase 3 — Inventory → deal/property intake
+
+- **Ships**: `source_inventory_id` column on `propguru_properties`; repurposed `propguru-data-collector` (or a plain deterministic endpoint) that creates a draft property + deal + evaluation report from a canonical inventory row, manually triggered ("Create deal from inventory").
+- **Depends on**: Phase 1, 2.
+- **Test**: pick a canonical inventory, create a deal from it, confirm the rest of the app (deal pipeline, evaluation trigger) treats it exactly like any deal created today.
+
+### Phase 4 — Seed data replacement & cleanup
+
+- **Ships**: `simulation.py`'s hardcoded `_PROPERTIES`/`_deals` replaced by a generation script sampling real (PII-scrubbed) canonical inventories through the Phase 1–3 path; `_MARKET_COMPS` cross-referenced to the sampled localities; final disposition of `propguru-market-analyst.yaml` (repurposed in a later phase or deleted if unused by then); `/simulation/reset` updated to leave `propguru_inventory.*` untouched by default (§8.2).
+- **Depends on**: Phase 1, 2, 3.
+- **Test**: `make seed` produces a realistic, demoable deal pipeline sourced from real inventory data; `/simulation/reset` + `/simulation/seed` round-trip cleanly.
+
+*— end of the foundational "Track A" chain. Phases 5–7 below are independent of each other and of Track A, except where noted, and can be sequenced in any order relative to Phases 1–4.*
+
+### Phase 5 — X / Y / Z pricing model — Track B, parallelizable with Phases 1–4
+
+- **Blocked on**: resolving §7.3 (confirm the actual negotiation mechanics/audience for Z) before formula sign-off — this should be the first thing settled once this phase starts, not discovered mid-build.
+- **Ships**: `calculate_price` extended to emit `price_floor_x` / `price_ceiling_y` / `listing_price_z`; refine-preview partial (`pages.py`) and code-grader price-sanity check updated to match (single source of truth preserved, §7.2); `propguru_evaluation_reports` schema migration.
+- **Depends on**: nothing from Track A — testable entirely against today's existing deals/criteria, no inventory data required.
+- **Test**: run evaluation on an existing seeded deal, confirm `X ≤ Y ≤ Z` and the refine canvas / code grader agree on the same three numbers.
+
+### Phase 6 — Business Rule Engine (BRE) — Track B, follows Phase 5
+
+- **Ships**: `propguru_bre_rules`, `propguru_bre_rule_applications` tables; deterministic `propguru_apply_bre_rules` tool wired into `calculate_price` after Phase 5's X/Y/Z exists; minimal rule management (direct DB rows or a simple API is enough for a POC — a full Ops UI can follow once rule volume justifies it).
+- **Depends on**: Phase 5 (BRE adjusts X/Y/Z, which must exist first).
+- **Test**: author 2-3 synthetic rules (e.g. "unregistered property → Y −5%"), confirm they fire correctly and show up in the audit trail against a test report.
+
+### Phase 7 — Enrichment scraping agent — Track C, parallelizable with Track B
+
+- **Ships**: `propguru_inventory.enrichment` table; `propguru-enrichment-scraper` standalone leaf agent (§5.1.1); manual "Enrich" trigger per inventory. Start with generic web search only for fields without a direct source — defer `acres_99_listing_url`/housing.com-specific scraping until the ToS question (§9.2) is resolved, since the society-level URL lookup and generic search cover most fields without touching a specific site's HTML.
+- **Depends on**: Phase 1, 2 (needs synced canonical inventories to enrich).
+- **Test**: run enrichment manually on a handful of canonical inventories, spot-check scraped fields against source URLs, confirm `.reference` is never written to (only `.enrichment`).
+
+### Phase 8 — Deterministic distance scores + geocoding — Track C, parallelizable with Phase 7
+
+- **Blocked on**: §9.3 — no lat/long exists anywhere in the current MySQL chain; this phase must first add a geocoding step (address/society name → lat/long) before any distance scoring can run.
+- **Ships**: geocoding on intake (Phase 3) or enrichment (Phase 7); POI/maps tool; distance-to-{station, airport, mall, school, hospital, police} scoring extending `pre_evaluate`'s existing proximity-bucket formula (no LLM).
+- **Depends on**: Phase 3 (property record to attach coordinates to).
+- **Test**: verify computed distances against manually-checked map distances for a few known addresses.
+
+### Phase 9 — Qualitative derived-score agents — Track C, follows Phase 7
+
+- **Ships**: new `propguru_evaluation_criteria` rows + standalone leaf agents (vastu pattern, per Phase 0's proven mechanism) for builder/society/water score, etc.; area-grain reference tables `propguru_city_scores`/`propguru_locality_scores` as Ops-managed master data (no agent needed for these).
+- **Depends on**: Phase 0 (pattern proven), Phase 7 (some scores may want scraped review content as input).
+- **Test**: manually trigger each new scorer against a sample inventory, confirm scores land in `propguru_evaluation_scores` and flow into `score_factor` with no changes to `calculate_price`'s aggregation loop.
+
+### Phase 10 — Automation & readiness gate — final phase, depends on everything above
+
+- **Ships**: the automated-mode trigger (§5.1.1) — a Celery task chaining sync → enrichment → derived scoring automatically on new canonical inventory; the readiness/staleness gate blocking "Evaluate" when precomputed data is missing or stale.
+- **Depends on**: Phases 1, 2, 7, 9 all existing and stable in manual mode first — automating an unproven pipeline just automates the failures.
+- **Test**: drop a new inventory into MySQL, confirm it flows through sync → enrichment → derived scoring → ready-for-evaluation with no manual clicks; confirm the gate correctly blocks evaluation on an inventory that hasn't been through the pipeline yet.
+
+### Suggested sequencing at a glance
+
+```
+Phase 0 (Vastu retrofit)              — anytime, no deps
+Phase 1 → 2 → 3 → 4                   — Track A, foundational
+Phase 5 → 6                           — Track B, parallel to Track A
+Phase 7 → 9 (and 8 parallel to 7)     — Track C, needs Phase 1-2 from Track A
+Phase 10                              — last, needs 1, 2, 7, 9
+```
