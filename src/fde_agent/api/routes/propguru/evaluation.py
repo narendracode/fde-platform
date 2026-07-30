@@ -26,11 +26,13 @@ from fde_agent.db.models import (
     AgentRun,
     PropguruBreRule,
     PropguruBreRuleApplication,
+    PropguruCityScore,
     PropguruDeal,
     PropguruEvaluationCriteria,
     PropguruEvaluationReport,
     PropguruEvaluationScore,
     PropguruInventoryReference,
+    PropguruLocalityScore,
     PropguruMarketComp,
     PropguruProperty,
 )
@@ -770,6 +772,46 @@ async def calculate_price(
                 select(PropguruProperty).where(PropguruProperty.id == deal_for_bre.property_id)
             )
         ).scalar_one_or_none()
+
+        # Area-grain reputation scores (Phase 9, design doc §5.3/§7.2) — Ops-
+        # managed city/locality master data, looked up by name (not FK-linked
+        # to the property) so BRE rules can condition on them alongside the
+        # inventory-derived fields below. Missing rows leave these keys absent
+        # from bre_context, which rule_condition_met already treats as "not
+        # met" (fail-open, same as every other optional BRE field).
+        if prop_for_bre and prop_for_bre.city:
+            city_score_row = (
+                await session.execute(
+                    select(PropguruCityScore).where(
+                        PropguruCityScore.city_name == prop_for_bre.city
+                    )
+                )
+            ).scalar_one_or_none()
+            if city_score_row:
+                bre_context.update(
+                    {
+                        "city_score": city_score_row.city_score,
+                        "weather_score": city_score_row.weather_score,
+                    }
+                )
+        if prop_for_bre and prop_for_bre.locality:
+            # locality_name alone isn't unique across cities (the table's real
+            # key is locality_name + city_name) — filter by both when the
+            # property has a city, to avoid MultipleResultsFound.
+            locality_q = select(PropguruLocalityScore).where(
+                PropguruLocalityScore.locality_name == prop_for_bre.locality
+            )
+            if prop_for_bre.city:
+                locality_q = locality_q.where(PropguruLocalityScore.city_name == prop_for_bre.city)
+            locality_score_row = (await session.execute(locality_q)).scalars().first()
+            if locality_score_row:
+                bre_context.update(
+                    {
+                        "locality_score": locality_score_row.locality_score,
+                        "pet_friendly_index": locality_score_row.pet_friendly_index,
+                    }
+                )
+
         if prop_for_bre and prop_for_bre.source_inventory_id:
             ref_for_bre = (
                 await session.execute(

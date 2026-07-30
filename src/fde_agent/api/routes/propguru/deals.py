@@ -1,8 +1,9 @@
 """Propguru deal CRUD + stage transition endpoints."""
+
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -37,7 +38,10 @@ VALID_STAGES = [
 
 # ── Serializers ────────────────────────────────────────────────────────────────
 
-def _deal_out(d: PropguruDeal, prop: PropguruProperty | None = None, cp: PropguruChannelPartner | None = None) -> dict[str, Any]:
+
+def _deal_out(
+    d: PropguruDeal, prop: PropguruProperty | None = None, cp: PropguruChannelPartner | None = None
+) -> dict[str, Any]:
     entry: dict = {
         "id": str(d.id),
         "deal_code": d.deal_code,
@@ -70,6 +74,7 @@ def _deal_out(d: PropguruDeal, prop: PropguruProperty | None = None, cp: Propgur
             "pincode": prop.pincode,
             "latitude": prop.latitude,
             "longitude": prop.longitude,
+            "builder": prop.builder,
         }
     if cp:
         entry["sourcing_cp"] = {
@@ -87,17 +92,22 @@ async def _enrich_deal(d: PropguruDeal, session: AsyncSession) -> dict[str, Any]
     prop = None
     cp = None
     if d.property_id:
-        prop = (await session.execute(
-            select(PropguruProperty).where(PropguruProperty.id == d.property_id)
-        )).scalar_one_or_none()
+        prop = (
+            await session.execute(
+                select(PropguruProperty).where(PropguruProperty.id == d.property_id)
+            )
+        ).scalar_one_or_none()
     if d.sourcing_cp_id:
-        cp = (await session.execute(
-            select(PropguruChannelPartner).where(PropguruChannelPartner.id == d.sourcing_cp_id)
-        )).scalar_one_or_none()
+        cp = (
+            await session.execute(
+                select(PropguruChannelPartner).where(PropguruChannelPartner.id == d.sourcing_cp_id)
+            )
+        ).scalar_one_or_none()
     return _deal_out(d, prop, cp)
 
 
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
+
 
 class CreateDeal(BaseModel):
     property_id: str
@@ -118,6 +128,7 @@ class TriggerEvaluationRequest(BaseModel):
 
 
 # ── List / Get ─────────────────────────────────────────────────────────────────
+
 
 @router.get("/deals")
 async def list_deals(
@@ -140,15 +151,20 @@ async def get_deal(
 ):
     try:
         uid = uuid.UUID(deal_id)
-        deal = (await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))).scalar_one_or_none()
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))
+        ).scalar_one_or_none()
     except ValueError:
-        deal = (await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))).scalar_one_or_none()
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))
+        ).scalar_one_or_none()
     if not deal:
         raise HTTPException(status_code=404, detail=f"Deal '{deal_id}' not found")
     return await _enrich_deal(deal, session)
 
 
 # ── Create ─────────────────────────────────────────────────────────────────────
+
 
 @router.post("/deals", status_code=201)
 async def create_deal(
@@ -159,23 +175,43 @@ async def create_deal(
     # Resolve property
     try:
         pid = uuid.UUID(req.property_id)
-        prop = (await session.execute(select(PropguruProperty).where(PropguruProperty.id == pid))).scalar_one_or_none()
+        prop = (
+            await session.execute(select(PropguruProperty).where(PropguruProperty.id == pid))
+        ).scalar_one_or_none()
     except ValueError:
-        prop = (await session.execute(select(PropguruProperty).where(PropguruProperty.property_code == req.property_id))).scalar_one_or_none()
+        prop = (
+            await session.execute(
+                select(PropguruProperty).where(PropguruProperty.property_code == req.property_id)
+            )
+        ).scalar_one_or_none()
     if not prop:
         raise HTTPException(status_code=404, detail=f"Property '{req.property_id}' not found")
 
     # Resolve CP
     try:
         cpid = uuid.UUID(req.sourcing_cp_id)
-        cp = (await session.execute(select(PropguruChannelPartner).where(PropguruChannelPartner.id == cpid))).scalar_one_or_none()
+        cp = (
+            await session.execute(
+                select(PropguruChannelPartner).where(PropguruChannelPartner.id == cpid)
+            )
+        ).scalar_one_or_none()
     except ValueError:
-        cp = (await session.execute(select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == req.sourcing_cp_id))).scalar_one_or_none()
+        cp = (
+            await session.execute(
+                select(PropguruChannelPartner).where(
+                    PropguruChannelPartner.cp_code == req.sourcing_cp_id
+                )
+            )
+        ).scalar_one_or_none()
     if not cp:
-        raise HTTPException(status_code=404, detail=f"Channel Partner '{req.sourcing_cp_id}' not found")
+        raise HTTPException(
+            status_code=404, detail=f"Channel Partner '{req.sourcing_cp_id}' not found"
+        )
 
     if req.stage not in VALID_STAGES:
-        raise HTTPException(status_code=400, detail=f"Invalid stage '{req.stage}'. Must be one of: {VALID_STAGES}")
+        raise HTTPException(
+            status_code=400, detail=f"Invalid stage '{req.stage}'. Must be one of: {VALID_STAGES}"
+        )
 
     # Auto-generate deal_code
     count_result = await session.execute(select(PropguruDeal))
@@ -199,6 +235,7 @@ async def create_deal(
 
 # ── Stage Transition ───────────────────────────────────────────────────────────
 
+
 @router.patch("/deals/{deal_id}/stage")
 async def update_deal_stage(
     deal_id: str,
@@ -208,9 +245,13 @@ async def update_deal_stage(
 ):
     try:
         uid = uuid.UUID(deal_id)
-        deal = (await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))).scalar_one_or_none()
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))
+        ).scalar_one_or_none()
     except ValueError:
-        deal = (await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))).scalar_one_or_none()
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))
+        ).scalar_one_or_none()
     if not deal:
         raise HTTPException(status_code=404, detail=f"Deal '{deal_id}' not found")
 
@@ -220,13 +261,14 @@ async def update_deal_stage(
     deal.stage = req.stage
     if req.notes:
         deal.notes = req.notes
-    deal.updated_at = datetime.now(timezone.utc)
+    deal.updated_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(deal)
     return await _enrich_deal(deal, session)
 
 
 # ── Evaluation Trigger ─────────────────────────────────────────────────────────
+
 
 @router.post("/deals/{deal_id}/evaluate")
 async def trigger_evaluation(
@@ -238,9 +280,13 @@ async def trigger_evaluation(
     """Trigger the evaluation agent pipeline for a deal."""
     try:
         uid = uuid.UUID(deal_id)
-        deal = (await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))).scalar_one_or_none()
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))
+        ).scalar_one_or_none()
     except ValueError:
-        deal = (await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))).scalar_one_or_none()
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))
+        ).scalar_one_or_none()
     if not deal:
         raise HTTPException(status_code=404, detail=f"Deal '{deal_id}' not found")
 
@@ -252,7 +298,7 @@ async def trigger_evaluation(
 
     # Advance stage to evaluation_pending
     deal.stage = "evaluation_pending"
-    deal.updated_at = datetime.now(timezone.utc)
+    deal.updated_at = datetime.now(UTC)
 
     # Lookup the supervisor agent
     agent_result = await session.execute(
@@ -271,12 +317,14 @@ async def trigger_evaluation(
         )
 
     # Check no active run already exists for this deal
-    in_progress = (await session.execute(
-        select(AgentRun)
-        .where(AgentRun.status.in_(["pending", "running"]))
-        .where(AgentRun.input["extra_context"]["deal_id"].astext == str(deal.id))
-        .limit(1)
-    )).scalar_one_or_none()
+    in_progress = (
+        await session.execute(
+            select(AgentRun)
+            .where(AgentRun.status.in_(["pending", "running"]))
+            .where(AgentRun.input["extra_context"]["deal_id"].astext == str(deal.id))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
     if in_progress:
         raise HTTPException(
             status_code=409,
@@ -327,6 +375,7 @@ async def trigger_evaluation(
 
     try:
         from fde_agent.queue.tasks import run_agent_task
+
         run_agent_task.delay(
             run_id=str(run.id),
             agent_name="propguru-evaluation-supervisor",

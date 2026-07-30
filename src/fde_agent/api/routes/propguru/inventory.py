@@ -406,6 +406,7 @@ async def create_deal_from_inventory(
         floor_number=ref.floor_number,
         total_floors=ref.total_floor,
         building_age_years=ref.society_age_years,
+        builder=ref.builder,
         latitude=lat,
         longitude=lon,
         source_inventory_id=inventory_id,

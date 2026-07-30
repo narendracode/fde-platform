@@ -659,6 +659,10 @@ class PropguruProperty(Base):
     facing: Mapped[str | None] = mapped_column(String(20))
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
+    # Copied from the source inventory's society at intake (Phase 9) — needed
+    # by propguru-builder-scorer, which otherwise has no way to know the
+    # builder name (it lived only on propguru_inventory.reference before).
+    builder: Mapped[str | None] = mapped_column(String(255))
     # Soft reference to propguru_inventory.reference.inventory_id (Phase 3, design
     # doc §3.4) — deliberately no FK constraint; see migration 024 for rationale.
     source_inventory_id: Mapped[str | None] = mapped_column(String(50), index=True)
@@ -759,6 +763,46 @@ class PropguruMarketComp(Base):
     data_source: Mapped[str | None] = mapped_column(String(100))
     as_of_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# ── Area-grain reference scores (Phase 9, design doc §5.3) ────────────────────
+# Ops-managed master data, same spirit as PropguruMarketComp — these don't vary
+# per deal within the same city/locality, so they're NOT scored via
+# propguru_evaluation_criteria (that would mean every deal in the same city
+# re-deriving an identical "city score"). Consumed as BRE condition context in
+# calculate_price, not as weighted criteria.
+
+
+class PropguruCityScore(Base):
+    __tablename__ = "propguru_city_scores"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    city_name: Mapped[str] = mapped_column(String(100), unique=True, nullable=False, index=True)
+    city_score: Mapped[float | None] = mapped_column(Float)
+    weather_score: Mapped[float | None] = mapped_column(Float)
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PropguruLocalityScore(Base):
+    __tablename__ = "propguru_locality_scores"
+    __table_args__ = (
+        UniqueConstraint(
+            "locality_name", "city_name", name="ux_propguru_locality_scores_locality_city"
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    locality_name: Mapped[str] = mapped_column(String(150), nullable=False, index=True)
+    city_name: Mapped[str | None] = mapped_column(String(100))
+    locality_score: Mapped[float | None] = mapped_column(Float)
+    pet_friendly_index: Mapped[float | None] = mapped_column(Float)
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 # ── Business Rule Engine (Phase 6, design doc §6) ──────────────────────────────

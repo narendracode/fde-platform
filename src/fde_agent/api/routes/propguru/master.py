@@ -14,7 +14,9 @@ from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
     PropguruBreRule,
     PropguruChannelPartner,
+    PropguruCityScore,
     PropguruEvaluationCriteria,
+    PropguruLocalityScore,
     PropguruMarketComp,
     PropguruProperty,
 )
@@ -76,6 +78,7 @@ def _property_out(p: PropguruProperty) -> dict[str, Any]:
         "facing": p.facing,
         "latitude": p.latitude,
         "longitude": p.longitude,
+        "builder": p.builder,
         "created_at": p.created_at.isoformat(),
         "updated_at": p.updated_at.isoformat(),
     }
@@ -94,6 +97,31 @@ def _comp_out(c: PropguruMarketComp) -> dict[str, Any]:
         "data_source": c.data_source,
         "as_of_date": c.as_of_date.isoformat() if c.as_of_date else None,
         "created_at": c.created_at.isoformat(),
+    }
+
+
+def _city_score_out(c: PropguruCityScore) -> dict[str, Any]:
+    return {
+        "id": str(c.id),
+        "city_name": c.city_name,
+        "city_score": c.city_score,
+        "weather_score": c.weather_score,
+        "notes": c.notes,
+        "created_at": c.created_at.isoformat(),
+        "updated_at": c.updated_at.isoformat(),
+    }
+
+
+def _locality_score_out(l: PropguruLocalityScore) -> dict[str, Any]:
+    return {
+        "id": str(l.id),
+        "locality_name": l.locality_name,
+        "city_name": l.city_name,
+        "locality_score": l.locality_score,
+        "pet_friendly_index": l.pet_friendly_index,
+        "notes": l.notes,
+        "created_at": l.created_at.isoformat(),
+        "updated_at": l.updated_at.isoformat(),
     }
 
 
@@ -155,6 +183,7 @@ class UpdateProperty(BaseModel):
     total_floors: int | None = None
     building_age_years: int | None = None
     facing: str | None = None
+    builder: str | None = None
 
 
 class UpdateCriterion(BaseModel):
@@ -188,6 +217,33 @@ class UpdateBreRule(BaseModel):
     effect_confidence: str | None = None
     priority: int | None = None
     is_active: bool | None = None
+
+
+class CreateCityScore(BaseModel):
+    city_name: str
+    city_score: float | None = None
+    weather_score: float | None = None
+    notes: str | None = None
+
+
+class UpdateCityScore(BaseModel):
+    city_score: float | None = None
+    weather_score: float | None = None
+    notes: str | None = None
+
+
+class CreateLocalityScore(BaseModel):
+    locality_name: str
+    city_name: str | None = None
+    locality_score: float | None = None
+    pet_friendly_index: float | None = None
+    notes: str | None = None
+
+
+class UpdateLocalityScore(BaseModel):
+    locality_score: float | None = None
+    pet_friendly_index: float | None = None
+    notes: str | None = None
 
 
 # ── Channel Partner endpoints ──────────────────────────────────────────────────
@@ -393,6 +449,144 @@ async def update_bre_rule(
     await session.commit()
     await session.refresh(rule)
     return _bre_rule_out(rule)
+
+
+# ── City / Locality Score endpoints (Phase 9, design doc §5.3/§9/§12.5) ────────
+# Area-grain, Ops-managed reference master data — same minimal-CRUD spirit as
+# BRE Rules above (§11 Phase 6's "a simple API is enough for a POC"). These
+# don't vary per deal within the same city/locality, so they're edited here
+# directly rather than re-derived by an agent per evaluation (§5.3).
+
+
+@router.get("/city-scores")
+async def list_city_scores(
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    rows = (
+        (await session.execute(select(PropguruCityScore).order_by(PropguruCityScore.city_name)))
+        .scalars()
+        .all()
+    )
+    return [_city_score_out(c) for c in rows]
+
+
+@router.post("/city-scores", status_code=201)
+async def create_city_score(
+    req: CreateCityScore,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    existing = (
+        await session.execute(
+            select(PropguruCityScore).where(PropguruCityScore.city_name == req.city_name)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(
+            status_code=409, detail=f"City '{req.city_name}' already has a score row"
+        )
+    row = PropguruCityScore(**req.model_dump())
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return _city_score_out(row)
+
+
+@router.put("/city-scores/{city_id}")
+async def update_city_score(
+    city_id: str,
+    req: UpdateCityScore,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    try:
+        uid = uuid.UUID(city_id)
+        row = (
+            await session.execute(select(PropguruCityScore).where(PropguruCityScore.id == uid))
+        ).scalar_one_or_none()
+    except ValueError:
+        row = (
+            await session.execute(
+                select(PropguruCityScore).where(PropguruCityScore.city_name == city_id)
+            )
+        ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"City score '{city_id}' not found")
+    for field, value in req.model_dump(exclude_none=True).items():
+        setattr(row, field, value)
+    await session.commit()
+    await session.refresh(row)
+    return _city_score_out(row)
+
+
+@router.get("/locality-scores")
+async def list_locality_scores(
+    city_name: str | None = Query(None),
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    q = select(PropguruLocalityScore).order_by(
+        PropguruLocalityScore.city_name, PropguruLocalityScore.locality_name
+    )
+    if city_name:
+        q = q.where(PropguruLocalityScore.city_name == city_name)
+    rows = (await session.execute(q)).scalars().all()
+    return [_locality_score_out(r) for r in rows]
+
+
+@router.post("/locality-scores", status_code=201)
+async def create_locality_score(
+    req: CreateLocalityScore,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    existing = (
+        await session.execute(
+            select(PropguruLocalityScore).where(
+                PropguruLocalityScore.locality_name == req.locality_name,
+                PropguruLocalityScore.city_name == req.city_name,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Locality '{req.locality_name}' ({req.city_name}) already has a score row",
+        )
+    row = PropguruLocalityScore(**req.model_dump())
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return _locality_score_out(row)
+
+
+@router.put("/locality-scores/{locality_id}")
+async def update_locality_score(
+    locality_id: str,
+    req: UpdateLocalityScore,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    try:
+        uid = uuid.UUID(locality_id)
+        row = (
+            await session.execute(
+                select(PropguruLocalityScore).where(PropguruLocalityScore.id == uid)
+            )
+        ).scalar_one_or_none()
+    except ValueError:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Locality score '{locality_id}' not found — use the row's UUID id, not a name",
+        )
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Locality score '{locality_id}' not found")
+    for field, value in req.model_dump(exclude_none=True).items():
+        setattr(row, field, value)
+    await session.commit()
+    await session.refresh(row)
+    return _locality_score_out(row)
 
 
 # ── Property endpoints ─────────────────────────────────────────────────────────

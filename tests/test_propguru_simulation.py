@@ -10,6 +10,7 @@ from __future__ import annotations
 from fde_agent.api.routes.propguru.simulation import (
     SEED_PER_CITY_CAP,
     SEED_SAMPLE_SIZE,
+    _area_scores_for_sample,
     _market_comps_for_sample,
     _select_seed_sample,
 )
@@ -116,3 +117,50 @@ class TestMarketCompsForSample:
         sample = [_ref("INV-1")]
         comps = _market_comps_for_sample(sample)
         assert "estimated" in comps[0]["data_source"].lower()
+
+
+class TestAreaScoresForSample:
+    def test_one_city_one_locality(self):
+        sample = [_ref("INV-1", city_name="Bengaluru", locality_name="Whitefield")]
+        cities, localities = _area_scores_for_sample(sample)
+        assert [c["city_name"] for c in cities] == ["Bengaluru"]
+        assert [l["locality_name"] for l in localities] == ["Whitefield"]
+        assert localities[0]["city_name"] == "Bengaluru"
+
+    def test_dedupes_repeated_city_and_locality(self):
+        sample = [
+            _ref("INV-1", city_name="Mumbai", locality_name="Bandra West"),
+            _ref("INV-2", city_name="Mumbai", locality_name="Bandra West"),
+            _ref("INV-3", city_name="Mumbai", locality_name="Andheri East"),
+        ]
+        cities, localities = _area_scores_for_sample(sample)
+        assert len(cities) == 1
+        assert {l["locality_name"] for l in localities} == {"Bandra West", "Andheri East"}
+
+    def test_spans_multiple_cities(self):
+        sample = [
+            _ref("INV-1", city_name="Mumbai", locality_name="Bandra West"),
+            _ref("INV-2", city_name="Pune", locality_name="Koregaon Park"),
+        ]
+        cities, _ = _area_scores_for_sample(sample)
+        assert {c["city_name"] for c in cities} == {"Mumbai", "Pune"}
+
+    def test_skips_missing_city_and_locality(self):
+        sample = [_ref("INV-1", city_name=None, locality_name=None)]
+        cities, localities = _area_scores_for_sample(sample)
+        assert cities == []
+        assert localities == []
+
+    def test_placeholder_scores_are_neutral_midpoint(self):
+        sample = [_ref("INV-1", city_name="Chennai", locality_name="Adyar")]
+        cities, localities = _area_scores_for_sample(sample)
+        assert cities[0]["city_score"] == 3.0
+        assert cities[0]["weather_score"] == 3.0
+        assert localities[0]["locality_score"] == 3.0
+        assert localities[0]["pet_friendly_index"] == 3.0
+
+    def test_notes_flag_placeholder_not_real_data(self):
+        sample = [_ref("INV-1", city_name="Chennai", locality_name="Adyar")]
+        cities, localities = _area_scores_for_sample(sample)
+        assert "placeholder" in cities[0]["notes"].lower()
+        assert "placeholder" in localities[0]["notes"].lower()

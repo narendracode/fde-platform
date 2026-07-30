@@ -10,7 +10,7 @@ Phase 2 — Model Grader (LLM-as-judge):
 
 Checks (Phase 1)
 ----------------
-1. Coverage      — at least MIN_COVERAGE of 31 criteria must be scored
+1. Coverage      — at least MIN_COVERAGE of 34 criteria must be scored
 2. Boolean       — boolean criteria must be exactly 0.0 or 1.0
 3. Price sanity  — X/Y/Z ordering (X <= Y <= Z) plus price_ceiling_y (Y) within
                    ±MAX_PRICE_DEVIATION of base_price (design doc §5.4 / §7)
@@ -43,10 +43,24 @@ _log = logging.getLogger(__name__)
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
 
-MIN_COVERAGE = 29  # out of 31 — FAIL if fewer than this are scored
+MIN_COVERAGE = 32  # out of 34 (30 core + vastu + 3 reputation) — same ~2-criterion
+# missing budget as before Phase 9 (29/31), bumped to keep pace with the new
+# CRIT-032/033/034 reputation criteria (see OPTIONAL_CATEGORIES below — these
+# are still counted here since coverage intentionally weighs the whole active
+# criteria pool, unlike the category zero-out check).
 MAX_PRICE_DEVIATION = 0.50  # ±50% from base_price
-HIGH_CONF_MIN_COVERAGE = 28  # ~90% of 31
+HIGH_CONF_MIN_COVERAGE = 31  # ~90% of 34
 HIGH_CONF_MIN_FACTOR = 0.60  # minimum score_factor for "high" confidence
+
+# Categories scored via standalone, manually-triggered agents (design doc
+# §5.1.1) rather than pre_evaluate/the live pipeline — e.g. "vastu" (Phase 0),
+# "reputation" (Phase 9). These are legitimately empty until an analyst opts
+# in, unlike amenity/location/property/society, which pre_evaluate always
+# populates. Excluded from the category zero-out check below — a bug found
+# while building Phase 9: without this, EVERY evaluation where Vastu wasn't
+# manually scored first would already fail CATEGORY_ZEROED, since Phase 0
+# shipped, undermining the entire point of making it optional.
+OPTIONAL_CATEGORIES = {"vastu", "reputation"}
 
 # Phase 2 — Model Grader
 MODEL_GRADER_PASS_THRESHOLD = 6.0  # weighted average out of 10.0
@@ -211,11 +225,15 @@ def _check_category_zeros(groups: dict[str, list], criteria: list[dict]) -> list
 
     Boolean criteria at 0 mean "amenity absent" — a valid score, not a missing one.
     Only flag a category if all its non-boolean criteria are zero or unscored.
+    OPTIONAL_CATEGORIES (vastu, reputation) are never flagged — they're
+    manually-triggered by design and legitimately empty by default.
     """
     crit_type: dict[str, str] = {str(c["id"]): c["scoring_type"] for c in criteria}
 
     crit_by_cat: dict[str, list[str]] = {}
     for c in criteria:
+        if c["category"] in OPTIONAL_CATEGORIES:
+            continue
         crit_by_cat.setdefault(c["category"], []).append(str(c["id"]))
 
     zeroed: list[str] = []

@@ -14,9 +14,11 @@ from fde_agent.api.routes.propguru.inventory import _run_sync, create_deal_from_
 from fde_agent.db.models import (
     PropguruBreRule,
     PropguruChannelPartner,
+    PropguruCityScore,
     PropguruDeal,
     PropguruEvaluationCriteria,
     PropguruInventoryReference,
+    PropguruLocalityScore,
     PropguruMarketComp,
     PropguruProperty,
 )
@@ -387,6 +389,41 @@ _CRITERIA = [
         "description": "Vastu Shastra compliance. 5=highly compliant (North/NE facing, auspicious layout), 3=neutral, 1=significant Vastu doshas (South-facing, inauspicious layout). Scored by AI using vastu-shastra knowledge base.",
         "sort_order": 31,
     },
+    # Reputation (3) — Phase 9, design doc §5.3/§11. Manually-triggered, optional
+    # category like vastu (see propguru_verifier.OPTIONAL_CATEGORIES). Distinct
+    # from the deterministic CRIT-027 (Society Type classification, scored from
+    # property master data) and CRIT-029 (Water Supply Quality, a physical
+    # infrastructure fact) — these three instead capture reputational signal
+    # gathered by web search: builder track record, society's lived-in
+    # reputation, and how reliable that water supply has actually been in
+    # practice, independent of the on-paper supply arrangement.
+    {
+        "criterion_code": "CRIT-032",
+        "name": "Builder Reputation",
+        "category": "reputation",
+        "weight": 5.0,
+        "scoring_type": "scale_1_5",
+        "description": "Builder/developer's market reputation and delivery track record, from web search. 5=top-tier builder with strong on-time delivery history, 3=average/mixed reviews, 1=poor reputation or history of delays/disputes.",
+        "sort_order": 32,
+    },
+    {
+        "criterion_code": "CRIT-033",
+        "name": "Society Reputation",
+        "category": "reputation",
+        "weight": 4.0,
+        "scoring_type": "scale_1_5",
+        "description": "Society/complex's lived-in reputation among residents (management, disputes, upkeep), from web search and resident reviews. 5=excellent reputation, 3=no notable issues found, 1=frequent resident complaints or disputes.",
+        "sort_order": 33,
+    },
+    {
+        "criterion_code": "CRIT-034",
+        "name": "Water Reliability Reputation",
+        "category": "reputation",
+        "weight": 3.0,
+        "scoring_type": "scale_1_5",
+        "description": "Real-world reliability of water supply in practice (independent of CRIT-029's on-paper arrangement), from resident reviews/local reports of shortages. 5=no reported shortages, 3=occasional/seasonal issues, 1=chronic shortage reports.",
+        "sort_order": 34,
+    },
 ]
 
 # BRE demo rules (Phase 6, design doc §6/§11) — hand-authored master data, like
@@ -474,6 +511,52 @@ def _select_seed_sample(refs: list[PropguruInventoryReference]) -> list[Propguru
         if len(sample) >= SEED_SAMPLE_SIZE:
             break
     return sample[:SEED_SAMPLE_SIZE]
+
+
+def _area_scores_for_sample(
+    sample: list[PropguruInventoryReference],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Derive placeholder city_scores / locality_scores rows for every
+    city/locality actually present in the sample (design doc §5.3/§11 Phase 9).
+
+    Unlike _market_comps_for_sample, there is no signal anywhere in the
+    mirror to derive real city/weather/locality/pet-friendly scores from —
+    these are genuinely Ops-managed master data (like propguru_market_comps'
+    own price fields started out). Seeded at a neutral 3.0/5 midpoint with a
+    'notes' field flagging them as placeholders, purely so every seeded deal's
+    city/locality has *a* row the BRE (§6) can look up and Ops can edit,
+    rather than leaving calculate_price's area-grain BRE context permanently
+    empty in the demo. Real values are an Ops master-data task, not something
+    this seed script can responsibly fabricate.
+    """
+    cities: set[str] = set()
+    localities: set[tuple[str, str | None]] = set()
+    for r in sample:
+        if r.city_name:
+            cities.add(r.city_name)
+        if r.locality_name:
+            localities.add((r.locality_name, r.city_name))
+
+    city_rows = [
+        {
+            "city_name": city,
+            "city_score": 3.0,
+            "weather_score": 3.0,
+            "notes": "placeholder — seeded from demo sample, not real market data (design doc §11 Phase 9)",
+        }
+        for city in sorted(cities)
+    ]
+    locality_rows = [
+        {
+            "locality_name": locality,
+            "city_name": city,
+            "locality_score": 3.0,
+            "pet_friendly_index": 3.0,
+            "notes": "placeholder — seeded from demo sample, not real market data (design doc §11 Phase 9)",
+        }
+        for locality, city in sorted(localities)
+    ]
+    return city_rows, locality_rows
 
 
 def _market_comps_for_sample(sample: list[PropguruInventoryReference]) -> list[dict[str, Any]]:
@@ -593,6 +676,18 @@ async def _seed_master_data(
     await session.flush()
     counts["market_comps"] = len(comps)
 
+    # 6. Area-grain reputation scores (Phase 9, design doc §5.3) — placeholder
+    # Ops-managed rows for every city/locality in the sample, so BRE context
+    # (evaluation.py:calculate_price) always has something to look up in the demo.
+    city_rows, locality_rows = _area_scores_for_sample(sample)
+    for c in city_rows:
+        session.add(PropguruCityScore(**c))
+    for loc in locality_rows:
+        session.add(PropguruLocalityScore(**loc))
+    await session.flush()
+    counts["city_scores"] = len(city_rows)
+    counts["locality_scores"] = len(locality_rows)
+
     await session.commit()
     counts["status"] = "seeded"
     return counts
@@ -630,6 +725,8 @@ async def reset_data(
         "propguru_evaluation_reports",
         "propguru_deals",
         "propguru_market_comps",
+        "propguru_city_scores",
+        "propguru_locality_scores",
         "propguru_properties",
         "propguru_evaluation_criteria",
         "propguru_bre_rules",

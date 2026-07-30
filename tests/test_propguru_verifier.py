@@ -49,7 +49,7 @@ def _make_groups(criteria: list[dict], score_override: dict | None = None) -> di
     groups: dict[str, list] = {"amenity": [], "location": [], "property": [], "society": []}
     for c in criteria:
         s = (score_override or {}).get(c["criterion_code"], (1.0 if c["scoring_type"] == "boolean" else 3.0))
-        groups[c["category"]].append({
+        groups.setdefault(c["category"], []).append({
             "criterion_id": c["id"],
             "criterion_code": c["criterion_code"],
             "score": s,
@@ -205,7 +205,7 @@ class TestCheckConfidence:
 
     def test_high_confidence_with_good_coverage_passes(self):
         report = _make_report(confidence="high", score_factor=0.7)
-        assert _check_confidence(report, 28) is None
+        assert _check_confidence(report, HIGH_CONF_MIN_COVERAGE) is None
 
     def test_high_confidence_low_coverage_fails(self):
         report = _make_report(confidence="high", score_factor=0.7)
@@ -215,7 +215,7 @@ class TestCheckConfidence:
 
     def test_high_confidence_low_factor_fails(self):
         report = _make_report(confidence="high", score_factor=HIGH_CONF_MIN_FACTOR - 0.1)
-        result = _check_confidence(report, 29)
+        result = _check_confidence(report, HIGH_CONF_MIN_COVERAGE)
         assert result is not None
         assert "score_factor" in result
 
@@ -247,6 +247,44 @@ class TestCheckCategoryZeros:
         groups = _make_groups(criteria, overrides)
         zeroed = _check_category_zeros(groups, criteria)
         assert "amenity" in zeroed
+
+    def test_unscored_vastu_never_flagged(self):
+        # Regression test: before this fix, every evaluation where "Score Vastu
+        # Compliance" wasn't manually clicked first (the expected common case
+        # since Phase 0) would fail CATEGORY_ZEROED, defeating the entire point
+        # of making Vastu optional. _make_groups only auto-scores the base 30
+        # criteria it's given — the vastu criterion is appended AFTER, so it
+        # exists in `criteria` but has no entry in `groups` at all, exactly
+        # like a report where Vastu was never manually triggered.
+        base_criteria = _make_criteria(30)
+        groups = _make_groups(base_criteria)
+        criteria = base_criteria + [
+            {"id": "crit-vastu", "criterion_code": "CRIT-031", "category": "vastu", "scoring_type": "scale_1_5"}
+        ]
+        zeroed = _check_category_zeros(groups, criteria)
+        assert "vastu" not in zeroed
+
+    def test_unscored_reputation_never_flagged(self):
+        base_criteria = _make_criteria(30)
+        groups = _make_groups(base_criteria)
+        criteria = base_criteria + [
+            {"id": "crit-rep", "criterion_code": "CRIT-032", "category": "reputation", "scoring_type": "scale_1_5"}
+        ]
+        zeroed = _check_category_zeros(groups, criteria)
+        assert "reputation" not in zeroed
+
+    def test_required_categories_still_flagged_when_optional_categories_present(self):
+        # Confirm the exemption is scoped to vastu/reputation only — a genuinely
+        # empty required category (society) must still be caught.
+        base_criteria = _make_criteria(30)
+        groups = _make_groups(base_criteria)
+        groups["society"] = []
+        criteria = base_criteria + [
+            {"id": "crit-vastu", "criterion_code": "CRIT-031", "category": "vastu", "scoring_type": "scale_1_5"}
+        ]
+        zeroed = _check_category_zeros(groups, criteria)
+        assert "society" in zeroed
+        assert "vastu" not in zeroed
 
 
 # ── Message parsing utilities ─────────────────────────────────────────────────
@@ -285,8 +323,28 @@ class TestExtractIds:
 
 # ── Integration: run_propguru_code_grader with mocked API ────────────────────
 
-FAKE_CRITERIA = _make_criteria(30)
-FAKE_GROUPS_FULL = _make_groups(FAKE_CRITERIA)
+_FAKE_OPTIONAL_CRITERIA = [
+    {"id": "crit-vastu", "criterion_code": "CRIT-031", "category": "vastu", "weight": 1.0, "scoring_type": "scale_1_5"},
+    {"id": "crit-rep-1", "criterion_code": "CRIT-032", "category": "reputation", "weight": 1.0, "scoring_type": "scale_1_5"},
+    {"id": "crit-rep-2", "criterion_code": "CRIT-033", "category": "reputation", "weight": 1.0, "scoring_type": "scale_1_5"},
+    {"id": "crit-rep-3", "criterion_code": "CRIT-034", "category": "reputation", "weight": 1.0, "scoring_type": "scale_1_5"},
+]
+# 34 total: 30 core + vastu + 3 reputation, all scored — the realistic "clean,
+# fully-scored" fixture now that CRIT-031..034 exist as active criteria.
+FAKE_CRITERIA = _make_criteria(30) + _FAKE_OPTIONAL_CRITERIA
+FAKE_GROUPS_FULL = _make_groups(_make_criteria(30))
+for _c in _FAKE_OPTIONAL_CRITERIA:
+    FAKE_GROUPS_FULL.setdefault(_c["category"], []).append({
+        "criterion_id": _c["id"],
+        "criterion_code": _c["criterion_code"],
+        "score": 3.0,
+        "criterion": {
+            "criterion_code": _c["criterion_code"],
+            "category": _c["category"],
+            "weight": _c["weight"],
+            "scoring_type": _c["scoring_type"],
+        },
+    })
 FAKE_REPORT_GOOD = _make_report(
     base_price=1_000_000, price_ceiling_y=1_200_000,
     confidence="medium", score_factor=0.55
@@ -294,7 +352,7 @@ FAKE_REPORT_GOOD = _make_report(
 
 FAKE_SCORES_RESP_FULL = {
     "groups": FAKE_GROUPS_FULL,
-    "total_scored": 30,
+    "total_scored": 34,
 }
 
 

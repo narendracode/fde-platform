@@ -490,12 +490,53 @@ const RPT_STATUS = {
 };
 
 const CAT_LABELS = {
-  amenity:  'Amenities',
-  location: 'Location Connectivity',
-  property: 'Property Attributes',
-  society:  'Building / Society',
-  vastu:    'Vastu Compliance',
+  amenity:    'Amenities',
+  location:   'Location Connectivity',
+  property:   'Property Attributes',
+  society:    'Building / Society',
+  vastu:      'Vastu Compliance',
+  reputation: 'Reputation & Market Signals',
 };
+
+// Categories scored by standalone, manually-triggered leaf agents (design doc
+// §5.1.1) rather than the live evaluation pipeline — one entry per criterion,
+// each mapped to the agent that scores it. A category can have more than one
+// (reputation has 3); each renders its own trigger button until scored.
+const MANUAL_SCORERS = {
+  vastu: [
+    { code: 'CRIT-031', label: 'Vastu Compliance', agent: 'propguru-vastu-scorer' },
+  ],
+  reputation: [
+    { code: 'CRIT-032', label: 'Builder Reputation', agent: 'propguru-builder-scorer' },
+    { code: 'CRIT-033', label: 'Society Reputation', agent: 'propguru-society-scorer' },
+    { code: 'CRIT-034', label: 'Water Reliability Reputation', agent: 'propguru-water-scorer' },
+  ],
+};
+
+// Per-agent extra_context builder — only includes fields the agent's YAML
+// actually declares as inputs, and only when present (some agent inputs are
+// typed, e.g. vastu-scorer's `bedrooms: integer` — sending an explicit null
+// crashes int(None) server-side, a real bug caught during Phase 0).
+function buildManualScorerContext(agentName, reportId, prop) {
+  const ctx = { report_id: reportId };
+  if (agentName === 'propguru-vastu-scorer') {
+    if (prop.facing) ctx.facing = prop.facing;
+    if (prop.property_type) ctx.property_type = prop.property_type;
+    if (prop.bedrooms != null) ctx.bedrooms = prop.bedrooms;
+  } else if (agentName === 'propguru-builder-scorer') {
+    if (prop.builder) ctx.builder = prop.builder;
+    if (prop.locality) ctx.locality = prop.locality;
+    if (prop.city) ctx.city = prop.city;
+  } else if (agentName === 'propguru-society-scorer') {
+    if (prop.locality) ctx.locality = prop.locality;
+    if (prop.city) ctx.city = prop.city;
+    if (prop.address_line1) ctx.address_line1 = prop.address_line1;
+  } else if (agentName === 'propguru-water-scorer') {
+    if (prop.locality) ctx.locality = prop.locality;
+    if (prop.city) ctx.city = prop.city;
+  }
+  return ctx;
+}
 
 function toast(msg, ok = true) {
   const t = document.getElementById('toast');
@@ -763,38 +804,37 @@ async function loadScores(reportId) {
   }
   const data = await r.json();
   const groups = data.groups || {};
-  const cats   = ['amenity','location','property','society','vastu'];
+  const cats   = ['amenity','location','property','society','vastu','reputation'];
   let html = '';
   let hasAnalyst = false;
 
   cats.forEach(cat => {
     const items = groups[cat] || [];
-    if (!items.length) {
-      if (cat === 'vastu') {
-        // Vastu is scored on demand via a standalone agent, not by the evaluation
-        // pipeline (see docs/propguru-inventory-evaluation-design.md §11 Phase 0) —
-        // show a manual trigger instead of silently omitting the category.
-        html += `<div class="category-block">
-          <div class="cat-header">
-            <span class="cat-label">${CAT_LABELS[cat]}</span>
-            <span class="cat-count">not scored</span>
-          </div>
-          <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-            <span>Vastu compliance hasn't been scored for this property yet.</span>
-            <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
-                    onclick="scoreVastu(this)">▶ Score Vastu Compliance</button>
-          </div>
-        </div>`;
-      }
-      return;
-    }
+    const scorers = MANUAL_SCORERS[cat] || [];
+    // For manually-triggered categories (vastu, reputation), find whichever
+    // configured scorers haven't produced a score yet — a category can be
+    // partially scored (e.g. builder done, society/water not) since each
+    // criterion is triggered independently.
+    const scoredCodes = new Set(items.map(s => (s.criterion || {}).criterion_code));
+    const pendingScorers = scorers.filter(s => !scoredCodes.has(s.code));
+
+    if (!items.length && !pendingScorers.length) return;
+
     if (items.some(s => s.source === 'analyst')) hasAnalyst = true;
-    html += `<div class="category-block">
-      <div class="cat-header">
-        <span class="cat-label">${CAT_LABELS[cat]}</span>
-        <span class="cat-count">${items.length} criteria</span>
-      </div>
-      <table class="scores">
+
+    let pendingHtml = '';
+    if (pendingScorers.length) {
+      pendingHtml = pendingScorers.map(s => `
+        <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <span>${s.label} hasn't been scored for this property yet.</span>
+          <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
+                  onclick="runManualScorer(this, '${s.agent}')">▶ Score ${s.label}</button>
+        </div>`).join('');
+    }
+
+    let tableHtml = '';
+    if (items.length) {
+      tableHtml = `<table class="scores">
         <thead><tr>
           <th>Criterion</th>
           <th style="width:120px">Score</th>
@@ -803,27 +843,37 @@ async function loadScores(reportId) {
           <th>Notes</th>
         </tr></thead>
         <tbody>`;
-    items.forEach(s => {
-      const crit = s.criterion || {};
-      const isBoolean = crit.scoring_type === 'boolean';
-      const pct = isBoolean ? 0 : Math.round((s.score / 5.0) * 100);
-      const srcClass = s.source === 'analyst' ? 'src-analyst' : 'src-agent';
-      const srcLabel = s.source === 'analyst' ? '👤 Analyst' : '🤖 AI Agent';
-      const scoreCell = isBoolean
-        ? `<span class="bool-badge ${s.score > 0 ? 'bool-yes' : 'bool-no'}">${s.score > 0 ? '✓ Yes' : '✗ No'}</span>`
-        : `<div class="score-bar-wrap">
-            <div class="score-bar-outer"><div class="score-bar-inner" style="width:${pct}%"></div></div>
-            <span style="font-size:12px;font-weight:700">${Number.isInteger(s.score) ? s.score : s.score.toFixed(1)} <span style="font-weight:400;color:#9ca3af;font-size:10px">/ 5</span></span>
-           </div>`;
-      html += `<tr>
-        <td><strong>${crit.criterion_code||'?'}</strong> ${crit.name||''}</td>
-        <td>${scoreCell}</td>
-        <td style="color:#6b7280">${s.raw_value||'—'}</td>
-        <td><span class="src-label ${srcClass}">${srcLabel}</span></td>
-        <td style="color:#9ca3af;font-size:11px;max-width:200px">${s.notes||''}</td>
-      </tr>`;
-    });
-    html += '</tbody></table></div>';
+      items.forEach(s => {
+        const crit = s.criterion || {};
+        const isBoolean = crit.scoring_type === 'boolean';
+        const pct = isBoolean ? 0 : Math.round((s.score / 5.0) * 100);
+        const srcClass = s.source === 'analyst' ? 'src-analyst' : 'src-agent';
+        const srcLabel = s.source === 'analyst' ? '👤 Analyst' : '🤖 AI Agent';
+        const scoreCell = isBoolean
+          ? `<span class="bool-badge ${s.score > 0 ? 'bool-yes' : 'bool-no'}">${s.score > 0 ? '✓ Yes' : '✗ No'}</span>`
+          : `<div class="score-bar-wrap">
+              <div class="score-bar-outer"><div class="score-bar-inner" style="width:${pct}%"></div></div>
+              <span style="font-size:12px;font-weight:700">${Number.isInteger(s.score) ? s.score : s.score.toFixed(1)} <span style="font-weight:400;color:#9ca3af;font-size:10px">/ 5</span></span>
+             </div>`;
+        tableHtml += `<tr>
+          <td><strong>${crit.criterion_code||'?'}</strong> ${crit.name||''}</td>
+          <td>${scoreCell}</td>
+          <td style="color:#6b7280">${s.raw_value||'—'}</td>
+          <td><span class="src-label ${srcClass}">${srcLabel}</span></td>
+          <td style="color:#9ca3af;font-size:11px;max-width:200px">${s.notes||''}</td>
+        </tr>`;
+      });
+      tableHtml += '</tbody></table>';
+    }
+
+    html += `<div class="category-block">
+      <div class="cat-header">
+        <span class="cat-label">${CAT_LABELS[cat]}</span>
+        <span class="cat-count">${items.length ? items.length + ' criteria' : 'not scored'}</span>
+      </div>
+      ${tableHtml}
+      ${pendingHtml}
+    </div>`;
   });
 
   if (!html) html = '<div class="empty">No scores yet — pipeline may still be running</div>';
@@ -831,51 +881,49 @@ async function loadScores(reportId) {
   document.getElementById('rpt-refined-chip').style.display = hasAnalyst ? 'inline-flex' : 'none';
 }
 
-// ── Vastu scoring (standalone leaf agent, manually triggered — Phase 0) ────────
-// propguru-vastu-scorer is no longer a supervisor worker; it's run one-off via
+// ── Manual scoring (standalone leaf agents, manually triggered — §5.1.1) ───────
+// None of MANUAL_SCORERS' agents are supervisor workers; each runs one-off via
 // the platform's generic agent-run endpoint, same as any other agent on /agents.
+// Generalized from the original Phase 0 scoreVastu/pollVastuRun (vastu was the
+// only manually-triggered category then; reputation's 3 criteria in Phase 9
+// reuse the exact same mechanism, just parameterized by agent name).
 
-async function scoreVastu(btn) {
+async function runManualScorer(btn, agentName) {
   if (!_currentReport || !_currentDeal) return;
   const prop = _currentDeal.property || {};
   btn.disabled = true;
   const originalLabel = btn.innerHTML;
   btn.innerHTML = '<span class="spinner"></span>';
 
-  // Only include optional inputs when present — the agent's declared `bedrooms`
-  // input is type integer, and explicitly sending null crashes int(None) server-side.
-  const extra_context = { report_id: _currentReport.id };
-  if (prop.facing) extra_context.facing = prop.facing;
-  if (prop.property_type) extra_context.property_type = prop.property_type;
-  if (prop.bedrooms != null) extra_context.bedrooms = prop.bedrooms;
+  const extra_context = buildManualScorerContext(agentName, _currentReport.id, prop);
 
-  const r = await fetch('/api/v1/agents/propguru-vastu-scorer/run/async', {
+  const r = await fetch(`/api/v1/agents/${agentName}/run/async`, {
     method: 'POST', headers: H,
-    body: JSON.stringify({ message: 'Score Vastu compliance for this property.', extra_context }),
+    body: JSON.stringify({ message: 'Score this property.', extra_context }),
   });
   const d = await r.json();
   if (!r.ok) {
-    toast(d.detail || 'Failed to start Vastu scoring', false);
+    toast(d.detail || `Failed to start ${agentName}`, false);
     btn.disabled = false;
     btn.innerHTML = originalLabel;
     return;
   }
-  toast(`Vastu scoring started — Run ${d.run_id.slice(0, 8)}`);
-  pollVastuRun(d.run_id, btn, originalLabel);
+  toast(`Scoring started — Run ${d.run_id.slice(0, 8)}`);
+  pollManualScorerRun(d.run_id, btn, originalLabel);
 }
 
-function pollVastuRun(runId, btn, originalLabel) {
+function pollManualScorerRun(runId, btn, originalLabel) {
   const timer = setInterval(async () => {
     const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
     if (!r.ok) return;
     const run = await r.json();
     if (run.status === 'completed') {
       clearInterval(timer);
-      toast('Vastu compliance scored');
+      toast('Score saved');
       if (_currentReport) await loadScores(_currentReport.id);
     } else if (run.status === 'failed' || run.status === 'cancelled') {
       clearInterval(timer);
-      toast(run.error || 'Vastu scoring failed', false);
+      toast(run.error || 'Scoring failed', false);
       btn.disabled = false;
       btn.innerHTML = originalLabel;
     }

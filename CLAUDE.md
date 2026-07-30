@@ -61,6 +61,17 @@ curl -s -X POST http://localhost:8000/api/v1/agents/register \
 curl -s -X PATCH http://localhost:8000/api/v1/agents/propguru-enrichment-scraper/activate \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 
+# One-time: same register + activate step for the 3 reputation scorers (Phase 9
+# — CRIT-032/033/034). Without this, the "▶ Score <Builder|Society|Water>
+# Reputation" buttons on the evaluation page each work once, then 403.
+for agent in propguru-builder-scorer propguru-society-scorer propguru-water-scorer; do
+  curl -s -X POST http://localhost:8000/api/v1/agents/register \
+    -H "X-API-Key: dev-secret-key-change-in-prod" -H "Content-Type: application/json" \
+    -d "{\"config_name\": \"$agent\"}"
+  curl -s -X PATCH "http://localhost:8000/api/v1/agents/$agent/activate" \
+    -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+done
+
 # Trigger evaluation for a deal
 curl -s -X POST "http://localhost:8000/api/v1/propguru/deals/{deal_id}/evaluate" \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
@@ -142,3 +153,6 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 - **`/simulation/seed` now depends on MySQL being reachable, but fails open** — it syncs `propguru_inventory.reference` and promotes a sample of canonical inventories into deals (design doc §11 Phase 4). If MySQL/`fde_reader` isn't ready yet, seeding still succeeds for channel partners/criteria but reports `properties: 0` with a `warning` field explaining what to do — check the seed response, not just its HTTP status, if deals seem to be missing after `make up`.
 - **Demo scenarios (`s1-normal`/`s2-luxury`/`s3-missing-data`) no longer create a second deal** — they pick and highlight one of the already-seeded inventory-sourced deals by relative price/age instead (one inventory is always exactly one deal, design doc §3.4). `PROP-001`/`DEAL-S1`-style hardcoded codes from before Phase 4 no longer exist.
 - **MySQL read-only user (`fde_reader`) only gets created on a fresh `mysql_data` volume** — `mysql-readonly-user.sql` runs via `docker-entrypoint-initdb.d`, which MySQL only executes on first container init. If you already had the `mysql` container running before this user existed, either `docker compose down -v` and re-run `make up` (re-imports `crm.sql` from scratch — fine, it's read-only reference data) or run the two `CREATE USER`/`GRANT` statements from that file manually via `docker compose exec mysql mysql -uroot -p...`. Without it, `MYSQL_URL` in `api`/`worker` will fail to authenticate.
+- **"vastu" and "reputation" categories are exempt from the code grader's category zero-out check, but NOT from the coverage count** — `propguru_verifier.OPTIONAL_CATEGORIES = {"vastu", "reputation"}` stops CRIT-031..034 from tripping `CATEGORY_ZEROED` when unscored (the expected default), but `_check_coverage` still counts them against the total active-criteria pool. `MIN_COVERAGE`/`HIGH_CONF_MIN_COVERAGE` were bumped from 29/28 (out of 31) to 32/31 (out of 34) when CRIT-032/033/034 were added, preserving the same ~2-criterion missing budget — in practice this means an evaluation still needs nearly all of vastu + the 3 reputation criteria manually scored before "Evaluate" to pass coverage, even though they're individually optional for the zero-out check. If more optional categories are added later, bump these two constants again in the same proportion, and update the fixtures in `tests/test_propguru_verifier.py` (`FAKE_CRITERIA`/`FAKE_GROUPS_FULL`) to match — a stale fixture with too few criteria will make `test_clean_report_passes` fail even though nothing is actually broken (this happened once while building Phase 9).
+- **`propguru_city_scores`/`propguru_locality_scores` (Phase 9) are looked up by name, not FK-linked to `propguru_properties`** — `calculate_price`'s BRE context join matches on `PropguruProperty.city`/`.locality` string equality against `city_name`/`locality_name`. A locality name typo or casing mismatch between the property record and the score table silently means no row is found (fail-open, same as every other optional BRE field) rather than an error — check for an exact string match if a BRE rule conditioned on `city_score`/`locality_score` isn't firing as expected.
+- **The 3 reputation scorer agents (`propguru-builder-scorer`/`-society-scorer`/`-water-scorer`) default to a neutral 3.0 score, not a skip, when their web search finds nothing** — unlike enrichment (Phase 7), which leaves a field null when unconfident. This is deliberate (CRIT-032/033/034 are `scale_1_5` weighted criteria, not free-text fields — a null score would just look like "not yet scored" and keep blocking coverage), but means a 3.0 for builder/society/water reputation may mean "genuinely average" or "nothing found," and the two aren't distinguishable from the score alone — check `raw_value`/`notes` on the score row for which case applies.

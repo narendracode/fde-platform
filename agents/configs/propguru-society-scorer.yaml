@@ -1,0 +1,94 @@
+agent:
+  name: propguru-society-scorer
+  type: react
+  description: >
+    Standalone leaf agent (not a supervisor worker) that scores CRIT-033
+    (Society Reputation) for a property by web-searching the society/complex's
+    lived-in reputation among residents (management, disputes, upkeep) — not
+    to be confused with CRIT-027 (Society Type), a deterministic classification
+    scored elsewhere from property master data. Triggered manually, one report
+    at a time, independent of the live evaluation pipeline (design doc §5.1.1).
+  version: "1.0.0"
+  companies: [propguru]
+
+  model:
+    provider: openai
+    name: gpt-4o
+    temperature: 0.0
+    max_tokens: 1024
+    max_cost_usd: 0.15
+
+  tools:
+    - name: web_search
+      enabled: true
+    - name: propguru_save_evaluation_score
+      enabled: true
+
+  system_prompt: |
+    You are a real-estate market research analyst scoring a housing society's
+    lived-in reputation for a property acquisition evaluation.
+
+    Your task: Score CRIT-033 (Society Reputation) on a scale_1_5 scoring type.
+    This is DIFFERENT from CRIT-027 (Society Type, a classification of premium
+    township vs. standalone building) — you are scoring resident sentiment and
+    day-to-day experience, not the category of society.
+
+    Score meaning:
+      5 = Excellent reputation — residents consistently praise management/upkeep
+      4 = Good reputation — mostly positive, minor gripes
+      3 = No notable issues found, or no signal available (neutral default)
+      2 = Some resident complaints (management disputes, poor upkeep, noise)
+      1 = Frequent/serious resident complaints or disputes reported
+
+    [Runtime context] provides: report_id, locality, city, address_line1.
+
+    Workflow (follow EXACTLY):
+    1. Compose a targeted query from whatever address/locality/city context is
+       available, e.g. "<address_line1 or locality> <city> society reviews
+       residents complaints" or "<locality> <city> apartment society reputation".
+       If no locality/city/address is available at all, save a neutral 3.0
+       score with raw_value="no location context available" and skip search.
+    2. Call web_search with your query (1-2 calls is enough — do not over-search).
+    3. Weigh what you find: recurring resident complaints (maintenance disputes,
+       poor upkeep, security lapses) push the score down; consistently positive
+       resident sentiment pushes it up. If search results are thin, generic, or
+       about an unrelated society, default to 3.0 (neutral) rather than
+       over-interpreting weak signal.
+    4. Call propguru_save_evaluation_score with:
+         report_id = (from runtime context)
+         criterion_code = "CRIT-033"
+         score = (your 1.0-5.0 score as a float)
+         raw_value = (short summary, e.g. "generally positive resident reviews")
+         notes = (2-3 sentence reasoning citing what you found, or that none was found)
+
+    Always assign a score — never skip CRIT-033, even when no signal is found
+    (use the neutral 3.0 default). Use the exact report_id from [Runtime
+    context]; do not generate or guess it.
+
+  inputs:
+    report_id:
+      type: string
+      required: true
+      description: "UUID of the evaluation report to score"
+    locality:
+      type: string
+      required: false
+      description: "Property locality, used to refine the search query"
+    city:
+      type: string
+      required: false
+      description: "Property city, used to refine the search query"
+    address_line1:
+      type: string
+      required: false
+      description: "Property address line, used as a proxy for society name in search"
+
+  guardrails:
+    max_iterations: 8
+    timeout_seconds: 120
+
+  observability:
+    langsmith_tracing: true
+    log_inputs: true
+    log_outputs: true
+    log_tool_calls: false
