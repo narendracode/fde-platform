@@ -1,0 +1,286 @@
+# Propguru Inventory-Driven Evaluation — Design Document
+
+**Status**: Draft for review — no code has been written against this document yet.
+**Purpose**: Define how the Propguru evaluation use case is enhanced to source real inventory data from the production MySQL dump, enrich it via web scraping, compute derived scores, apply a Business Rule Engine (BRE), and produce an `X` / `Y` / `Z` price output — replacing the current single `recommended_price` and the hardcoded seed data.
+
+---
+
+## 1. Grounding: what exists today
+
+Before proposing anything new, here is the current state, verified against the actual codebase (not just the PRD docs):
+
+- **Databases**: `docker-compose.yml` already runs a `mysql:8.4` service seeded from `crm.sql` (a real Django-CRM production dump, ~2MB, 3457 lines, checked into the repo root). **No application code touches MySQL today** — no driver dependency, no connection string, no tool. It is provisioned but dormant infrastructure.
+- **`inventories` table** (MySQL) is confirmed to exist with the columns the requirements describe, plus a lot more: pricing (`customer_asking_price`, `sourcing_price`, `cost_to_company`, `selling_price`, `listing_price_to_sell`), lifecycle (`inventory_status_id`, `occupancy_status_id`, `selling_date`, `sourcing_date`, `days_to_close`), RM/CP assignment FKs, and — notably — it **already has a `sunlight_score` and `sourcing_score` integer column**. It does **not** carry address/locality/city directly; that comes through `society_name_id → inventory_societies (builder, age, locality_id, acres_99_listing_url) → localities → micro_markets → cities → states/countries`. There is no lat/long anywhere in this chain.
+- **`inventory_societies`** already stores `builder`, `age`, and — very usefully — an `acres_99_listing_url` per society. This gives the scraping agent a direct URL instead of a blind search for most societies.
+- **PII risk**: the MySQL dump's `customers` table contains PAN numbers, bank account/IFSC, mobile numbers, ID proofs, and addresses. This is real production PII, not synthetic data. Any sync or seed pipeline must never touch customer/financial tables and must be scoped to an explicit column whitelist on `inventories` (+ read-only lookup tables for locality/builder). This is a hard constraint, not a nice-to-have.
+- **Postgres domain model** (`src/fde_agent/db/models.py`): `propguru_properties`, `propguru_deals`, `propguru_channel_partners`, `propguru_evaluation_criteria`, `propguru_evaluation_reports`, `propguru_evaluation_scores`, `propguru_market_comps` — all in the default `public` schema. **No Postgres migration in this repo has ever used a non-`public` schema** — this will be a first.
+- **Pipeline reality vs. YAML on disk**: the live pipeline is only 3 agents deep — `propguru-scorer` → `propguru-vastu-scorer` → `propguru-evaluator`. `propguru-data-collector.yaml` and `propguru-market-analyst.yaml` still exist as files but are **orphaned** — their jobs (attribute pre-scoring, base-price setting) were absorbed into a deterministic FastAPI endpoint, `POST /deals/{deal_id}/pre-evaluate`, which scores CRIT-021..030 and CRIT-001..010 with plain Python rules (floor bucket, facing lookup, age bucket) and falls back to hardcoded neutral defaults (e.g. `3.0`, `0.0`) wherever the property record has no source column for that criterion (parking, power backup, gated security — exactly the gap the MySQL inventory data can fill).
+- **The Vastu commit (`f6a7863`) is the reusable pattern** for adding a new scored dimension without touching core tables: add one row to `propguru_evaluation_criteria`, add one leaf `react` agent with 1-2 tools, wire it into the supervisor's worker list. Zero schema migration was needed for CRIT-031. This is the cheapest, lowest-blast-radius way to add most of the new "derived score" fields the requirements ask for.
+- **`calculate_price`** (`evaluation.py`): `score_factor = Σ(weight·normalize(score)) / Σ(weight)`; `recommended_price = base_price × (1 + score_factor × 0.35)`; confidence is `high` if `coverage≥0.9 and score_factor≥0.6`, `medium` if `coverage≥0.7`, else `low`. This exact normalize+weighted-average logic is duplicated in three places today (`evaluation.py`, `pages.py` refine preview, and implicitly in the code grader) — already flagged as a hard-stop in `CLAUDE.md`. Any redesign must keep this a **single source of truth**, not a fourth copy.
+
+---
+
+## 2. Scope of this enhancement
+
+1. Mirror the MySQL `inventories` table (and the minimum lookup chain needed for locality/builder) into a **dedicated Postgres schema**, isolated from both the MySQL prod source and Propguru's own authored domain tables.
+2. Add an **enrichment stage** (web / 99acres / housing.com scraping) that fills in the columns the requirements list as scrapeable, with per-field provenance and confidence — never silently overwriting mandatory CRM data.
+3. Add a **derived-scoring stage** for the ~15 new score types requested (vastu-style qualitative scores, deterministic distance scores, and city/locality-level reference scores).
+4. Introduce a **Business Rule Engine (BRE)**: a data-driven, Ops-managed table of conditional adjustments (percentage or absolute) that apply to specific scores or directly to price bounds.
+5. Replace the single `recommended_price` output with **X (floor) / Y (ceiling) / Z (listing price)**, and propagate that change through calculation, refine-preview, and verification.
+6. Replace the hardcoded seed data (`_PROPERTIES`, `_deals` in `simulation.py`) with a realistic sample **derived from actual (PII-scrubbed) inventory records**, and clean up the now-fully-dead agent configs.
+
+Explicitly **out of scope** for this document: actual BRE rule content (business-authored, TBD), actual scraping implementation/vendor choice, and any code.
+
+---
+
+## 3. Data architecture
+
+### 3.1 Schema boundary principle
+
+The user's requirement — "maintain a reference of inventory in separate schema so that it doesn't override prod/staging data" — is interpreted as a **bounded-context boundary**, not just a naming convention:
+
+| Schema | Contains | Why |
+|---|---|---|
+| `propguru_inventory` (new) | Raw mirror of MySQL `inventories` (+ minimal locality/builder lookups), scraped enrichment, sync audit log | Data that **mirrors an external system**. It can be wholesale truncated and re-synced at any time without touching anything Propguru has authored. Its lifecycle is owned by the sync job, not by analysts. |
+| `public` (existing) | `propguru_properties`, `propguru_deals`, `propguru_evaluation_*`, `propguru_market_comps`, new `propguru_bre_rules`, new city/locality reference tables | Propguru's own authored domain + evaluation logic. Owned by the application/Ops, changed by analyst/ops action, never bulk-replaced by a sync job. |
+
+This is a stronger boundary than "just don't run migrations against MySQL" — it means a bug or a bad re-sync in the mirror layer can never cascade into evaluation reports, scores, or deal history, because those live in a different schema with only a soft reference column between them (`propguru_properties.source_inventory_id`), not a hard FK with cascade delete.
+
+### 3.2 New tables (conceptual — column lists, not DDL)
+
+**`propguru_inventory.reference`** — 1 row per MySQL `inventories.inventory_id`. Whitelisted mandatory + supporting columns only (never customer/financial tables):
+`inventory_id` (unique, natural key), `inventory_name`, `inventory_description`, `flat_number`, `floor_number`, `total_floor`, `initial_customer_asking_price`, `poc_type_id` (+ resolved label), `society_name_id` (+ resolved `society_name`, `builder`, `society_age_years`, `acres_99_listing_url`), `society_tower_id`, `locality_name`, `micro_market_name`, `city_name`, `inventory_status_id` (+ label), `is_duplicate`, `valuation_blocked_reason`, `mysql_updated_at`, `synced_at`, `sync_status`.
+
+Note the resolved locality/city/builder fields are denormalized in at sync time (joined once from `inventory_societies → localities → micro_markets → cities`) so downstream agents never need to reach further into the mirror than this one table.
+
+Additional columns for duplicate resolution (see §3.5): `duplicate_group_key`, `is_canonical`, `canonical_inventory_id`, `canonical_selected_at`, `canonical_selection_reason`.
+
+**`propguru_inventory.enrichment`** — one row per `(inventory_id, field_name)`, not one wide row per inventory. This makes provenance explicit and lets partial enrichment happen incrementally:
+`inventory_id`, `field_name` (e.g. `toilet_id`, `sunlight_score`, `housing_listing_range`, `balcony_facing_id`, `total_floor`), `value` (text — cast at read time), `confidence` (0-1), `source_url`, `source_type` (`99acres` | `housing` | `web_search` | `mysql_native` — see 3.3), `scraped_at`, `verified_by_analyst` (bool), `verified_at`.
+
+**`propguru_inventory.sync_runs`** — audit log for the MySQL→Postgres sync job, mirroring the platform's existing `agent_runs` observability pattern: `id`, `started_at`, `completed_at`, `rows_seen`, `rows_upserted`, `rows_failed`, `error`, `triggered_by` (`schedule` | `manual` | `single_inventory`).
+
+**`public.propguru_bre_rules`** (stays in `public` — see 3.1 rationale): `rule_code`, `name`, `description`, `scope` (`score:<criterion_code>` | `price_x` | `price_y` | `price_z` | `confidence`), `condition` (structured — field/operator/value or small expression; see §5.2), `effect_type` (`pct` | `absolute` | `set_confidence`), `effect_value`, `priority`, `is_active`, `created_by`, `created_at`, `updated_at`. Managed via the same Ops master-data UI pattern already used for criteria weights (NFR-040).
+
+**`public.propguru_bre_rule_applications`** — audit trail, one row per rule that fired on a given report: `report_id`, `rule_code`, `condition_snapshot`, `effect_applied`, `created_at`. This is what lets an analyst see *why* X/Y/Z came out the way they did — critical since BRE output directly changes money.
+
+**`public.propguru_locality_scores`** / **`public.propguru_city_scores`** (new, small reference tables, same spirit as `propguru_market_comps`): city/locality-level scores that don't vary per property — `city_score`, `weather_score` at city grain; `locality_score`, `pet_friendly_index` at locality grain if these are genuinely area-level rather than per-society. Ops-managed, not agent-computed per deal.
+
+### 3.3 MySQL → Postgres sync mechanism
+
+**Decision: no agent or tool ever queries MySQL directly.** All reads happen in one dedicated sync module, on a read-only MySQL connection, writing only into `propguru_inventory.reference`. This is the strongest way to honor "MySQL is read only, no write operation is to be performed" — it also means MySQL credentials/exposure are confined to one component instead of scattered across tool code.
+
+- **Trigger modes** (hybrid, matching the existing `make seed` / `/simulation/seed` on-demand pattern already in this repo):
+  - Scheduled batch sync (Celery beat — Celery is already in the stack) — incremental, comparing `inventories.updated_at` against `synced_at`.
+  - On-demand full or single-inventory sync via an admin API route (`POST /api/v1/propguru/inventory/sync`, optional `inventory_id` param) — for when Ops wants to pull a specific new listing immediately rather than waiting for the next scheduled run.
+- Sync is an **upsert by natural key** (`inventory_id`), never a delete-and-reload of the whole mirror — so a partial MySQL outage never wipes reference data Propguru is actively working against.
+- New dependency needed: an async MySQL driver (e.g. `aiomysql`) plus a `MYSQL_URL` env var — currently absent from `pyproject.toml` and docker-compose's `api`/`worker` service env blocks (confirmed neither service is wired to MySQL today).
+
+### 3.4 Linking inventory to the existing domain model
+
+`propguru_properties` gains one new column: `source_inventory_id` (nullable, references `propguru_inventory.reference.inventory_id` — cross-schema FK is fine within one Postgres instance, but treated as a **soft reference** at the application layer so a re-sync never risks touching `propguru_properties` rows). `propguru_deals` continues to reference `propguru_properties` exactly as today — deal lifecycle (`lead → evaluation_pending → ...`) is unchanged; only the origin of the property record changes, from "manually seeded" to "created from a synced inventory record."
+
+**Cardinality — confirmed**: one `inventory_id` → one `propguru_deals` row. There is no independent Propguru-side deal lifecycle running in parallel to the CRM's inventory concept — an inventory *is* the deal, once it's the canonical submission for its unit (see §3.5).
+
+### 3.5 Duplicate resolution (`is_duplicate` handling)
+
+The same physical unit can be submitted by multiple channel partners, each landing as a separate MySQL `inventory_id` with `is_duplicate` set on the extras. Propguru selects exactly one submission per unit to evaluate — "ideally the one with the lowest asking price and having accurate details" — so the sync/intake layer needs its own deterministic canonicalization step rather than relying on the raw `is_duplicate` flag alone (that flag says *that* a row is a duplicate, not *which* row in the group should win).
+
+**Unit identity (natural key)**: `(society_name_id, society_tower_id, flat_number)` — the same three fields already used to identify a specific unit. All `propguru_inventory.reference` rows sharing this key form one `duplicate_group_key`.
+
+**Canonical selection rule** (computed at sync time, per group):
+1. **Hard filter** — drop candidates missing any mandatory field (§4) or flagged `valuation_blocked_reason` — "accurate details" is operationalized as mandatory-field completeness, not a fuzzy judgment call.
+2. **Tiebreak** — among the remaining valid candidates, the row with the lowest `initial_customer_asking_price` is marked `is_canonical = true`; all others in the group get `is_canonical = false` and `canonical_inventory_id` pointing at the winner.
+3. `canonical_selection_reason` records the audit trail (e.g. *"lowest asking price ₹85L among 3 candidates; excluded INV-1044 for missing floor_number"*) — same auditability discipline as the BRE (§6).
+
+**Only canonical rows are eligible to be promoted into `propguru_deals`** (stage 1 of §5.1 reads `is_canonical = true` rows only). Non-canonical rows stay in the mirror for traceability (an analyst can see every raw submission for a unit and why one was chosen) but never get their own deal/property/report.
+
+**Re-evaluation safety**: canonical selection is only (re-)computed for duplicate groups that **do not yet have a promoted deal**. If a new duplicate submission arrives for a unit that already has a deal in progress (any stage past `lead`), it is not auto-swapped in — it's logged and surfaced to Ops for manual review, since silently reassigning the canonical inventory out from under an in-flight or approved evaluation would invalidate scores/reports already tied to the old one.
+
+---
+
+## 4. Field taxonomy
+
+| Type | Fields (as given) | Where it lives | How it's populated |
+|---|---|---|---|
+| **Mandatory** | `inventory_name`, `inventory_description`, `flat_number`, `floor_number`, `initial_customer_asking_price`, `poc_type_id`, `society_name_id`, `society_tower_id` | `propguru_inventory.reference` | MySQL sync (read-only mirror) |
+| **Scraped** | `toilet_id`, `last_registry_year`, `housing_listing_range`, `acre_99_listing_range`, `sunlight_score`, `open_parking`, `covered_parking`, `unit_size_id`, `registry_maxima`, `registry_status_id`, `exit_facing_id`, `balcony_facing_id`, `total_floor` | `propguru_inventory.enrichment` | Enrichment agent (web/99acres/housing.com), with fallback to MySQL native value when already present (e.g. `sunlight_score`, `total_floor` already exist as real MySQL columns — treat MySQL as authoritative and only scrape when null; see §6.1) |
+| **Derived scores** | vastu, society, builder, water, weather, city, locality, distance-to-{station, airport, mall, school, hospital, police}, pet-friendly, club house | `propguru_evaluation_criteria` + `propguru_evaluation_scores` (per-deal, weighted into `score_factor`) **or** `propguru_locality_scores` / `propguru_city_scores` (area-grain reference data, not per-deal) | Mix of deterministic Python, POI/maps API, and RAG-backed LLM scorer (vastu pattern) — see §6.2 |
+| **BRE output** | Conditional +/- adjustments to any score or directly to X/Y/Z | `propguru_bre_rules` (config) + `propguru_bre_rule_applications` (audit) | Deterministic rule engine, not an LLM |
+
+A field appears in exactly one of these buckets — this avoids the ambiguity of, say, `sunlight_score` being both "already in MySQL" and "requested as scraped": since it's a real MySQL column, it's mandatory-sourced with scraping only as a gap-filler when MySQL has it null (many inventory rows likely will, since it may be a newer CRM field not backfilled for older listings).
+
+---
+
+## 5. Pipeline redesign
+
+### 5.1 Stage-to-agent mapping
+
+The existing platform already trends toward **less LLM, more deterministic server logic** for anything expressible in code (see `pre_evaluate` absorbing `data-collector`/`market-analyst`). This design continues that trend rather than reversing it — new LLM agents are added only where genuine judgment over unstructured content is required, and per §5.1.1 below, even those are kept **out of the live, per-evaluation agentic loop**.
+
+| Lifecycle stage (as described) | Implementation | LLM needed? | Trigger |
+|---|---|---|---|
+| 1. Read mandatory fields | Sync job (§3.3) + repurposed **`propguru-data-collector`** agent (revived, now reads the Postgres mirror, creates the draft report/property/deal) | No | Manual "Sync now" (Phase 1) → Celery beat schedule (Phase 2) — §3.3 |
+| 2. Scrape web + 99acres/housing.com | **`propguru-enrichment-scraper`** — standalone leaf agent, not a supervisor worker | Yes — unstructured web content genuinely needs extraction/judgment | Manual "Enrich" button per inventory (Phase 1) → auto-fired on new canonical inventory (Phase 2) — §5.1.1 |
+| 3. Calculate/predict/fill derived data | Deterministic Python for anything with a formula (distance buckets, floor/age/facing — extending `pre_evaluate`, no LLM, no separate trigger needed — runs inline whenever read); qualitative scores (builder/society/water/vastu) via standalone leaf agents, vastu pattern | Only for qualitative/reputation scores | Manual "Score" button per inventory (Phase 1) → auto-fired after enrichment completes (Phase 2) — §5.1.1 |
+| 4. Read the BRE | Deterministic service/tool: `propguru_apply_bre_rules` | No — must be deterministic and auditable since it moves money | Automatic, inside the live evaluation run |
+| 5. Calculate final X, Y, Z | Extended `propguru-evaluator` + extended `calculate_price` endpoint | No new LLM logic — existing agent already calls `propguru_calculate_price`; only the endpoint's output shape changes | Automatic, inside the live evaluation run |
+| 6. Verify and refine | Existing verification loop (`propguru_verifier.py`) + refine canvas, both extended for 3 numbers and new criteria categories | Existing agents, extended thresholds | Automatic, inside the live evaluation run |
+
+**Recommendation**: rename/repurpose `propguru-data-collector.yaml` and `propguru-market-analyst.yaml` rather than deleting and creating two brand-new files — the supervisor wiring, tool-registry entries, and naming conventions already exist and minimize churn. Their current dead-code status should be explicitly called out in the PR that lands this so nobody wonders why they were resurrected.
+
+### 5.1.1 Decoupling enrichment & derived scoring from the live agentic loop
+
+**Decision**: stages 1–3 (MySQL sync, scraping enrichment, derived/qualitative scoring) run entirely **outside** the LangGraph supervisor pipeline, as one-off, explicitly-triggered jobs against a single inventory — not as supervisor workers invoked automatically on every evaluation run. Only stages 4–6 (BRE, price calc, verify/refine) remain in the live, automatic pipeline that fires when an analyst clicks "Evaluate."
+
+**Why this is the right call**:
+- **Token cost**: enrichment and derived/qualitative scores are properties of the *unit* (or the *society*, for things like builder/water/vastu score), not of a specific evaluation *run*. Today, wiring `propguru-vastu-scorer` into the supervisor means it re-runs (and re-spends tokens) on every evaluation attempt, every retry from the verification loop, and every re-evaluation after a reset — even though the answer doesn't change. Decoupling means this cost is paid once per unit, not once per run.
+- **Latency/reliability**: web scraping is slow and flaky (rate limits, site changes, timeouts). Keeping it out of the synchronous per-evaluation critical path protects the platform's 5-minute evaluation budget (NFR-001) and keeps it from competing with the verification loop's own retry budget.
+- **Cost control before it's spent**: a manual button means Ops decides which inventories are worth the scrape/LLM spend *before* running a full evaluation, rather than every draft evaluation silently incurring it.
+- **No new platform mechanism required**: the platform already supports exactly this shape — `propguru-evaluation-refiner` is already a leaf agent invoked outside the supervisor graph, and `POST /api/v1/agents/{name}/run` (PFR-012) already exists as a generic one-off trigger. Enrichment and each qualitative scorer register the same way: a normal agent config, simply never added to `propguru-evaluation-supervisor.yaml`'s `workers:` list. The UI "button click" is just a call to this existing endpoint scoped to an `inventory_id`.
+
+**Phased trigger model** (manual → automatic, with zero pipeline redesign in between):
+- **Phase 1 (now)**: an Ops/analyst-facing button per inventory — "Sync from CRM", "Run enrichment", "Run derived scoring" — each a thin API call to `POST /agents/{name}/run` (or the plain sync endpoint for stage 1, which isn't an agent at all).
+- **Phase 2 (later)**: the same endpoints are called by a system trigger instead of a click — e.g. a Celery task fired immediately after a new canonical inventory is synced (§3.5), chaining sync → enrichment → derived scoring automatically. Because the trigger is external to the agent/job itself, this is a caller change only, not a redesign.
+
+**Retrofit note**: `propguru-vastu-scorer` is already a supervisor worker today and falls squarely into "derived/qualitative scoring" under this same reasoning — it should be pulled out of `propguru-evaluation-supervisor.yaml`'s worker list and converted to the same standalone-leaf-agent pattern as part of this work, not left as the one exception. It's re-scored on every evaluation run today for no benefit, since Vastu compliance doesn't change between an evaluation and its retries/refinements.
+
+**Readiness gate**: the live evaluation pipeline must not silently run against missing or stale precomputed data. `pre_evaluate` (or a new pre-flight check ahead of "Evaluate") should verify the canonical inventory has enrichment and derived scores present (and not older than a configurable staleness window) and **block with a clear message** ("Run enrichment and derived scoring first") rather than either failing deep inside the pipeline or silently falling back to neutral defaults for data that was simply never fetched. This keeps the manual/decoupled model honest — it should be visibly a prerequisite, not an invisible gap.
+
+**One further simplification worth considering** (implementation-level, not required for the decoupling itself): since "agentic loop" cost comes from open-ended multi-round ReAct reasoning as much as from raw call volume, the enrichment and qualitative-scorer agents don't need to be full multi-round ReAct loops internally either — a single bounded extraction/scoring call (structured output over retrieved content) is cheaper and more predictable than an agent deciding for itself how many search rounds to take. Worth deciding at implementation time, independent of the decoupling decision above.
+
+### 5.2 Enrichment agent (`propguru-enrichment-scraper`)
+
+- A **standalone leaf agent** (§5.1.1) — not a supervisor worker, invoked one inventory at a time via its own trigger, independent of any evaluation run.
+- Given a synced inventory row, for each null/missing scraped field, attempt lookup — starting from `inventory_societies.acres_99_listing_url` when present (a direct link, not a blind search), otherwise a general web search seeded with `society_name + locality + city`.
+- Tools needed (new): a search/fetch tool (reusing the harness's existing web-fetch/search pattern, wrapped as a LangChain tool) and `propguru_save_inventory_enrichment(inventory_id, field_name, value, confidence, source_url)`.
+- **Never writes to `propguru_inventory.reference`** — always to `.enrichment`, keyed by field, so a low-confidence scrape can be distinguished from and never silently override a real MySQL/CRM value, and an analyst can verify/reject individual fields later (mirrors the existing `source: agent|analyst` pattern on evaluation scores).
+- **Legal/ToS flag**: scraping 99acres/housing.com directly may violate their terms of service. Recommend checking for an official data partnership/API before building a scraper against their HTML; in the interim, cap request rate, cache aggressively, and treat scraped `*_listing_range` fields as directional inputs only, never as the sole source for X/Y/Z.
+- Confidence-weighted fallback: if a field can't be found, it stays null and flows into scoring as "unknown" (same neutral-default pattern `pre_evaluate` already uses for AMENITY criteria) rather than blocking the pipeline.
+
+### 5.3 Derived scores
+
+Recommend splitting the ~15 requested derived scores by how they're best computed, rather than treating them uniformly:
+
+- **Deterministic distance scores** (train station, airport, mall, school, hospital, police station): reuse the existing `propguru_score_proximity` bucket formula (<0.5km=5 … >3km=1) verbatim, fed by a maps/POI API tool — not an LLM judgment call. **Gap to flag**: neither MySQL nor the current Postgres property model has lat/long populated from the CRM chain (`inventory_societies → localities` has no coordinates); a geocoding step (address/society name → lat/long) is a prerequisite for this whole category and should be scoped explicitly.
+- **Qualitative/reputation scores** (builder score, society score, water score — anything requiring synthesizing opinion/quality from web content): follow the vastu pattern for the agent shape — one new `propguru_evaluation_criteria` row each, one small `react` agent with a `query_semantic_store` + `propguru_save_evaluation_score` toolset — but as a **standalone leaf agent** (§5.1.1), not wired into the supervisor's worker list. `inventory_societies.builder` is already a real column, so "builder score" can start from a known builder name rather than scraping it — likely the cheapest of this group to implement well.
+- **Area-grain reference scores** (city score, weather score, locality score, pet-friendly index): these plausibly don't vary per deal within the same city/locality, so treat them as **Ops-managed master data** (`propguru_city_scores` / `propguru_locality_scores`, same spirit as `propguru_market_comps`) rather than agent-computed per evaluation. This avoids 10 deals in the same city each re-deriving an identical "city score" and keeps it auditable/editable by Ops without a model call.
+- **Club house / pet-friendly** at the society level are effectively amenity-boolean facts about the specific building — closer to the existing AMENITY criteria category (CRIT-001..010) than to a "derived score"; if scrapeable/known, they belong there as ordinary boolean criteria, not a new category.
+
+All per-deal derived scores that plug into pricing (not the area-grain reference ones) should become new rows in `propguru_evaluation_criteria`, flowing through the **existing, unmodified** weighted `score_factor` machinery — this is deliberate: it means zero changes to `calculate_price`'s core aggregation loop, only to what's fed into it (exactly how CRIT-031 was added with zero schema migration).
+
+### 5.4 Verification loop updates
+
+`propguru_verifier.py`'s code grader needs updates proportional to the new criteria count and the new price shape:
+- **Coverage** threshold (currently ≥28/30) needs recalculating against the new total criteria count.
+- **Price sanity** ("recommended_price within ±50% of base_price") becomes an **ordering + spread check**: `X ≤ Y ≤ Z`, each within a sane band of `base_price`, plus a sanity check that `Z − Y` (the negotiation buffer) isn't absurdly large or zero.
+- **Category zero-out** check extends to every new criteria category (as it already did for `vastu`).
+- **Confidence calibration** thresholds (`coverage≥0.9 and score_factor≥0.6 → high`) should be revisited once enrichment introduces partial/low-confidence fields — consider factoring enrichment confidence into the coverage calculation, not just raw score presence (a criterion scored from a 30%-confidence scrape shouldn't count the same as one scored from verified MySQL data).
+
+---
+
+## 6. Business Rule Engine (BRE)
+
+### 6.1 Design intent
+
+The BRE must be **deterministic and fully auditable** — it directly adjusts money (X/Y/Z) and/or individual scores, so it is implemented as backend Python logic invoked as a tool (`propguru_apply_bre_rules`), never as an LLM judgment call. Rules themselves are **data**, not code — stored in `propguru_bre_rules`, editable by Ops through the same master-data UI pattern already used for criteria weights (NFR-040), so adding "if X then adjust Y by Z%" never requires a deployment.
+
+### 6.2 Rule shape
+
+Each rule has:
+- **Scope**: what it adjusts — a specific criterion score (`score:CRIT-023`), or directly one of `price_x` / `price_y` / `price_z` / `confidence`.
+- **Condition**: a small structured predicate (field, operator, value) evaluated against the inventory reference + enrichment + computed scores available at rule-evaluation time — e.g. `last_registry_year < (current_year - 15)`, `registry_status_id == 'unregistered'`, `inventory_status_id == 'blocked'`. Kept structured (not free-text/expression-eval) to avoid an injection/arbitrary-code-execution surface, and to make rules independently listable/editable in a UI table.
+- **Effect**: `pct` (e.g. `-5`) or `absolute` (e.g. `-200000`) or `set_confidence` (e.g. force `low`).
+- **Priority**: evaluation order, since rules can compound.
+
+### 6.3 Evaluation order (recommended)
+
+To avoid order-dependent surprises (a −10% rule followed by a +10% rule not returning to the original number), **percentage effects within the same scope are summed, not chained multiplicatively** — e.g. two −5% rules on `price_y` combine to a single −10% adjustment applied once to the pre-BRE value, not two sequential 5% multiplications. Absolute effects are applied after all percentage effects, in priority order. Every rule that fires writes a row to `propguru_bre_rule_applications` so the analyst-facing report can show a plain-English trace ("Y reduced 5% — unregistered property; Y reduced 3% — registry due in <2 years").
+
+---
+
+## 7. X / Y / Z pricing model
+
+### 7.1 Definitions (as given — flagged for confirmation, see 7.3)
+
+- **X** — floor: the lowest acquisition price Propguru will accept; a bare-minimum, worst-case number.
+- **Y** — ceiling: the highest acquisition price Propguru is willing to pay; a deal is acceptable anywhere in `[X, Y]`.
+- **Z** — listing/initial price: `Y` plus a negotiation buffer, sized so that after the customer negotiates down, the settled price still lands in `[X, Y]`.
+
+### 7.2 Proposed formula (builds directly on the existing, proven `calculate_price` machinery — does not replace it)
+
+1. `base_price` — unchanged: `market_rate_per_sqft × carpet_area_sqft`, from `propguru_market_comps` (locality now sourced from the synced inventory's resolved locality, not a manually-entered property field).
+2. `score_factor` — unchanged formula, but now summed over the expanded criteria set (mandatory + scraped-backed + derived), each normalized exactly as today (`boolean`/`scale_1_5`/`proximity_km`).
+3. **`Y` (ceiling) = today's `recommended_price`**, i.e. `base_price × (1 + score_factor × MAX_PREMIUM_PCT)`, then adjusted by any BRE rules scoped to `price_y`. This is a direct rename/repurposing of the existing single output — no new formula risk here.
+4. **`X` (floor)** = `Y × (1 − FLOOR_MARGIN_PCT)` by default (a new configurable constant, analogous to `MAX_PREMIUM_PCT`), then adjusted by any BRE rules scoped to `price_x`. Using `Y` as the anchor (rather than deriving X independently from `base_price`) guarantees `X ≤ Y` by construction before BRE rules are applied; BRE rules on `price_x` must be validated to never push `X` above `Y`.
+5. **`Z` (listing price)** = `Y × (1 + NEGOTIATION_BUFFER_PCT)` by default, then adjusted by any BRE rules scoped to `price_z`. `NEGOTIATION_BUFFER_PCT` and `FLOOR_MARGIN_PCT` should be configurable (env var or Ops-editable, same tier as `MAX_PREMIUM_PCT`), not hardcoded.
+6. `confidence` — unchanged calculation, inputs expanded per §5.4.
+
+This means: `evaluation.py:calculate_price` becomes the **single place** where `X`, `Y`, `Z` are computed (extended, not duplicated), and it must remain the only place — the refine-preview partial in `pages.py` and the code grader must call into (or exactly mirror) this same logic, continuing the existing hard-stop discipline rather than adding a fourth silent copy.
+
+### 7.3 Open question — confirm before implementation
+
+The direction of Z is ambiguous from a pure buyer-negotiation standpoint: normally a buyer (Propguru, acquiring from a seller) would open *low* and let the price rise during negotiation, not open high and let it fall. The requirement as stated — "listing prices are little inflated... Z... so after negotiation values still fall in range X and Y" — reads as Z being the number **shown to the seller/CP as Propguru's opening position**, deliberately above the true ceiling `Y`, expecting the negotiated settlement to land in `[X, Y]`. Please confirm this is the intended mechanic (and who Z is actually shown to — the seller, the CP, or used only internally as a target-setting device) before the formula in §7.2 is locked in, since getting the direction wrong here directly misprices every deal.
+
+### 7.4 Schema changes to `propguru_evaluation_reports`
+
+Add `price_floor_x`, `price_ceiling_y`, `listing_price_z` (`recommended_price`/`final_price` either renamed with a migration-backed rename or kept alongside as deprecated aliases during a transition period — recommend a real rename given this is still a POC with no external consumers of the current field names per FR-072, rather than carrying two names forward).
+
+---
+
+## 8. Seed data replacement & cleanup
+
+### 8.1 Replace hardcoded seeds with a real (scrubbed) sample
+
+`simulation.py`'s `_PROPERTIES` and inline `_deals` lists (currently 10 and 5 hardcoded Python dicts) are replaced by a one-time seed-generation script that:
+1. Selects a representative sample of MySQL `inventories` rows (varied cities, price bands, `inventory_status_id`).
+2. Runs them through the same sync path as production (`propguru_inventory.reference`), including canonical selection (§3.5) — so seed data and real data take the identical code path, duplicates and all, no seed-only special-casing.
+3. Generates `propguru_properties` / `propguru_deals` rows only from `is_canonical = true` rows in that synced sample, via the normal intake flow (§5.1 stage 1), rather than hand-authoring JSON.
+4. Cross-references `_MARKET_COMPS` to the localities actually present in the chosen sample (today's 5 hardcoded comps are disconnected from real locality names — this becomes systematically true instead of coincidental).
+5. **Never carries any `customers`/financial data** into seed output — the whitelist in §3.2 already structurally prevents this since the reference table has no columns for it.
+
+`_CHANNEL_PARTNERS` and `_CRITERIA` seed lists can stay hand-authored (they're genuinely master data, not inventory-derived).
+
+### 8.2 Reset behavior
+
+`/simulation/reset` currently deletes 7 `public`-schema tables. Recommend it **not** touch `propguru_inventory.*` by default (the mirror is expensive to re-sync and is not evaluation state) — add an explicit `?resync=true` opt-in if a full re-pull is ever wanted, keeping the fast default reset fast.
+
+### 8.3 Cleanup checklist
+
+- Decide fate of `propguru-data-collector.yaml` / `propguru-market-analyst.yaml`: repurpose (recommended, §5.1) vs. delete. Either way, stop leaving them as silent dead code.
+- Update `CLAUDE.md`'s "Normalization must match in all three places" hard-stop to reflect the new X/Y/Z formula locations once implemented.
+- Update `docs/propguru-prd.md` Appendix A2 ("Price Range Output: X and Y") — that backlog item's X/Y definitions (acquisition vs. selling price) differ from this document's X/Y/Z (both acquisition-side bounds + listing price); reconcile or explicitly supersede A2 once §7.3 is confirmed.
+- Add `MYSQL_URL`/sync credentials to the documented env var table in `docs/propguru-system-design.md` §8.1.
+
+---
+
+## 9. Risks & open items requiring a decision before coding starts
+
+1. ~~**§3.4** — cardinality between MySQL inventory rows and Propguru deals~~ — **resolved**: 1:1, canonical-only (§3.5).
+2. **§5.2** — legal review of scraping 99acres/housing.com vs. seeking an official data source/partnership.
+3. **§5.3** — geocoding gap: no lat/long exists anywhere in the current MySQL chain; distance-based scores are blocked until this is sourced.
+4. **§7.3** — confirm the actual negotiation mechanics and audience for X/Y/Z before locking the formula.
+5. **PII handling** — formalize the column whitelist for the sync job as an explicit, reviewed allowlist (not a blocklist), given confirmed PAN/bank/mobile data sits a few tables away in the same dump.
+6. **§3.5** — the "accurate details" half of the canonical-selection rule is currently operationalized as mandatory-field completeness only; confirm this is sufficient or whether enrichment/scraped-field completeness should also factor into the tiebreak (it currently doesn't, to keep canonical selection computable before enrichment ever runs).
+
+---
+
+## 10. Summary of new components
+
+| Component | Type | New? |
+|---|---|---|
+| `propguru_inventory` schema (`reference`, `enrichment`, `sync_runs`) | Postgres schema + 3 tables | New |
+| MySQL sync job | Celery task + admin route | New |
+| `propguru_bre_rules`, `propguru_bre_rule_applications` | Postgres tables (`public`) | New |
+| `propguru_locality_scores`, `propguru_city_scores` | Postgres tables (`public`) | New |
+| `propguru-enrichment-scraper` | LangGraph react agent, **standalone leaf** — not a supervisor worker (§5.1.1) | New |
+| N× qualitative derived-score agents (builder, society, water, …) | LangGraph react agents, vastu pattern, **standalone leaf** — not supervisor workers (§5.1.1) | New (repeat of existing pattern) |
+| `propguru-vastu-scorer` | Existing supervisor worker | **Retrofitted** to standalone leaf agent (§5.1.1) |
+| Manual trigger buttons/endpoints (sync, enrich, score) | Calls to existing `POST /agents/{name}/run` (PFR-012) + sync endpoint | New UI only — no new platform mechanism |
+| Automation trigger (Phase 2) | Celery task chaining sync → enrichment → derived scoring on new canonical inventory | New, deferred — same endpoints as manual trigger |
+| Readiness/staleness gate | Pre-flight check ahead of "Evaluate" | New |
+| Deterministic distance scoring | Extension of `pre_evaluate` + POI/maps tool | New tool, existing pattern |
+| `propguru_apply_bre_rules` | Deterministic tool/endpoint | New |
+| `calculate_price` → X/Y/Z | Extended existing endpoint | Modified, not duplicated |
+| `propguru-data-collector`, `propguru-market-analyst` | Existing orphaned agents | Repurposed |
+| `simulation.py` seed data | Existing hardcoded lists | Replaced with inventory-derived generation |
