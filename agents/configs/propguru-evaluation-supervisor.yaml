@@ -15,9 +15,10 @@ agent:
   workers:
     - agent: propguru-scorer
       description: >
-        Scores LOCATION connectivity criteria (CRIT-011 to CRIT-020) using locality
-        knowledge and propguru_score_proximity. All other criteria (AMENITY, PROPERTY,
-        SOCIETY) are pre-scored by the pre-evaluate API before this pipeline starts. Call FIRST.
+        Fills any remaining LOCATION connectivity criteria (CRIT-011 to CRIT-020) not
+        already scored by pre-evaluate's deterministic geocoded-distance scoring (Phase 8),
+        plus CRIT-019 (Bus Connectivity, never scored deterministically). All other criteria
+        (AMENITY, PROPERTY, SOCIETY) are pre-scored by the pre-evaluate API. Call FIRST.
     - agent: propguru-evaluator
       description: >
         Reads all saved scores, calls propguru_calculate_price to compute

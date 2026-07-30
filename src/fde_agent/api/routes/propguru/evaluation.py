@@ -18,6 +18,7 @@ from fde_agent.agent.propguru_bre import (
     effect_summary,
     match_rules,
 )
+from fde_agent.agent.propguru_geo import score_location_criteria
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
     Agent,
@@ -221,8 +222,11 @@ async def pre_evaluate(
     """Pre-populate an evaluation report with deterministic scores before the agent pipeline runs.
 
     Creates the report, scores all criteria that can be derived from property data
-    (PROPERTY, SOCIETY, AMENITY), and sets market_rate + base_price from the market comp DB.
-    Returns report_id and context for the scorer agent (location, coordinates, market summary).
+    (PROPERTY, SOCIETY, AMENITY), sets market_rate + base_price from the market comp DB,
+    and — since Phase 8 (design doc §5.3/§9.3) — scores as many LOCATION criteria
+    (CRIT-011..020) as possible from real geocoded distances when the property has
+    coordinates. Returns report_id and context for the scorer agent, which only fills
+    whatever LOCATION criteria weren't already covered, plus CRIT-019.
     """
     # ── Resolve deal + property ────────────────────────────────────────────────
     try:
@@ -400,6 +404,33 @@ async def pre_evaluate(
     for code in amenity_codes:
         await _save(code, amenity_score, "unknown", amenity_note)
 
+    # ── LOCATION criteria (CRIT-011 to CRIT-020) ───────────────────────────────
+    # Deterministic distance scoring when geocoded coordinates exist (Phase 8,
+    # design doc §5.3/§9.3) — otherwise left for the propguru-scorer LLM agent
+    # to estimate, exactly as before Phase 8. CRIT-019 (Bus Connectivity) is
+    # scale_1_5, not distance-based, and is never scored here — always the
+    # scorer agent's job.
+    # NOTE: this call can take 60-120+ seconds when coordinates are present —
+    # it queries a free, public OSM Overpass endpoint (no API key, no cost)
+    # across 9 POI categories with fair-use pacing between calls. See design
+    # doc §11 Phase 8 for the measured latency trade-off and why this isn't
+    # cached across re-evaluations of the same property (consistent with the
+    # same trade-off already accepted for Vastu scoring in Phase 0).
+    location_scored_codes: list[str] = []
+    if prop.latitude is not None and prop.longitude is not None:
+        try:
+            location_results = await score_location_criteria(prop.latitude, prop.longitude)
+        except Exception:
+            location_results = {}
+        for code, result in location_results.items():
+            await _save(
+                code,
+                result["score"],
+                result["raw_value"],
+                f"Deterministic (geocoded, Phase 8): {result['raw_value']}",
+            )
+            location_scored_codes.append(code)
+
     await session.commit()
     await session.refresh(report)
 
@@ -427,9 +458,11 @@ async def pre_evaluate(
         "property_type": prop.property_type,
         "pre_scored_count": len(scored),
         "pre_scored_criteria": [s["code"] for s in scored],
+        "location_precomputed_codes": location_scored_codes,
         "market_summary": market_summary,
-        "message": f"Pre-evaluation complete: {len(scored)} criteria scored deterministically. "
-        f"Scorer agent to handle CRIT-011 to CRIT-020 (location).",
+        "message": f"Pre-evaluation complete: {len(scored)} criteria scored deterministically "
+        f"({len(location_scored_codes)} location criteria via geocoded distance). "
+        f"Scorer agent to handle CRIT-019 (bus connectivity) and any remaining location criteria.",
     }
 
 

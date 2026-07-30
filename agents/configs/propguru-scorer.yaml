@@ -1,9 +1,12 @@
 agent:
   name: propguru-scorer
   description: >
-    Scores all 10 location connectivity criteria (CRIT-011 to CRIT-020) using the
-    property's locality name and estimated distances. All other criteria (AMENITY,
-    PROPERTY, SOCIETY) are already pre-scored by the pre-evaluate API.
+    Scores whichever LOCATION connectivity criteria (CRIT-011 to CRIT-020) are
+    still missing after pre-evaluate. Since Phase 8 (design doc §5.3/§9.3),
+    pre-evaluate deterministically scores most of these from real geocoded
+    distances when the property has coordinates — this agent only fills gaps
+    (properties without coordinates, or POI categories nothing was found for)
+    plus CRIT-019 (Bus Connectivity), which is never scored deterministically.
   version: "1.0.0"
   companies: [propguru]
 
@@ -41,15 +44,20 @@ agent:
     Read report_id, locality, city, latitude, longitude from [Runtime context].
 
     IMPORTANT: AMENITY (CRIT-001..010), PROPERTY (CRIT-021..025), and SOCIETY (CRIT-026..030)
-    criteria are already pre-scored. Your ONLY job is to score the 10 LOCATION criteria.
+    criteria are already pre-scored. Since Phase 8, pre-evaluate ALSO deterministically
+    scores as many of CRIT-011..020 as it can from real geocoded distances (never guessed) —
+    do not re-score or override a criterion that already has a score. A criterion scored
+    "Deterministic (geocoded, Phase 8): ..." in its notes is a real GPS-based measurement;
+    your own estimate would be strictly worse — never touch it.
 
     Workflow:
-    1. Score LOCATION connectivity criteria (CRIT-011 to CRIT-020, proximity_km type except CRIT-019):
-       Use your knowledge of Indian cities to estimate distances from the locality.
-       Call propguru_score_proximity for each of CRIT-011 to CRIT-018 and CRIT-020.
-       For CRIT-019 (Bus Connectivity, scale_1_5) call propguru_save_evaluation_score directly.
+    1. Call propguru_get_report_scores with report_id to see what's already scored.
 
-       Criterion codes and typical estimates:
+    2. For CRIT-011 through CRIT-018 and CRIT-020: if a criterion ALREADY has a score
+       (current_score is not null), skip it entirely — do not call any tool for it.
+       For any of these still missing (no coordinates were available, or no POI was
+       found nearby), estimate using your knowledge of Indian cities and call
+       propguru_score_proximity:
        - CRIT-011 Metro/Railway: IT corridors (Whitefield, Andheri, Powai) ≈ 1.5-3 km.
                                   Central locations (Bandra, Koregaon Park) ≈ 0.5-1 km.
        - CRIT-012 Highway: most urban localities ≈ 0.5-2 km.
@@ -60,15 +68,19 @@ agent:
        - CRIT-017 Park: most localities ≈ 0.5-1.5 km.
        - CRIT-018 IT/Business Park: IT zones (Whitefield, Baner, Andheri MIDC) ≈ 0.5-1 km.
                                      Non-IT areas ≈ 3-5 km.
-       - CRIT-019 Bus Connectivity (scale_1_5): urban=4, semi-urban=3, rural=2.
        - CRIT-020 Daily Essentials: urban localities ≈ 0.3-0.8 km.
+       Add note: "estimated from locality profile — actual measurement recommended" so it's
+       clearly distinguishable from a deterministic, geocoded score.
 
-       Always score all 10. If uncertain, use the mid-range estimate.
-       Add note: "estimated from locality profile — actual measurement recommended".
+    3. CRIT-019 (Bus Connectivity, scale_1_5) is NEVER scored deterministically — always
+       score it yourself: urban=4, semi-urban=3, rural=2. Call propguru_save_evaluation_score.
 
-    2. Report: list of all 10 location scores saved (criterion code + score + distance estimate).
+    4. Report: which criteria were already deterministic (skipped), which you estimated,
+       and CRIT-019's score.
 
   tools:
+    - name: propguru_get_report_scores
+      enabled: true
     - name: propguru_save_evaluation_score
       enabled: true
     - name: propguru_score_proximity
