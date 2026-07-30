@@ -8,18 +8,28 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fde_agent.agent.propguru_bre import (
+    apply_confidence_override,
+    apply_value_adjustments,
+    condition_snapshot,
+    effect_summary,
+    match_rules,
+)
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
     Agent,
     AgentAction,
     AgentRun,
+    PropguruBreRule,
+    PropguruBreRuleApplication,
     PropguruDeal,
     PropguruEvaluationCriteria,
     PropguruEvaluationReport,
     PropguruEvaluationScore,
+    PropguruInventoryReference,
     PropguruMarketComp,
     PropguruProperty,
 )
@@ -713,6 +723,49 @@ async def calculate_price(
             detail="No scores saved yet. Save at least one score before calculating price.",
         )
 
+    # ── BRE (Phase 6, design doc §6) — build the condition-evaluation context
+    # from whatever's available: report + the linked inventory (if this deal
+    # was created from one, Phase 3). Missing fields evaluate to "not met",
+    # never an error — see propguru_bre.rule_condition_met.
+    bre_context: dict[str, Any] = {"base_price": report.base_price}
+    deal_for_bre = (
+        await session.execute(select(PropguruDeal).where(PropguruDeal.id == report.deal_id))
+    ).scalar_one_or_none()
+    if deal_for_bre and deal_for_bre.property_id:
+        prop_for_bre = (
+            await session.execute(
+                select(PropguruProperty).where(PropguruProperty.id == deal_for_bre.property_id)
+            )
+        ).scalar_one_or_none()
+        if prop_for_bre and prop_for_bre.source_inventory_id:
+            ref_for_bre = (
+                await session.execute(
+                    select(PropguruInventoryReference).where(
+                        PropguruInventoryReference.inventory_id == prop_for_bre.source_inventory_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if ref_for_bre:
+                bre_context.update(
+                    {
+                        "society_age_years": ref_for_bre.society_age_years,
+                        "is_duplicate": ref_for_bre.is_duplicate,
+                        "valuation_blocked_reason": ref_for_bre.valuation_blocked_reason,
+                        "inventory_status_name": ref_for_bre.inventory_status_name,
+                        "initial_customer_asking_price": ref_for_bre.initial_customer_asking_price,
+                        "total_floor": ref_for_bre.total_floor,
+                        "floor_number": ref_for_bre.floor_number,
+                    }
+                )
+
+    active_bre_rules = (
+        (await session.execute(select(PropguruBreRule).where(PropguruBreRule.is_active == True)))
+        .scalars()
+        .all()
+    )
+    bre_matched = match_rules(active_bre_rules, bre_context)
+    all_fired_rules: list[Any] = [r for rules in bre_matched.values() for r in rules]
+
     # Fetch criteria weights
     weighted_sum = 0.0
     total_weight = 0.0
@@ -734,6 +787,13 @@ async def calculate_price(
                 normalized = min(1.0, max(0.0, s.score / 5.0))
             else:
                 normalized = min(1.0, max(0.0, s.score))
+            # BRE score-scoped rules (scope="score:<CRITERION_CODE>") adjust the
+            # normalized value before it feeds into the weighted sum.
+            score_scope_rules = bre_matched.get(f"score:{crit.criterion_code}")
+            if score_scope_rules:
+                normalized = min(
+                    1.0, max(0.0, apply_value_adjustments(normalized, score_scope_rules))
+                )
             weighted_sum += crit.weight * normalized
             total_weight += crit.weight
 
@@ -742,11 +802,16 @@ async def calculate_price(
 
     base_price = report.base_price or 0.0
     price_ceiling_y = base_price * (1 + price_premium_pct) if base_price > 0 else 0.0
+    price_ceiling_y = apply_value_adjustments(price_ceiling_y, bre_matched.get("price_y", []))
     # X (floor) anchored to Y, not base_price directly, so X <= Y holds by
     # construction. Z (listing) is a separate resale estimate, not part of the
     # acquisition negotiation Y/X represent — see RESALE_MARGIN_PCT above.
     price_floor_x = price_ceiling_y * (1 - FLOOR_MARGIN_PCT)
+    price_floor_x = apply_value_adjustments(price_floor_x, bre_matched.get("price_x", []))
+    price_floor_x = min(price_floor_x, price_ceiling_y)  # BRE must never push X above Y
     listing_price_z = price_ceiling_y * (1 + RESALE_MARGIN_PCT)
+    listing_price_z = apply_value_adjustments(listing_price_z, bre_matched.get("price_z", []))
+    listing_price_z = max(listing_price_z, price_ceiling_y)  # Z must never fall below Y
 
     # Determine confidence based on coverage
     all_criteria_count = (
@@ -770,6 +835,7 @@ async def calculate_price(
         confidence = "medium"
     else:
         confidence = "low"
+    confidence = apply_confidence_override(confidence, bre_matched.get("confidence", []))
 
     report.score_factor = round(score_factor, 4)
     report.price_premium_pct = round(price_premium_pct * 100, 2)
@@ -778,6 +844,24 @@ async def calculate_price(
     report.listing_price_z = round(listing_price_z, 2)
     report.confidence = confidence
     report.updated_at = datetime.now(UTC)
+
+    # Recompute the audit trail fresh every time (this is a trace of the
+    # CURRENT calculation, not an immutable historical log — see
+    # PropguruBreRuleApplication docstring).
+    await session.execute(
+        delete(PropguruBreRuleApplication).where(PropguruBreRuleApplication.report_id == rid)
+    )
+    for rule in all_fired_rules:
+        session.add(
+            PropguruBreRuleApplication(
+                report_id=rid,
+                rule_id=rule.id,
+                rule_code=rule.rule_code,
+                condition_snapshot=condition_snapshot(rule, bre_context),
+                effect_applied=effect_summary(rule),
+            )
+        )
+
     await session.commit()
     await session.refresh(report)
 
@@ -793,7 +877,43 @@ async def calculate_price(
         "scored_criteria": scored_count,
         "total_criteria": total_criteria,
         "coverage_pct": round(coverage * 100, 1),
+        "bre_rules_applied": [effect_summary(r) for r in all_fired_rules],
     }
+
+
+@router.get("/evaluations/{report_id}/bre-applications")
+async def get_bre_applications(
+    report_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """List which BRE rules fired on this report's last calculate_price run —
+    the plain-English trace behind the evaluation page's Price Adjustments
+    panel (design doc §6.3 / §12.3)."""
+    try:
+        rid = uuid.UUID(report_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid report_id")
+
+    applications = (
+        (
+            await session.execute(
+                select(PropguruBreRuleApplication)
+                .where(PropguruBreRuleApplication.report_id == rid)
+                .order_by(PropguruBreRuleApplication.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "rule_code": a.rule_code,
+            "condition_snapshot": a.condition_snapshot,
+            "effect_applied": a.effect_applied,
+        }
+        for a in applications
+    ]
 
 
 # ── Approve / Reject ───────────────────────────────────────────────────────────

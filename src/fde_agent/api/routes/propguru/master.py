@@ -1,4 +1,5 @@
 """Propguru master data CRUD endpoints."""
+
 from __future__ import annotations
 
 import uuid
@@ -22,6 +23,7 @@ router = APIRouter(prefix="/api/v1/propguru", tags=["propguru"])
 
 
 # ── Serializers ────────────────────────────────────────────────────────────────
+
 
 def _cp_out(c: PropguruChannelPartner) -> dict[str, Any]:
     return {
@@ -94,7 +96,28 @@ def _comp_out(c: PropguruMarketComp) -> dict[str, Any]:
     }
 
 
+def _bre_rule_out(r: PropguruBreRule) -> dict[str, Any]:
+    return {
+        "id": str(r.id),
+        "rule_code": r.rule_code,
+        "name": r.name,
+        "description": r.description,
+        "scope": r.scope,
+        "condition_field": r.condition_field,
+        "condition_operator": r.condition_operator,
+        "condition_value": r.condition_value,
+        "effect_type": r.effect_type,
+        "effect_value": r.effect_value,
+        "effect_confidence": r.effect_confidence,
+        "priority": r.priority,
+        "is_active": r.is_active,
+        "created_at": r.created_at.isoformat(),
+        "updated_at": r.updated_at.isoformat(),
+    }
+
+
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
+
 
 class CreateChannelPartner(BaseModel):
     cp_code: str
@@ -139,7 +162,35 @@ class UpdateCriterion(BaseModel):
     is_active: bool | None = None
 
 
+class CreateBreRule(BaseModel):
+    rule_code: str
+    name: str
+    description: str | None = None
+    scope: str  # price_x | price_y | price_z | confidence | score:<CRITERION_CODE>
+    condition_field: str
+    condition_operator: str  # eq|neq|lt|lte|gt|gte|is_true|is_false|is_null|is_not_null
+    condition_value: str | None = None
+    effect_type: str  # pct | absolute | set_confidence
+    effect_value: float | None = None
+    effect_confidence: str | None = None
+    priority: int = 100
+
+
+class UpdateBreRule(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    condition_field: str | None = None
+    condition_operator: str | None = None
+    condition_value: str | None = None
+    effect_type: str | None = None
+    effect_value: float | None = None
+    effect_confidence: str | None = None
+    priority: int | None = None
+    is_active: bool | None = None
+
+
 # ── Channel Partner endpoints ──────────────────────────────────────────────────
+
 
 @router.get("/channel-partners")
 async def list_channel_partners(
@@ -165,9 +216,17 @@ async def get_channel_partner(
 ):
     try:
         uid = uuid.UUID(cp_id)
-        row = (await session.execute(select(PropguruChannelPartner).where(PropguruChannelPartner.id == uid))).scalar_one_or_none()
+        row = (
+            await session.execute(
+                select(PropguruChannelPartner).where(PropguruChannelPartner.id == uid)
+            )
+        ).scalar_one_or_none()
     except ValueError:
-        row = (await session.execute(select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == cp_id))).scalar_one_or_none()
+        row = (
+            await session.execute(
+                select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == cp_id)
+            )
+        ).scalar_one_or_none()
     if not row:
         raise HTTPException(status_code=404, detail=f"Channel partner '{cp_id}' not found")
     return _cp_out(row)
@@ -195,9 +254,17 @@ async def update_channel_partner(
 ):
     try:
         uid = uuid.UUID(cp_id)
-        cp = (await session.execute(select(PropguruChannelPartner).where(PropguruChannelPartner.id == uid))).scalar_one_or_none()
+        cp = (
+            await session.execute(
+                select(PropguruChannelPartner).where(PropguruChannelPartner.id == uid)
+            )
+        ).scalar_one_or_none()
     except ValueError:
-        cp = (await session.execute(select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == cp_id))).scalar_one_or_none()
+        cp = (
+            await session.execute(
+                select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == cp_id)
+            )
+        ).scalar_one_or_none()
     if not cp:
         raise HTTPException(status_code=404, detail=f"Channel partner '{cp_id}' not found")
     for field, value in req.model_dump(exclude_none=True).items():
@@ -208,6 +275,7 @@ async def update_channel_partner(
 
 
 # ── Evaluation Criteria endpoints ──────────────────────────────────────────────
+
 
 @router.get("/evaluation-criteria")
 async def list_evaluation_criteria(
@@ -236,9 +304,19 @@ async def update_criterion(
 ):
     try:
         uid = uuid.UUID(criterion_id)
-        crit = (await session.execute(select(PropguruEvaluationCriteria).where(PropguruEvaluationCriteria.id == uid))).scalar_one_or_none()
+        crit = (
+            await session.execute(
+                select(PropguruEvaluationCriteria).where(PropguruEvaluationCriteria.id == uid)
+            )
+        ).scalar_one_or_none()
     except ValueError:
-        crit = (await session.execute(select(PropguruEvaluationCriteria).where(PropguruEvaluationCriteria.criterion_code == criterion_id))).scalar_one_or_none()
+        crit = (
+            await session.execute(
+                select(PropguruEvaluationCriteria).where(
+                    PropguruEvaluationCriteria.criterion_code == criterion_id
+                )
+            )
+        ).scalar_one_or_none()
     if not crit:
         raise HTTPException(status_code=404, detail=f"Criterion '{criterion_id}' not found")
     for field, value in req.model_dump(exclude_none=True).items():
@@ -248,7 +326,76 @@ async def update_criterion(
     return _criteria_out(crit)
 
 
+# ── BRE Rules endpoints (Phase 6, design doc §6) ───────────────────────────────
+# "Minimal rule management (direct DB rows or a simple API is enough for a POC
+# — a full Ops UI can follow once rule volume justifies it)." — §11 Phase 6 ships line.
+
+
+@router.get("/bre-rules")
+async def list_bre_rules(
+    scope: str | None = Query(None),
+    is_active: bool | None = Query(None),
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    q = select(PropguruBreRule).order_by(PropguruBreRule.priority, PropguruBreRule.rule_code)
+    if scope:
+        q = q.where(PropguruBreRule.scope == scope)
+    if is_active is not None:
+        q = q.where(PropguruBreRule.is_active == is_active)
+    rows = (await session.execute(q)).scalars().all()
+    return [_bre_rule_out(r) for r in rows]
+
+
+@router.post("/bre-rules", status_code=201)
+async def create_bre_rule(
+    req: CreateBreRule,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    existing = (
+        await session.execute(
+            select(PropguruBreRule).where(PropguruBreRule.rule_code == req.rule_code)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Rule code '{req.rule_code}' already exists")
+    rule = PropguruBreRule(**req.model_dump())
+    session.add(rule)
+    await session.commit()
+    await session.refresh(rule)
+    return _bre_rule_out(rule)
+
+
+@router.put("/bre-rules/{rule_id}")
+async def update_bre_rule(
+    rule_id: str,
+    req: UpdateBreRule,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    try:
+        uid = uuid.UUID(rule_id)
+        rule = (
+            await session.execute(select(PropguruBreRule).where(PropguruBreRule.id == uid))
+        ).scalar_one_or_none()
+    except ValueError:
+        rule = (
+            await session.execute(
+                select(PropguruBreRule).where(PropguruBreRule.rule_code == rule_id)
+            )
+        ).scalar_one_or_none()
+    if not rule:
+        raise HTTPException(status_code=404, detail=f"BRE rule '{rule_id}' not found")
+    for field, value in req.model_dump(exclude_none=True).items():
+        setattr(rule, field, value)
+    await session.commit()
+    await session.refresh(rule)
+    return _bre_rule_out(rule)
+
+
 # ── Property endpoints ─────────────────────────────────────────────────────────
+
 
 @router.get("/properties")
 async def list_properties(
@@ -274,9 +421,15 @@ async def get_property(
 ):
     try:
         uid = uuid.UUID(property_id)
-        prop = (await session.execute(select(PropguruProperty).where(PropguruProperty.id == uid))).scalar_one_or_none()
+        prop = (
+            await session.execute(select(PropguruProperty).where(PropguruProperty.id == uid))
+        ).scalar_one_or_none()
     except ValueError:
-        prop = (await session.execute(select(PropguruProperty).where(PropguruProperty.property_code == property_id))).scalar_one_or_none()
+        prop = (
+            await session.execute(
+                select(PropguruProperty).where(PropguruProperty.property_code == property_id)
+            )
+        ).scalar_one_or_none()
     if not prop:
         raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found")
     return _property_out(prop)
@@ -291,9 +444,15 @@ async def update_property(
 ):
     try:
         uid = uuid.UUID(property_id)
-        prop = (await session.execute(select(PropguruProperty).where(PropguruProperty.id == uid))).scalar_one_or_none()
+        prop = (
+            await session.execute(select(PropguruProperty).where(PropguruProperty.id == uid))
+        ).scalar_one_or_none()
     except ValueError:
-        prop = (await session.execute(select(PropguruProperty).where(PropguruProperty.property_code == property_id))).scalar_one_or_none()
+        prop = (
+            await session.execute(
+                select(PropguruProperty).where(PropguruProperty.property_code == property_id)
+            )
+        ).scalar_one_or_none()
     if not prop:
         raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found")
     for field, value in req.model_dump(exclude_none=True).items():
@@ -304,6 +463,7 @@ async def update_property(
 
 
 # ── Market Comp endpoints ──────────────────────────────────────────────────────
+
 
 @router.get("/market-comps")
 async def list_market_comps(

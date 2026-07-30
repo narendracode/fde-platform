@@ -760,6 +760,67 @@ class PropguruMarketComp(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+# ── Business Rule Engine (Phase 6, design doc §6) ──────────────────────────────
+# Deterministic, auditable conditional rules — data, not code — that adjust
+# X/Y/Z prices, confidence, or individual criterion scores. Propguru-scoped by
+# deliberate choice (not the generic company-scoped store docs/bre-design.md
+# separately proposes — the two were not merged, see design doc §9.7/§11 Phase 6).
+
+
+class PropguruBreRule(Base):
+    """A single conditional rule: IF condition_field <op> condition_value THEN
+    apply effect to scope. Evaluated by src/fde_agent/agent/propguru_bre.py,
+    automatically inside calculate_price — never an LLM judgment call."""
+
+    __tablename__ = "propguru_bre_rules"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    rule_code: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text)
+
+    # price_x | price_y | price_z | confidence | score:<CRITERION_CODE>
+    scope: Mapped[str] = mapped_column(String(50), nullable=False)
+
+    # Structured condition — never free-text/expression-eval (injection surface).
+    condition_field: Mapped[str] = mapped_column(String(100), nullable=False)
+    # eq|neq|lt|lte|gt|gte|is_true|is_false|is_null|is_not_null
+    condition_operator: Mapped[str] = mapped_column(String(20), nullable=False)
+    condition_value: Mapped[str | None] = mapped_column(String(200))
+
+    # pct|absolute|set_confidence
+    effect_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    effect_value: Mapped[float | None] = mapped_column(Float)
+    effect_confidence: Mapped[str | None] = mapped_column(String(20))
+
+    priority: Mapped[int] = mapped_column(Integer, default=100)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PropguruBreRuleApplication(Base):
+    """Audit row for one rule firing on one report. Recomputed fresh every time
+    calculate_price runs (old rows for the report are cleared first) — this is
+    a trace of the CURRENT computation, not an immutable historical log."""
+
+    __tablename__ = "propguru_bre_rule_applications"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_evaluation_reports.id"), nullable=False, index=True
+    )
+    rule_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_bre_rules.id"), nullable=True
+    )
+    rule_code: Mapped[str] = mapped_column(String(20), nullable=False)
+    condition_snapshot: Mapped[str] = mapped_column(Text)
+    effect_applied: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 # ── Propguru Inventory Mirror (propguru_inventory schema) ─────────────────────
 # Phase 1 of docs/propguru-inventory-evaluation-design.md §11. Lives in its own
 # Postgres schema, isolated from both the MySQL prod source and Propguru's own

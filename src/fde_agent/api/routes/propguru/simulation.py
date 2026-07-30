@@ -388,6 +388,50 @@ _CRITERIA = [
     },
 ]
 
+# BRE demo rules (Phase 6, design doc §6/§11) — hand-authored master data, like
+# _CRITERIA above, not inventory-derived. Deliberately use only fields already
+# available in propguru_inventory.reference (Phase 1) — the design doc's own
+# illustrative examples (registry_status_id, last_registry_year) are Phase 7
+# "scraped" fields per the user's own field taxonomy and don't exist yet.
+_BRE_RULES = [
+    {
+        "rule_code": "BRE-001",
+        "name": "Aging building caution",
+        "description": "Societies older than 20 years carry more refurbishment risk — trim the acquisition ceiling.",
+        "scope": "price_y",
+        "condition_field": "society_age_years",
+        "condition_operator": "gt",
+        "condition_value": "20",
+        "effect_type": "pct",
+        "effect_value": -5.0,
+        "priority": 100,
+    },
+    {
+        "rule_code": "BRE-002",
+        "name": "Valuation blocked caution",
+        "description": "A blocked valuation reason on the source inventory means unresolved data-quality issues — force confidence down regardless of coverage/score_factor.",
+        "scope": "confidence",
+        "condition_field": "valuation_blocked_reason",
+        "condition_operator": "is_not_null",
+        "condition_value": None,
+        "effect_type": "set_confidence",
+        "effect_confidence": "low",
+        "priority": 100,
+    },
+    {
+        "rule_code": "BRE-003",
+        "name": "CRM-flagged duplicate caution",
+        "description": "MySQL itself flagged this submission as a duplicate even though our own canonicalization (Phase 2) picked it as the winner — worth extra analyst scrutiny.",
+        "scope": "confidence",
+        "condition_field": "is_duplicate",
+        "condition_operator": "is_true",
+        "condition_value": None,
+        "effect_type": "set_confidence",
+        "effect_confidence": "medium",
+        "priority": 110,
+    },
+]
+
 # _PROPERTIES and _MARKET_COMPS used to be hardcoded here (10 fictional
 # properties, 5 disconnected market comps). Design doc §11 Phase 4 / §8.1
 # replaces both with generation from a real, synced, canonicalized sample of
@@ -494,6 +538,12 @@ async def _seed_master_data(
     await session.flush()
     counts["evaluation_criteria"] = len(_CRITERIA)
 
+    # 2b. BRE demo rules (Phase 6, design doc §6) — hand-authored master data
+    for r in _BRE_RULES:
+        session.add(PropguruBreRule(**r, is_active=True))
+    await session.flush()
+    counts["bre_rules"] = len(_BRE_RULES)
+
     # 3. Sync the inventory mirror — fail-open. A stale/empty mirror degrades
     # the demo sample rather than blocking `make up` if MySQL isn't reachable
     # yet (e.g. fde_reader not created — see CLAUDE.md gotcha).
@@ -574,12 +624,14 @@ async def reset_data(
     ?resync=true to also wipe and re-pull the inventory mirror from MySQL.
     """
     tables = [
+        "propguru_bre_rule_applications",  # FK -> evaluation_reports + bre_rules, must go first
         "propguru_evaluation_scores",
         "propguru_evaluation_reports",
         "propguru_deals",
         "propguru_market_comps",
         "propguru_properties",
         "propguru_evaluation_criteria",
+        "propguru_bre_rules",
         "propguru_channel_partners",
     ]
     if resync:

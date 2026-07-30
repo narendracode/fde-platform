@@ -81,6 +81,12 @@ curl -s http://localhost:8000/api/v1/propguru/inventory \
 # /propguru/inventory page.
 curl -s -X POST "http://localhost:8000/api/v1/propguru/inventory/{inventory_id}/create-deal" \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
+# Propguru BRE rules (Phase 6): list/create conditional pricing/confidence rules.
+# Applied automatically inside calculate-price — see the report's bre_rules_applied
+# field or GET .../bre-applications for the plain-English trace of what fired.
+curl -s http://localhost:8000/api/v1/propguru/bre-rules \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 ```
 
 Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
@@ -114,7 +120,9 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 - **OpenAI structured output** — requires `method="function_calling"` in `with_structured_output()`; the default JSON mode fails for complex nested schemas.
 - **Deal stuck in `evaluation_pending`** — if a Celery task crashes mid-run, the deal stage is not rolled back automatically. Reset via `/simulation/reset` + `/simulation/seed` or manually patch the deal stage.
 - **Vastu (CRIT-031) is scored on demand, not automatically** — `propguru-vastu-scorer` was pulled out of the evaluation supervisor's worker list (see docs/propguru-inventory-evaluation-design.md §11 Phase 0) to save tokens, since Vastu compliance doesn't change between evaluation attempts. Click "Score Vastu Compliance" on the evaluation page before running "Evaluate" if you want it included; if skipped, the report still passes verification with 30/31 criteria (the code grader's coverage threshold already tolerates one missing criterion).
-- **Two separate "BRE" designs now exist in this repo** — `docs/bre-design.md` (generic company-scoped parameter/lookup store, status "Design review", not yet implemented) and `docs/propguru-inventory-evaluation-design.md` §6 (Propguru-specific conditional X/Y/Z price adjustments, Phase 6, not yet implemented). They solve different problems but overlap in name. Reconcile before building either — see the inventory design doc §9.7.
+- **Two separate "BRE" designs exist in this repo, only one is built** — `propguru_bre_rules`/`propguru_bre_rule_applications` (Propguru-specific conditional X/Y/Z adjustments, `src/fde_agent/agent/propguru_bre.py`) is implemented per `docs/propguru-inventory-evaluation-design.md` §6/§11 Phase 6, by explicit user decision to keep it separate. `docs/bre-design.md` (generic company-scoped parameter/lookup store) remains unimplemented and was deliberately NOT merged with it — don't assume `get_bre_rule`/`lookup_bre` exist.
+- **BRE rule audit trail is recomputed fresh on every `calculate_price` call, not an append-only log** — `propguru_bre_rule_applications` rows for a report are deleted and re-inserted each time, so it always reflects the current calculation, not history. If you need historical BRE decisions, they don't exist yet.
+- **BRE `set_confidence` rules can only lower confidence, never raise it** — `apply_confidence_override` always takes the most conservative (lowest) of the computed confidence and any matched `set_confidence` effects. A rule can't override a computed "low" up to "high."
 - **`propguru-data-collector.yaml` is intentionally left alone, do not delete or repurpose it without checking `docs/bre-design.md` first** — that doc already earmarks it for a future `lookup_bre` integration. The inventory-evaluation design doc originally suggested repurposing it for Phase 3 deal intake; that was reversed once this conflict was found (see design doc §5.1).
 - **Inventory sync recomputes duplicate/canonical status for ALL synced rows on every sync, not just the ones just pulled** — a duplicate submission for a unit can arrive in a later sync than its sibling, so `POST /inventory/sync` re-derives `is_canonical` across the whole `propguru_inventory.reference` table each time (see docs/propguru-inventory-evaluation-design.md §11 Phase 2). Cheap at ~700 rows; revisit if the mirror grows large.
 - **`/simulation/seed` now depends on MySQL being reachable, but fails open** — it syncs `propguru_inventory.reference` and promotes a sample of canonical inventories into deals (design doc §11 Phase 4). If MySQL/`fde_reader` isn't ready yet, seeding still succeeds for channel partners/criteria but reports `properties: 0` with a `warning` field explaining what to do — check the seed response, not just its HTTP status, if deals seem to be missing after `make up`.

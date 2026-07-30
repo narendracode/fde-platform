@@ -195,6 +195,10 @@ def propguru_calculate_price(report_id: str) -> str:
              price_floor_x (X)   = Y × (1 - 10%) — min acquisition price, floor anchored to Y
              listing_price_z (Z) = Y × (1 + 20%) — a SEPARATE preliminary resale listing estimate,
                                     not part of the acquisition negotiation X/Y represent
+    Automatically applies any matching Business Rule Engine (BRE) rules (Phase 6) to these
+    numbers and to confidence before saving — see bre_rules_applied in the response for a
+    plain-English list of what fired, if anything. This is server-side; you never call a
+    separate BRE tool.
     Saves results to the report and returns the full pricing breakdown.
     Call this after saving all criterion scores and after setting base_price via
     propguru_set_base_price.
@@ -228,6 +232,7 @@ def propguru_calculate_price(report_id: str) -> str:
                 "scored_criteria": data["scored_criteria"],
                 "total_criteria": data["total_criteria"],
                 "coverage_pct": data["coverage_pct"],
+                "bre_rules_applied": data.get("bre_rules_applied", []),
             },
             indent=2,
         )

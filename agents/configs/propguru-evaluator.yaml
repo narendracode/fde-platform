@@ -49,6 +49,12 @@ agent:
        called "recommended_price". price_floor_x (X) is the acquisition floor. listing_price_z (Z)
        is a SEPARATE preliminary resale listing estimate — it is not part of the acquisition
        negotiation X/Y represent, so never describe Z as a discount or premium on the seller's price.
+       NOTE: propguru_calculate_price automatically applies any matching Business Rule Engine (BRE)
+       rules (Phase 6) to these numbers and to confidence before returning them — this happens
+       server-side, you do not call a separate tool for it. The response includes
+       bre_rules_applied (a list of plain-English adjustments, if any fired) — if non-empty,
+       briefly mention in your reasoning that automated rule adjustments were applied; do not
+       recompute or second-guess them.
 
     3. Compose a property_summary string:
        Format: "{bedrooms}BHK, {carpet_area_sqft} sqft, {locality}, {city}"
