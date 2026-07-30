@@ -1,0 +1,155 @@
+{% extends "base.html" %}
+{% block title %}Inventory — Propguru{% endblock %}
+
+{% block head_extra %}
+<style>
+  .main { max-width: 1300px; margin: 0 auto; padding: 24px 28px; }
+  h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+  .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 20px; }
+  .sync-bar { display: flex; align-items: center; justify-content: space-between;
+              background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
+              padding: 16px 20px; margin-bottom: 18px; }
+  .sync-status { font-size: 13px; color: #6b7280; }
+  .sync-status strong { color: #1a1a2e; }
+  .sync-status .error { color: #dc2626; }
+  .btn { padding: 9px 18px; border-radius: 8px; font-size: 13px; font-weight: 600;
+         border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+  .btn-primary { background: #7c3aed; color: #fff; }
+  .btn-primary:disabled { opacity: .6; cursor: not-allowed; }
+  .panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 20px; }
+  .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  .panel-title { font-size: 15px; font-weight: 600; }
+  .panel-count { font-size: 12px; color: #6b7280; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; padding: 8px 12px; font-size: 11px; font-weight: 700; color: #9ca3af;
+       text-transform: uppercase; background: #fafafa; border-bottom: 1px solid #eee; white-space: nowrap; }
+  td { padding: 10px 12px; border-bottom: 1px solid #f5f5f5; font-size: 13px; vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  .badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+  .badge-dup { background: #fef3c7; color: #92400e; }
+  .badge-blocked { background: #fee2e2; color: #991b1b; }
+  .empty { color: #9ca3af; font-size: 13px; text-align: center; padding: 32px; }
+  .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #e5e7eb;
+             border-top-color: #7c3aed; border-radius: 50%; animation: spin .6s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #toast { position: fixed; bottom: 24px; right: 24px; background: #1a1a2e; color: white;
+           padding: 10px 18px; border-radius: 8px; font-size: 13px; display: none;
+           box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 999; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="main">
+  <h2>Inventory</h2>
+  <p class="subtitle">
+    Read-only mirror of the CRM's <code>inventories</code> table (MySQL) — Propguru's own
+    evaluation logic works against this Postgres copy, never against MySQL directly.
+  </p>
+
+  <div class="sync-bar">
+    <div class="sync-status" id="sync-status">Loading last sync status…</div>
+    <button class="btn btn-primary" id="sync-btn" onclick="syncNow()">⟳ Sync from CRM</button>
+  </div>
+
+  <div class="panel">
+    <div class="panel-header">
+      <span class="panel-title">Synced Inventory</span>
+      <span class="panel-count" id="inv-count"></span>
+    </div>
+    <div id="inv-table"><div class="empty"><span class="spinner"></span></div></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
+
+function toast(msg, ok = true) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.background = ok ? '#1a1a2e' : '#dc2626';
+  t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 3000);
+}
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+
+async function loadLastSync() {
+  const r = await fetch('/api/v1/propguru/inventory/sync-runs', { headers: H });
+  const el = document.getElementById('sync-status');
+  if (!r.ok) { el.textContent = 'Could not load sync history'; return; }
+  const runs = await r.json();
+  if (!runs.length) { el.textContent = 'Never synced yet — click "Sync from CRM" to pull inventory data.'; return; }
+  const last = runs[0];
+  const parts = [`Last synced <strong>${fmtDate(last.started_at)}</strong>`,
+                 `<strong>${last.rows_upserted}</strong> upserted`];
+  if (last.rows_failed) parts.push(`<span class="error">${last.rows_failed} failed</span>`);
+  if (last.error) parts.push(`<span class="error">error: ${last.error}</span>`);
+  el.innerHTML = parts.join(' · ');
+}
+
+async function syncNow() {
+  const btn = document.getElementById('sync-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Syncing…';
+  const r = await fetch('/api/v1/propguru/inventory/sync', {
+    method: 'POST', headers: H, body: JSON.stringify({}),
+  });
+  const d = await r.json();
+  btn.disabled = false;
+  btn.innerHTML = '⟳ Sync from CRM';
+  if (!r.ok) { toast(d.detail || 'Sync failed', false); return; }
+  if (d.error) { toast(`Sync completed with an error: ${d.error}`, false); }
+  else toast(`Synced ${d.rows_upserted}/${d.rows_seen} inventories${d.rows_failed ? ` (${d.rows_failed} failed)` : ''}`);
+  await Promise.all([loadLastSync(), loadInventory()]);
+}
+
+async function loadInventory() {
+  const r = await fetch('/api/v1/propguru/inventory', { headers: H });
+  if (!r.ok) { document.getElementById('inv-table').innerHTML = '<div class="empty">Failed to load</div>'; return; }
+  const data = await r.json();
+  document.getElementById('inv-count').textContent = `${data.length} records`;
+  if (!data.length) {
+    document.getElementById('inv-table').innerHTML = '<div class="empty">No data yet — click "Sync from CRM" above</div>';
+    return;
+  }
+  document.getElementById('inv-table').innerHTML = `
+    <table>
+      <thead><tr>
+        <th>Inventory ID</th><th>Name / Unit</th><th>Society</th><th>Locality / City</th>
+        <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Synced</th>
+      </tr></thead>
+      <tbody>${data.map(i => {
+        const unit = [i.flat_number, i.floor_number != null ? `Floor ${i.floor_number}` : null]
+          .filter(Boolean).join(' · ');
+        const localityLine = [i.locality_name, i.city_name].filter(Boolean).join(', ');
+        const price = i.initial_customer_asking_price != null
+          ? `₹${(i.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
+        const flags = [
+          i.is_duplicate ? '<span class="badge badge-dup">duplicate</span>' : '',
+          i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
+        ].filter(Boolean).join(' ') || '—';
+        return `<tr>
+          <td><strong>${i.inventory_id}</strong></td>
+          <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
+          <td>${i.society_name || '—'}</td>
+          <td>${localityLine || '—'}</td>
+          <td>${i.builder || '—'}</td>
+          <td>${price}</td>
+          <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
+          <td>${flags}</td>
+          <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
+        </tr>`;
+      }).join('')}
+      </tbody>
+    </table>`;
+}
+
+loadLastSync();
+loadInventory();
+</script>
+{% endblock %}

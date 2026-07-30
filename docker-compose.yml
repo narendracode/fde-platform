@@ -41,6 +41,9 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-fde}:${POSTGRES_PASSWORD:-fdepass}@postgres:5432/fde_agent
       DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:-fde}:${POSTGRES_PASSWORD:-fdepass}@postgres:5432/fde_agent
+      # Read-only mirror source for the Propguru inventory sync (Phase 1) — connects
+      # as the `fde_reader` user created by mysql-readonly-user.sql, never as admin.
+      MYSQL_URL: mysql+aiomysql://${MYSQL_READONLY_USER:-fde_reader}:${MYSQL_READONLY_PASSWORD:-fde_reader_pass}@mysql:3306/${MYSQL_DATABASE:-fde_dev}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -68,6 +71,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      mysql:
+        condition: service_healthy
     volumes:
       - ./agents:/app/agents:ro
       - ./src:/app/src:ro
@@ -84,6 +89,9 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-fde}:${POSTGRES_PASSWORD:-fdepass}@postgres:5432/fde_agent
       DATABASE_URL_SYNC: postgresql://${POSTGRES_USER:-fde}:${POSTGRES_PASSWORD:-fdepass}@postgres:5432/fde_agent
+      # Not used by the worker until Phase 10 (automated sync trigger) — wired now
+      # for forward-compat so no docker-compose change is needed when that phase lands.
+      MYSQL_URL: mysql+aiomysql://${MYSQL_READONLY_USER:-fde_reader}:${MYSQL_READONLY_PASSWORD:-fde_reader_pass}@mysql:3306/${MYSQL_DATABASE:-fde_dev}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
@@ -107,6 +115,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      mysql:
         condition: service_healthy
     volumes:
       - ./agents:/app/agents:ro
@@ -148,6 +158,7 @@ services:
     volumes:
       - mysql_data:/var/lib/mysql
       - ./crm.sql:/docker-entrypoint-initdb.d/crm.sql:ro
+      - ./mysql-readonly-user.sql:/docker-entrypoint-initdb.d/mysql-readonly-user.sql:ro
     ports:
       - "3306:3306"
     healthcheck:

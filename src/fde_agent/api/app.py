@@ -5,30 +5,67 @@ import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from fde_agent.api.routes import actions, agents, approvals, dashboard, health, orders, outreach, pages, runs
+from fde_agent.api.routes import (
+    actions,
+    agents,
+    approvals,
+    dashboard,
+    health,
+    orders,
+    outreach,
+    pages,
+    runs,
+    stores_pages,
+)
 from fde_agent.api.routes import settings as settings_router
-from fde_agent.api.routes.sandhar import pages as sandhar_pages
-from fde_agent.api.routes.sandhar import (
-    master as sandhar_master,
-    skills as sandhar_skills,
-    attendance as sandhar_attendance,
-    workorders as sandhar_workorders,
-    constraints as sandhar_constraints,
-    planning as sandhar_planning,
-    execution as sandhar_execution,
-    alerts as sandhar_alerts,
-    kpi as sandhar_kpi,
-    simulation as sandhar_simulation,
+from fde_agent.api.routes import stores as stores_api
+from fde_agent.api.routes.propguru import (
+    deals as propguru_deals,
+)
+from fde_agent.api.routes.propguru import (
+    evaluation as propguru_evaluation,
+)
+from fde_agent.api.routes.propguru import (
+    inventory as propguru_inventory,
+)
+from fde_agent.api.routes.propguru import (
+    master as propguru_master,
 )
 from fde_agent.api.routes.propguru import pages as propguru_pages
 from fde_agent.api.routes.propguru import (
-    master as propguru_master,
-    deals as propguru_deals,
-    evaluation as propguru_evaluation,
     simulation as propguru_simulation,
 )
-from fde_agent.api.routes import stores as stores_api
-from fde_agent.api.routes import stores_pages
+from fde_agent.api.routes.sandhar import (
+    alerts as sandhar_alerts,
+)
+from fde_agent.api.routes.sandhar import (
+    attendance as sandhar_attendance,
+)
+from fde_agent.api.routes.sandhar import (
+    constraints as sandhar_constraints,
+)
+from fde_agent.api.routes.sandhar import (
+    execution as sandhar_execution,
+)
+from fde_agent.api.routes.sandhar import (
+    kpi as sandhar_kpi,
+)
+from fde_agent.api.routes.sandhar import (
+    master as sandhar_master,
+)
+from fde_agent.api.routes.sandhar import pages as sandhar_pages
+from fde_agent.api.routes.sandhar import (
+    planning as sandhar_planning,
+)
+from fde_agent.api.routes.sandhar import (
+    simulation as sandhar_simulation,
+)
+from fde_agent.api.routes.sandhar import (
+    skills as sandhar_skills,
+)
+from fde_agent.api.routes.sandhar import (
+    workorders as sandhar_workorders,
+)
 from fde_agent.config.settings import settings
 
 logging.basicConfig(level=settings.log_level.upper())
@@ -77,6 +114,7 @@ app.include_router(propguru_master.router)
 app.include_router(propguru_deals.router)
 app.include_router(propguru_evaluation.router)
 app.include_router(propguru_simulation.router)
+app.include_router(propguru_inventory.router)
 app.include_router(propguru_pages.router)
 
 # ── Platform Memory / Stores ─────────────────────────────────────────────────
@@ -91,6 +129,7 @@ async def on_startup():
         instrument_redis,
         setup_otel,
     )
+
     setup_otel()
     instrument_fastapi(app)
     instrument_redis()

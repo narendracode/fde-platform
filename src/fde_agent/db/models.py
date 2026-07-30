@@ -5,12 +5,24 @@ from __future__ import annotations
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 try:
     from pgvector.sqlalchemy import Vector as _Vector
+
     _VECTOR_TYPE = _Vector(1536)
 except ImportError:
     _Vector = None
@@ -92,12 +104,12 @@ class Order(Base):
     # Workflow state
     # pending → pending_review → ready_to_dispatch → dispatched
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
-    shipment_mode: Mapped[str | None] = mapped_column(String(20))   # air | train | road
-    decided_by: Mapped[str | None] = mapped_column(String(20))      # human | ai
+    shipment_mode: Mapped[str | None] = mapped_column(String(20))  # air | train | road
+    decided_by: Mapped[str | None] = mapped_column(String(20))  # human | ai
 
     # AI recommendation fields (populated in human-in-the-loop mode)
     ai_recommended_mode: Mapped[str | None] = mapped_column(String(20))
-    ai_confidence: Mapped[str | None] = mapped_column(String(20))   # high | medium | low
+    ai_confidence: Mapped[str | None] = mapped_column(String(20))  # high | medium | low
     ai_reasoning: Mapped[str | None] = mapped_column(Text)
 
     # Links back to the agent run that made this decision
@@ -140,7 +152,9 @@ class AgentAction(Base):
     rejection_action: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     # Lifecycle: pending_review | approved | rejected | approval_failed | expired | stale | drifted
-    status: Mapped[str] = mapped_column(String(30), nullable=False, default="pending_review", index=True)
+    status: Mapped[str] = mapped_column(
+        String(30), nullable=False, default="pending_review", index=True
+    )
     decided_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -154,7 +168,9 @@ class AgentAction(Base):
     stale_marked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Drift detection: platform re-checks resource state at approval time
-    drift_detected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    drift_detected_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     drift_details: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     drift_override: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
@@ -220,6 +236,7 @@ class PlatformSettings(Base):
 
 # ── Sandhar Production Planning Models ────────────────────────────────────────
 
+
 class SandharEmployee(Base):
     __tablename__ = "sandhar_employees"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -232,7 +249,9 @@ class SandharEmployee(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")
     joining_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharLine(Base):
@@ -244,7 +263,9 @@ class SandharLine(Base):
     capacity_per_shift: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20), default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharMachine(Base):
@@ -252,12 +273,16 @@ class SandharMachine(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     machine_code: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
     machine_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True)
+    line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True
+    )
     machine_type: Mapped[str | None] = mapped_column(String(50))
     capacity_per_hour: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20), default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharCustomer(Base):
@@ -267,7 +292,9 @@ class SandharCustomer(Base):
     customer_name: Mapped[str] = mapped_column(String(100), nullable=False)
     priority_level: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharProduct(Base):
@@ -275,12 +302,18 @@ class SandharProduct(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     product_code: Mapped[str] = mapped_column(String(30), unique=True, nullable=False, index=True)
     product_name: Mapped[str] = mapped_column(String(100), nullable=False)
-    customer_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_customers.id"), nullable=True)
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_customers.id"), nullable=True
+    )
     standard_cycle_time: Mapped[float | None] = mapped_column(Float)
     standard_manpower: Mapped[int | None] = mapped_column(Integer)
-    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True)
+    line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharShift(Base):
@@ -297,15 +330,23 @@ class SandharShift(Base):
 class SandharEmployeeSkill(Base):
     __tablename__ = "sandhar_employee_skill_matrix"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    employee_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=False, index=True)
-    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True, index=True)
-    machine_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True, index=True)
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=False, index=True
+    )
+    line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True, index=True
+    )
+    machine_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True, index=True
+    )
     skill_level: Mapped[int | None] = mapped_column(Integer)
     certification_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     expiry_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
     active_flag: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharAttendance(Base):
@@ -314,7 +355,9 @@ class SandharAttendance(Base):
         # UniqueConstraint handled in migration; ORM doesn't need it for functionality
     )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    employee_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=False, index=True)
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=False, index=True
+    )
     attendance_date: Mapped[date] = mapped_column(Date, nullable=False)
     shift_code: Mapped[str] = mapped_column(String(10), nullable=False)
     check_in_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -323,30 +366,44 @@ class SandharAttendance(Base):
     is_manual_override: Mapped[bool] = mapped_column(Boolean, default=False)
     override_by: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharWorkOrder(Base):
     __tablename__ = "sandhar_work_orders"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     wo_number: Mapped[str] = mapped_column(String(30), unique=True, nullable=False, index=True)
-    customer_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_customers.id"), nullable=True)
-    product_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=True)
+    customer_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_customers.id"), nullable=True
+    )
+    product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=True
+    )
     order_qty: Mapped[int] = mapped_column(Integer, nullable=False)
     due_date: Mapped[date] = mapped_column(Date, nullable=False)
     priority: Mapped[str | None] = mapped_column(String(20))
     status: Mapped[str] = mapped_column(String(20), default="open")
     quality_hold: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharWorkOrderOperation(Base):
     __tablename__ = "sandhar_work_order_operations"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    wo_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=False, index=True)
-    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True)
-    machine_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True)
+    wo_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=False, index=True
+    )
+    line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True
+    )
+    machine_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True
+    )
     planned_qty: Mapped[int | None] = mapped_column(Integer)
     sequence_no: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -355,11 +412,15 @@ class SandharWorkOrderOperation(Base):
 class SandharMachineStatus(Base):
     __tablename__ = "sandhar_machine_status"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    machine_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=False, index=True)
+    machine_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=False, index=True
+    )
     status_datetime: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     machine_status: Mapped[str | None] = mapped_column(String(20))
     reason: Mapped[str | None] = mapped_column(String(500))
-    estimated_restore_datetime: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    estimated_restore_datetime: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     reported_by: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -367,20 +428,28 @@ class SandharMachineStatus(Base):
 class SandharMaterialAvailability(Base):
     __tablename__ = "sandhar_material_availability"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    product_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=False)
+    product_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=False
+    )
     plan_date: Mapped[date] = mapped_column(Date, nullable=False)
     available_qty: Mapped[float | None] = mapped_column(Float)
     required_qty: Mapped[float | None] = mapped_column(Float)
     shortfall_qty: Mapped[float | None] = mapped_column(Float)
     constraint_flag: Mapped[bool] = mapped_column(Boolean, default=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharQualityHold(Base):
     __tablename__ = "sandhar_quality_hold"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    wo_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True, index=True)
-    product_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=True, index=True)
+    wo_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True, index=True
+    )
+    product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=True, index=True
+    )
     hold_reason: Mapped[str | None] = mapped_column(String(500))
     hold_status: Mapped[str] = mapped_column(String(20), default="active")
     raised_by: Mapped[str | None] = mapped_column(String(100))
@@ -400,26 +469,40 @@ class SandharPlanHeader(Base):
     planner_id: Mapped[str | None] = mapped_column(String(100))
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharPlanDetail(Base):
     __tablename__ = "sandhar_plan_detail"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    plan_header_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_plan_header.id"), nullable=False, index=True)
-    wo_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True)
-    product_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=True)
-    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True, index=True)
+    plan_header_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_plan_header.id"), nullable=False, index=True
+    )
+    wo_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True
+    )
+    product_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_products.id"), nullable=True
+    )
+    line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True, index=True
+    )
     planned_qty: Mapped[int | None] = mapped_column(Integer)
     planned_manpower: Mapped[int | None] = mapped_column(Integer)
     available_manpower: Mapped[int | None] = mapped_column(Integer)
     manpower_gap: Mapped[int | None] = mapped_column(Integer)
-    supervisor_employee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=True)
+    supervisor_employee_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=True
+    )
     start_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     end_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="planned")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharResourceAllocation(Base):
@@ -427,20 +510,34 @@ class SandharResourceAllocation(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     plan_date: Mapped[date] = mapped_column(Date, nullable=False)
     shift_code: Mapped[str] = mapped_column(String(10), nullable=False)
-    employee_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=False, index=True)
-    line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True)
-    machine_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True)
-    wo_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True)
+    employee_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=False, index=True
+    )
+    line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True
+    )
+    machine_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True
+    )
+    wo_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True
+    )
     allocation_status: Mapped[str] = mapped_column(String(20), default="allocated")
-    plan_header_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_plan_header.id"), nullable=True, index=True)
+    plan_header_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_plan_header.id"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharProductionActual(Base):
     __tablename__ = "sandhar_production_actual"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    plan_detail_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_plan_detail.id"), nullable=False, index=True)
+    plan_detail_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_plan_detail.id"), nullable=False, index=True
+    )
     shift_code: Mapped[str | None] = mapped_column(String(10))
     produced_qty: Mapped[int] = mapped_column(Integer, default=0)
     rejected_qty: Mapped[int] = mapped_column(Integer, default=0)
@@ -450,7 +547,9 @@ class SandharProductionActual(Base):
     submitted_by: Mapped[str | None] = mapped_column(String(100))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class SandharAlert(Base):
@@ -462,10 +561,18 @@ class SandharAlert(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")
     plan_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     shift_code: Mapped[str | None] = mapped_column(String(10))
-    related_line_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True)
-    related_wo_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True)
-    related_employee_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=True)
-    related_machine_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True)
+    related_line_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_lines.id"), nullable=True
+    )
+    related_wo_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_work_orders.id"), nullable=True
+    )
+    related_employee_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_employees.id"), nullable=True
+    )
+    related_machine_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sandhar_machines.id"), nullable=True
+    )
     acknowledged_by: Mapped[str | None] = mapped_column(String(100))
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_by: Mapped[str | None] = mapped_column(String(100))
@@ -489,24 +596,29 @@ class SandharDailyKpi(Base):
     skill_gap_count: Mapped[int | None] = mapped_column(Integer)
     active_alert_count: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 # ── Propguru Property Evaluation Models ───────────────────────────────────────
+
 
 class PropguruChannelPartner(Base):
     __tablename__ = "propguru_channel_partners"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     cp_code: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    cp_type: Mapped[str | None] = mapped_column(String(20))   # sourcing | distribution | both
+    cp_type: Mapped[str | None] = mapped_column(String(20))  # sourcing | distribution | both
     phone: Mapped[str | None] = mapped_column(String(20))
     email: Mapped[str | None] = mapped_column(String(100))
     city: Mapped[str | None] = mapped_column(String(100))
     status: Mapped[str] = mapped_column(String(20), default="active")
     commission_pct: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class PropguruEvaluationCriteria(Base):
@@ -514,9 +626,13 @@ class PropguruEvaluationCriteria(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     criterion_code: Mapped[str] = mapped_column(String(20), unique=True, nullable=False, index=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    category: Mapped[str | None] = mapped_column(String(30))   # amenity | location | property | society
+    category: Mapped[str | None] = mapped_column(
+        String(30)
+    )  # amenity | location | property | society
     weight: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
-    scoring_type: Mapped[str] = mapped_column(String(20), nullable=False)  # boolean | scale_1_5 | proximity_km
+    scoring_type: Mapped[str] = mapped_column(
+        String(20), nullable=False
+    )  # boolean | scale_1_5 | proximity_km
     description: Mapped[str | None] = mapped_column(Text)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     sort_order: Mapped[int | None] = mapped_column(Integer)
@@ -543,15 +659,21 @@ class PropguruProperty(Base):
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class PropguruDeal(Base):
     __tablename__ = "propguru_deals"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     deal_code: Mapped[str] = mapped_column(String(30), unique=True, nullable=False, index=True)
-    property_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("propguru_properties.id"), nullable=True)
-    sourcing_cp_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), ForeignKey("propguru_channel_partners.id"), nullable=True)
+    property_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_properties.id"), nullable=True
+    )
+    sourcing_cp_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_channel_partners.id"), nullable=True
+    )
     sourcing_cp_commission_pct: Mapped[float | None] = mapped_column(Float)
     stage: Mapped[str] = mapped_column(String(30), default="lead", index=True)
     lead_source: Mapped[str | None] = mapped_column(String(50))
@@ -559,13 +681,17 @@ class PropguruDeal(Base):
     target_acquisition_price: Mapped[float | None] = mapped_column(Float)
     final_sale_price: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class PropguruEvaluationReport(Base):
     __tablename__ = "propguru_evaluation_reports"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    deal_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("propguru_deals.id"), nullable=False, index=True)
+    deal_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_deals.id"), nullable=False, index=True
+    )
     version: Mapped[int] = mapped_column(Integer, default=1)
     status: Mapped[str] = mapped_column(String(20), default="draft", index=True)
     market_rate_per_sqft: Mapped[float | None] = mapped_column(Float)
@@ -585,20 +711,28 @@ class PropguruEvaluationReport(Base):
     # Verification loop (Phase 2 — model grader)
     model_grader_retries: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class PropguruEvaluationScore(Base):
     __tablename__ = "propguru_evaluation_scores"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    report_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("propguru_evaluation_reports.id"), nullable=False, index=True)
-    criterion_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("propguru_evaluation_criteria.id"), nullable=False)
+    report_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_evaluation_reports.id"), nullable=False, index=True
+    )
+    criterion_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("propguru_evaluation_criteria.id"), nullable=False
+    )
     score: Mapped[float | None] = mapped_column(Float)
     raw_value: Mapped[str | None] = mapped_column(String(200))
     source: Mapped[str] = mapped_column(String(20), default="agent")
     notes: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class PropguruMarketComp(Base):
@@ -616,7 +750,81 @@ class PropguruMarketComp(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+# ── Propguru Inventory Mirror (propguru_inventory schema) ─────────────────────
+# Phase 1 of docs/propguru-inventory-evaluation-design.md §11. Lives in its own
+# Postgres schema, isolated from both the MySQL prod source and Propguru's own
+# authored domain tables in `public` (§3.1 schema boundary rationale) — it can be
+# wholesale re-synced without ever touching propguru_deals/properties/reports.
+
+
+class PropguruInventoryReference(Base):
+    """1 row per MySQL `inventories.inventory_id` — whitelisted mandatory columns
+    + resolved locality/city/builder labels only. Never contains customer or
+    financial data (see §9 PII risk)."""
+
+    __tablename__ = "reference"
+    __table_args__ = {"schema": "propguru_inventory"}
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    inventory_id: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)
+
+    inventory_name: Mapped[str | None] = mapped_column(String(255))
+    inventory_description: Mapped[str | None] = mapped_column(Text)
+    flat_number: Mapped[str | None] = mapped_column(String(255))
+    floor_number: Mapped[int | None] = mapped_column(Integer)
+    total_floor: Mapped[int | None] = mapped_column(Integer)
+    initial_customer_asking_price: Mapped[float | None] = mapped_column(Float)
+
+    poc_type_id: Mapped[int | None] = mapped_column(Integer)
+    poc_type_name: Mapped[str | None] = mapped_column(String(50))
+
+    society_name_id: Mapped[int | None] = mapped_column(Integer)
+    society_name: Mapped[str | None] = mapped_column(String(255))
+    builder: Mapped[str | None] = mapped_column(String(255))
+    society_age_years: Mapped[int | None] = mapped_column(Integer)
+    acres_99_listing_url: Mapped[str | None] = mapped_column(String(200))
+    society_tower_id: Mapped[int | None] = mapped_column(Integer)
+
+    locality_name: Mapped[str | None] = mapped_column(String(255))
+    micro_market_name: Mapped[str | None] = mapped_column(String(255))
+    city_name: Mapped[str | None] = mapped_column(String(255))
+
+    inventory_status_id: Mapped[int | None] = mapped_column(Integer)
+    inventory_status_name: Mapped[str | None] = mapped_column(String(70))
+    is_duplicate: Mapped[bool] = mapped_column(Boolean, default=False)
+    valuation_blocked_reason: Mapped[str | None] = mapped_column(Text)
+
+    mysql_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False))
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    sync_status: Mapped[str] = mapped_column(String(20), default="synced")
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PropguruInventorySyncRun(Base):
+    """Audit log for the MySQL -> Postgres inventory sync job — mirrors the
+    platform's AgentRun observability pattern for a non-agent background job."""
+
+    __tablename__ = "sync_runs"
+    __table_args__ = {"schema": "propguru_inventory"}
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rows_seen: Mapped[int] = mapped_column(Integer, default=0)
+    rows_upserted: Mapped[int] = mapped_column(Integer, default=0)
+    rows_failed: Mapped[int] = mapped_column(Integer, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    # manual | single_inventory | schedule (schedule is Phase 10, unused until then)
+    triggered_by: Mapped[str] = mapped_column(String(20), default="manual")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 # ── Platform Memory / Stores (semantic RAG) ───────────────────────────────────
+
 
 class MemoryStore(Base):
     """Logical knowledge base (slug-addressed). One store per domain/topic."""
@@ -629,7 +837,9 @@ class MemoryStore(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     company: Mapped[str] = mapped_column(String(50), nullable=False, default="platform")
     memory_type: Mapped[str] = mapped_column(String(30), nullable=False, default="semantic")
-    embedding_model: Mapped[str] = mapped_column(String(100), nullable=False, default="text-embedding-3-small")
+    embedding_model: Mapped[str] = mapped_column(
+        String(100), nullable=False, default="text-embedding-3-small"
+    )
     chunk_size: Mapped[int] = mapped_column(Integer, nullable=False, default=512)
     chunk_overlap: Mapped[int] = mapped_column(Integer, nullable=False, default=64)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)

@@ -8,6 +8,12 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://fde:fdepass@localhost:5432/fde_agent"
     database_url_sync: str = "postgresql://fde:fdepass@localhost:5432/fde_agent"
 
+    # Read-only MySQL mirror source (Propguru inventory sync — Phase 1, see
+    # docs/propguru-inventory-evaluation-design.md §3.3). Must only ever be used
+    # for SELECT — src/fde_agent/db/mysql_session.py is the only module that
+    # should import this.
+    mysql_url: str = "mysql+aiomysql://fde_reader:fde_reader_pass@localhost:3306/fde_dev"
+
     # Redis / Celery
     redis_url: str = "redis://localhost:6379/0"
     celery_broker_url: str = "redis://localhost:6379/1"
