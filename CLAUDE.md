@@ -40,6 +40,16 @@ curl -s -X POST http://localhost:8000/api/v1/propguru/simulation/seed \
 curl -s -X POST http://localhost:8000/api/v1/agents/propguru-evaluation-supervisor/activate \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 
+# One-time: register + activate the standalone Vastu scorer (no longer a supervisor
+# sub-agent — see docs/propguru-inventory-evaluation-design.md §11 Phase 0). Without
+# this, the "Score Vastu Compliance" button on the evaluation page works once, then
+# 403s until activated (agents.py auto-registers as inactive on first run).
+curl -s -X POST http://localhost:8000/api/v1/agents/register \
+  -H "X-API-Key: dev-secret-key-change-in-prod" -H "Content-Type: application/json" \
+  -d '{"config_name": "propguru-vastu-scorer"}'
+curl -s -X PATCH http://localhost:8000/api/v1/agents/propguru-vastu-scorer/activate \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
 # Trigger evaluation for a deal
 curl -s -X POST "http://localhost:8000/api/v1/propguru/deals/{deal_id}/evaluate" \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
@@ -83,3 +93,4 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 - **Celery worker doesn't hot-reload** — code changes to tools or agent task logic require `make up` (container restart), not just saving the file.
 - **OpenAI structured output** — requires `method="function_calling"` in `with_structured_output()`; the default JSON mode fails for complex nested schemas.
 - **Deal stuck in `evaluation_pending`** — if a Celery task crashes mid-run, the deal stage is not rolled back automatically. Reset via `/simulation/reset` + `/simulation/seed` or manually patch the deal stage.
+- **Vastu (CRIT-031) is scored on demand, not automatically** — `propguru-vastu-scorer` was pulled out of the evaluation supervisor's worker list (see docs/propguru-inventory-evaluation-design.md §11 Phase 0) to save tokens, since Vastu compliance doesn't change between evaluation attempts. Click "Score Vastu Compliance" on the evaluation page before running "Evaluate" if you want it included; if skipped, the report still passes verification with 30/31 criteria (the code grader's coverage threshold already tolerates one missing criterion).

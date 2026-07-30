@@ -597,7 +597,7 @@ async function selectDeal(dealId, { scroll = false } = {}) {
 }
 
 async function triggerEval(dealId, dealCode, btn) {
-  if (!confirm(`Start AI evaluation pipeline for ${dealCode}?\n\nThis will run 4 agents: data collector, market analyst, scorer, and evaluator (~2–5 min).`)) return;
+  if (!confirm(`Start AI evaluation pipeline for ${dealCode}?\n\nThis scores LOCATION criteria and computes the recommended price (~1–3 min). Score Vastu Compliance separately beforehand if you want it included.`)) return;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span>';
 
@@ -717,7 +717,25 @@ async function loadScores(reportId) {
 
   cats.forEach(cat => {
     const items = groups[cat] || [];
-    if (!items.length) return;
+    if (!items.length) {
+      if (cat === 'vastu') {
+        // Vastu is scored on demand via a standalone agent, not by the evaluation
+        // pipeline (see docs/propguru-inventory-evaluation-design.md §11 Phase 0) —
+        // show a manual trigger instead of silently omitting the category.
+        html += `<div class="category-block">
+          <div class="cat-header">
+            <span class="cat-label">${CAT_LABELS[cat]}</span>
+            <span class="cat-count">not scored</span>
+          </div>
+          <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+            <span>Vastu compliance hasn't been scored for this property yet.</span>
+            <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
+                    onclick="scoreVastu(this)">▶ Score Vastu Compliance</button>
+          </div>
+        </div>`;
+      }
+      return;
+    }
     if (items.some(s => s.source === 'analyst')) hasAnalyst = true;
     html += `<div class="category-block">
       <div class="cat-header">
@@ -759,6 +777,57 @@ async function loadScores(reportId) {
   if (!html) html = '<div class="empty">No scores yet — pipeline may still be running</div>';
   document.getElementById('scores-body').innerHTML = html;
   document.getElementById('rpt-refined-chip').style.display = hasAnalyst ? 'inline-flex' : 'none';
+}
+
+// ── Vastu scoring (standalone leaf agent, manually triggered — Phase 0) ────────
+// propguru-vastu-scorer is no longer a supervisor worker; it's run one-off via
+// the platform's generic agent-run endpoint, same as any other agent on /agents.
+
+async function scoreVastu(btn) {
+  if (!_currentReport || !_currentDeal) return;
+  const prop = _currentDeal.property || {};
+  btn.disabled = true;
+  const originalLabel = btn.innerHTML;
+  btn.innerHTML = '<span class="spinner"></span>';
+
+  // Only include optional inputs when present — the agent's declared `bedrooms`
+  // input is type integer, and explicitly sending null crashes int(None) server-side.
+  const extra_context = { report_id: _currentReport.id };
+  if (prop.facing) extra_context.facing = prop.facing;
+  if (prop.property_type) extra_context.property_type = prop.property_type;
+  if (prop.bedrooms != null) extra_context.bedrooms = prop.bedrooms;
+
+  const r = await fetch('/api/v1/agents/propguru-vastu-scorer/run/async', {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ message: 'Score Vastu compliance for this property.', extra_context }),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    toast(d.detail || 'Failed to start Vastu scoring', false);
+    btn.disabled = false;
+    btn.innerHTML = originalLabel;
+    return;
+  }
+  toast(`Vastu scoring started — Run ${d.run_id.slice(0, 8)}`);
+  pollVastuRun(d.run_id, btn, originalLabel);
+}
+
+function pollVastuRun(runId, btn, originalLabel) {
+  const timer = setInterval(async () => {
+    const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
+    if (!r.ok) return;
+    const run = await r.json();
+    if (run.status === 'completed') {
+      clearInterval(timer);
+      toast('Vastu compliance scored');
+      if (_currentReport) await loadScores(_currentReport.id);
+    } else if (run.status === 'failed' || run.status === 'cancelled') {
+      clearInterval(timer);
+      toast(run.error || 'Vastu scoring failed', false);
+      btn.disabled = false;
+      btn.innerHTML = originalLabel;
+    }
+  }, 3000);
 }
 
 async function _lookupActionId(reportId) {
