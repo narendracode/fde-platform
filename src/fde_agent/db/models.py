@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
@@ -901,6 +902,41 @@ class PropguruInventorySyncRun(Base):
     # manual | single_inventory | schedule (schedule is Phase 10, unused until then)
     triggered_by: Mapped[str] = mapped_column(String(20), default="manual")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PropguruInventoryEnrichment(Base):
+    """One row per (inventory_id, field_name) — Phase 7, design doc §5.2/§11.
+
+    Never written by the mirror sync (Phase 1) — only by the enrichment
+    agent/tool — so a low-confidence scrape is always distinguishable from,
+    and never silently overwrites, a real MySQL value in `reference`.
+    """
+
+    __tablename__ = "enrichment"
+    __table_args__ = (
+        UniqueConstraint(
+            "inventory_id", "field_name", name="ux_propguru_inventory_enrichment_field"
+        ),
+        {"schema": "propguru_inventory"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    inventory_id: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    field_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    value: Mapped[str | None] = mapped_column(Text)
+    confidence: Mapped[float | None] = mapped_column(Float)
+    source_url: Mapped[str | None] = mapped_column(String(500))
+    # 99acres | housing | web_search | mysql_native
+    source_type: Mapped[str] = mapped_column(String(20), default="web_search")
+    scraped_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Analyst-verified fields are protected from being silently overwritten by
+    # a later scrape — same HITL discipline as source="analyst" scores elsewhere.
+    verified_by_analyst: Mapped[bool] = mapped_column(Boolean, default=False)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 # ── Platform Memory / Stores (semantic RAG) ───────────────────────────────────

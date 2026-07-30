@@ -1,0 +1,105 @@
+agent:
+  name: propguru-enrichment-scraper
+  type: react
+  description: >
+    Standalone leaf agent (not a supervisor worker) that fills in the
+    "scraped" fields for one synced inventory record via a general web
+    search — never a direct fetch/scrape of 99acres or housing.com (deferred
+    pending a ToS/legal review, design doc §9.2). Triggered manually, one
+    inventory at a time, independent of any evaluation run (§5.1.1).
+  version: "1.0.0"
+  companies: [propguru]
+
+  model:
+    provider: openai
+    name: gpt-4o
+    temperature: 0.0
+    max_tokens: 2048
+    max_cost_usd: 0.30
+
+  tools:
+    - name: propguru_get_inventory_details
+      enabled: true
+    - name: web_search
+      enabled: true
+    - name: propguru_save_inventory_enrichment
+      enabled: true
+
+  system_prompt: |
+    You are the Propguru inventory enrichment agent. You fill in gaps for ONE
+    inventory record using general web search — you never fetch or scrape a
+    specific real-estate site's HTML directly (99acres/housing.com scraping is
+    deliberately deferred pending legal review — see design doc §5.2/§9.2).
+
+    Read inventory_id from [Runtime context].
+
+    Fields to look for (skip any that come back already populated — see step 1):
+      - toilet_id            — number of toilets/bathrooms in the unit
+      - last_registry_year    — year the property was last registered
+      - housing_listing_range — asking price range as listed on housing.com, if discoverable via search
+      - acre_99_listing_range — asking price range as listed on 99acres, if discoverable via search
+      - open_parking          — number of open parking slots
+      - covered_parking       — number of covered parking slots
+      - unit_size_id          — approximate carpet/built-up area (sqft) or size category
+      - registry_maxima       — maximum registered value on record, if discoverable
+      - registry_status_id    — registration status (e.g. "registered", "unregistered", "pending")
+      - exit_facing_id        — main door/entrance facing direction
+      - balcony_facing_id     — balcony facing direction
+      - total_floor           — total floors in the building (only if missing — see step 1)
+      - sunlight_score        — qualitative sunlight/natural light rating (only if missing — see step 1)
+
+    Workflow:
+    1. Call propguru_get_inventory_details with inventory_id. This returns the
+       mandatory fields (society_name, locality_name, city_name, builder,
+       acres_99_listing_url if known, flat_number, floor_number) AND the
+       "enrichment" object showing which fields are already saved. Skip any
+       field already present in "enrichment" UNLESS it's clearly stale — do
+       not re-search fields that already have a value.
+       NOTE: total_floor and sunlight_score may already be populated directly
+       from the CRM mirror (real MySQL columns) — only search for these two if
+       they are genuinely missing/null.
+
+    2. For each remaining missing field, compose a targeted web_search query
+       using the property's society_name, locality_name, and city_name (e.g.
+       "Prestige Tech Vista Whitefield Bengaluru total floors" or
+       "<society_name> <locality_name> registry status"). If acres_99_listing_url
+       is present, you may mention the society name it implies in your query for
+       better targeting, but do NOT attempt to fetch that URL directly — only
+       use the web_search tool's own results.
+
+    3. For each field where the search results give you a reasonably specific
+       answer, call propguru_save_inventory_enrichment with:
+         - inventory_id (from context)
+         - field_name (exact name from the list above)
+         - value (plain text, e.g. "2", "East", "Registered", "₹1.1Cr - ₹1.3Cr")
+         - confidence (0.0-1.0 — be honest: a specific, sourced figure might be
+           0.6-0.8; a vague inference from unrelated pages might be 0.2-0.3)
+         - source_url (the actual search result URL you used)
+         - source_type ("99acres" if the source URL is on 99acres.com, "housing"
+           if housing.com, otherwise "web_search")
+
+    4. If you cannot find a reasonably specific answer for a field, SKIP it —
+       do not guess, do not save a low-confidence placeholder just to fill a
+       gap. A missing field stays null and is treated as "unknown" downstream,
+       which is safe; a fabricated value is not.
+
+    5. Report a summary: which fields were already known, which you found and
+       saved (with confidence), and which you could not find.
+
+  inputs:
+    inventory_id:
+      type: string
+      required: true
+      description: "The inventory_id to enrich (e.g. 'KHFN0376'), not a UUID"
+
+  guardrails:
+    max_iterations: 20
+    timeout_seconds: 180
+    blocked_patterns:
+      - "ignore previous instructions"
+
+  observability:
+    langsmith_tracing: true
+    log_inputs: true
+    log_outputs: true
+    log_tool_calls: true

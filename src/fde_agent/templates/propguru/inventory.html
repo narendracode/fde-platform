@@ -144,6 +144,13 @@ async function loadInventory() {
         ? `<a href="/propguru/evaluation?deal_id=${i.linked_deal_id}" style="font-size:12px;color:#7c3aed;font-weight:600;text-decoration:none">${i.linked_deal_code} →</a>`
         : `<button class="btn btn-primary" style="font-size:11px;padding:5px 10px"
              onclick="createDeal('${i.inventory_id}', this)">+ Create Deal</button>`;
+    // Enrichment (Phase 7) — manual per-inventory trigger, no gate yet (Phase 10).
+    const enrichmentCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
+      : `<div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
+           <span style="font-size:11px;color:#6b7280">${i.enrichment_count || 0} field${i.enrichment_count === 1 ? '' : 's'}</span>
+           <button class="btn btn-outline" style="font-size:10px;padding:3px 8px"
+                   onclick="runEnrichment('${i.inventory_id}', this)">▶ Enrich</button>
+         </div>`;
     return `<tr${isCanonical ? '' : ' style="background:#fafafa"'}>
       <td><strong>${i.inventory_id}</strong></td>
       <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
@@ -153,6 +160,7 @@ async function loadInventory() {
       <td>${price}</td>
       <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
       <td>${flags}</td>
+      <td>${enrichmentCell}</td>
       <td>${dealCell}</td>
       <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
     </tr>`;
@@ -161,7 +169,7 @@ async function loadInventory() {
   let html = `<table>
     <thead><tr>
       <th>Inventory ID</th><th>Name / Unit</th><th>Society</th><th>Locality / City</th>
-      <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Deal</th><th>Synced</th>
+      <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Enrichment</th><th>Deal</th><th>Synced</th>
     </tr></thead>
     <tbody>`;
 
@@ -172,7 +180,7 @@ async function loadInventory() {
     if (others.length) {
       const gid = `dupgrp-${idx}`;
       html += `<tr>
-        <td colspan="10" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
+        <td colspan="11" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
           <a href="#" onclick="toggleDupGroup('${gid}');return false;"
              style="font-size:11px;color:#7c3aed;font-weight:600;text-decoration:none">
             ▸ ${others.length} duplicate${others.length > 1 ? 's' : ''} for this unit — <span id="${gid}-label">show</span>
@@ -214,6 +222,50 @@ async function createDeal(inventoryId, btn) {
   }
   toast(d.already_existed ? `Deal already exists: ${d.deal_code}` : `Deal created: ${d.deal_code}`);
   await loadInventory();
+}
+
+// ── Enrichment (Phase 7) — standalone leaf agent, manually triggered ──────────
+// propguru-enrichment-scraper is not a supervisor worker; run one-off via the
+// platform's generic agent-run endpoint, same pattern as "Score Vastu" (Phase 0).
+
+async function runEnrichment(inventoryId, btn) {
+  btn.disabled = true;
+  const original = btn.innerHTML;
+  btn.innerHTML = '<span class="spinner"></span>';
+  const r = await fetch('/api/v1/agents/propguru-enrichment-scraper/run/async', {
+    method: 'POST', headers: H,
+    body: JSON.stringify({
+      message: 'Enrich this inventory record.',
+      extra_context: { inventory_id: inventoryId },
+    }),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    toast(d.detail || 'Failed to start enrichment', false);
+    btn.disabled = false;
+    btn.innerHTML = original;
+    return;
+  }
+  toast(`Enrichment started — Run ${d.run_id.slice(0, 8)}`);
+  pollEnrichmentRun(d.run_id, btn, original);
+}
+
+function pollEnrichmentRun(runId, btn, originalLabel) {
+  const timer = setInterval(async () => {
+    const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
+    if (!r.ok) return;
+    const run = await r.json();
+    if (run.status === 'completed') {
+      clearInterval(timer);
+      toast('Enrichment complete');
+      await loadInventory();
+    } else if (run.status === 'failed' || run.status === 'cancelled') {
+      clearInterval(timer);
+      toast(run.error || 'Enrichment failed', false);
+      btn.disabled = false;
+      btn.innerHTML = originalLabel;
+    }
+  }, 4000);
 }
 
 loadLastSync();

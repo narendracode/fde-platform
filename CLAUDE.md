@@ -53,6 +53,14 @@ curl -s -X POST http://localhost:8000/api/v1/agents/register \
 curl -s -X PATCH http://localhost:8000/api/v1/agents/propguru-vastu-scorer/activate \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 
+# One-time: same register + activate step for the enrichment scraper (Phase 7).
+# Without this, the "▶ Enrich" button on the Inventory page works once, then 403s.
+curl -s -X POST http://localhost:8000/api/v1/agents/register \
+  -H "X-API-Key: dev-secret-key-change-in-prod" -H "Content-Type: application/json" \
+  -d '{"config_name": "propguru-enrichment-scraper"}'
+curl -s -X PATCH http://localhost:8000/api/v1/agents/propguru-enrichment-scraper/activate \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
 # Trigger evaluation for a deal
 curl -s -X POST "http://localhost:8000/api/v1/propguru/deals/{deal_id}/evaluate" \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
@@ -120,6 +128,9 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 - **OpenAI structured output** — requires `method="function_calling"` in `with_structured_output()`; the default JSON mode fails for complex nested schemas.
 - **Deal stuck in `evaluation_pending`** — if a Celery task crashes mid-run, the deal stage is not rolled back automatically. Reset via `/simulation/reset` + `/simulation/seed` or manually patch the deal stage.
 - **Vastu (CRIT-031) is scored on demand, not automatically** — `propguru-vastu-scorer` was pulled out of the evaluation supervisor's worker list (see docs/propguru-inventory-evaluation-design.md §11 Phase 0) to save tokens, since Vastu compliance doesn't change between evaluation attempts. Click "Score Vastu Compliance" on the evaluation page before running "Evaluate" if you want it included; if skipped, the report still passes verification with 30/31 criteria (the code grader's coverage threshold already tolerates one missing criterion).
+- **Enrichment (Phase 7) silently falls back to a mock search if `TAVILY_API_KEY` isn't set** — `web_search` (the tool `propguru-enrichment-scraper` uses) returns a clearly-labeled mock string rather than erroring when the key is absent. The agent *should* recognize this as non-informative and skip saving fields, but this hasn't been verified against a live LLM in this environment — if enrichment runs are saving suspicious/generic values, check `TAVILY_API_KEY` is actually configured before assuming the agent is hallucinating.
+- **Enrichment never overwrites an analyst-verified field** — once a field is marked `verified_by_analyst=true` (via `PATCH .../enrichment/{field_name}/verify`), subsequent scrapes for that field are a silent no-op. This is deliberate (same HITL discipline as `source="analyst"` scores) but means re-running enrichment after manually correcting a field will not "fix" it back to a scraped value — you'd need to re-verify with a new value instead.
+- **`propguru-enrichment-scraper` never fetches 99acres/housing.com HTML directly** — only `web_search` (Tavily). Site-specific scraping is deliberately deferred pending the ToS review in design doc §9.2/§5.2 — don't add a direct-fetch tool for those domains without resolving that first.
 - **Two separate "BRE" designs exist in this repo, only one is built** — `propguru_bre_rules`/`propguru_bre_rule_applications` (Propguru-specific conditional X/Y/Z adjustments, `src/fde_agent/agent/propguru_bre.py`) is implemented per `docs/propguru-inventory-evaluation-design.md` §6/§11 Phase 6, by explicit user decision to keep it separate. `docs/bre-design.md` (generic company-scoped parameter/lookup store) remains unimplemented and was deliberately NOT merged with it — don't assume `get_bre_rule`/`lookup_bre` exist.
 - **BRE rule audit trail is recomputed fresh on every `calculate_price` call, not an append-only log** — `propguru_bre_rule_applications` rows for a report are deleted and re-inserted each time, so it always reflects the current calculation, not history. If you need historical BRE decisions, they don't exist yet.
 - **BRE `set_confidence` rules can only lower confidence, never raise it** — `apply_confidence_override` always takes the most conservative (lowest) of the computed confidence and any matched `set_confidence` effects. A rule can't override a computed "low" up to "high."

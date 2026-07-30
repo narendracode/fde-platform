@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
+    PropguruBreRule,
     PropguruChannelPartner,
     PropguruEvaluationCriteria,
     PropguruMarketComp,

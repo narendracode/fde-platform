@@ -1,11 +1,13 @@
 """Propguru inventory mirror — MySQL (CRM, read-only) -> Postgres `propguru_inventory` schema.
 
-Phases 1-2 of docs/propguru-inventory-evaluation-design.md §11: syncs the raw
-mirror (Phase 1) and resolves duplicate submissions of the same unit to a
-single canonical row (Phase 2, §3.5). No deal/property linkage yet (Phase 3).
-This module is the only place in the codebase that queries MySQL, and it only
-ever SELECTs — see design doc §3.3 for why MySQL must stay strictly read-only,
-and §9 for the PII risk that makes the column whitelist below non-negotiable.
+Phases 1-3 and 7 of docs/propguru-inventory-evaluation-design.md §11: syncs the
+raw mirror (Phase 1), resolves duplicate submissions of the same unit to a
+single canonical row (Phase 2, §3.5), promotes canonical inventories into
+deals (Phase 3, §5.1), and records scraped/enriched field values (Phase 7,
+§5.2). This module is the only place in the codebase that queries MySQL, and
+it only ever SELECTs — see design doc §3.3 for why MySQL must stay strictly
+read-only, and §9 for the PII risk that makes the column whitelist below
+non-negotiable.
 """
 
 from __future__ import annotations
@@ -15,13 +17,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
     PropguruDeal,
+    PropguruInventoryEnrichment,
     PropguruInventoryReference,
     PropguruInventorySyncRun,
     PropguruProperty,
@@ -437,6 +440,15 @@ async def list_inventory(
         )
         deals_by_property_id = {d.property_id: d for d in deal_result.scalars().all()}
 
+    # Enrichment progress per inventory (Phase 7) — powers the "N fields found"
+    # indicator on the Inventory list without a separate call per row.
+    enrichment_counts_result = await session.execute(
+        select(PropguruInventoryEnrichment.inventory_id, func.count()).group_by(
+            PropguruInventoryEnrichment.inventory_id
+        )
+    )
+    enrichment_counts = dict(enrichment_counts_result.all())
+
     out = []
     for r in refs:
         item = _reference_out(r)
@@ -444,6 +456,7 @@ async def list_inventory(
         deal = deals_by_property_id.get(prop.id) if prop else None
         item["linked_deal_id"] = str(deal.id) if deal else None
         item["linked_deal_code"] = deal.deal_code if deal else None
+        item["enrichment_count"] = enrichment_counts.get(r.inventory_id, 0)
         out.append(item)
     return out
 
@@ -459,3 +472,186 @@ async def list_sync_runs(
         .limit(20)
     )
     return [_sync_run_out(r) for r in result.scalars().all()]
+
+
+# ── Enrichment (Phase 7, design doc §5.2 / §11) ─────────────────────────────────
+# Fields the enrichment agent looks for — see agents/configs/propguru-enrichment-scraper.yaml.
+# Deliberately excludes anything already populated by the Phase 1 mirror
+# (sunlight_score, total_floor are real MySQL columns) except as a gap-filler
+# when those happen to be null.
+
+
+def _enrichment_out(e: PropguruInventoryEnrichment) -> dict[str, Any]:
+    return {
+        "id": str(e.id),
+        "inventory_id": e.inventory_id,
+        "field_name": e.field_name,
+        "value": e.value,
+        "confidence": e.confidence,
+        "source_url": e.source_url,
+        "source_type": e.source_type,
+        "scraped_at": e.scraped_at.isoformat() if e.scraped_at else None,
+        "verified_by_analyst": e.verified_by_analyst,
+        "verified_at": e.verified_at.isoformat() if e.verified_at else None,
+    }
+
+
+class SaveEnrichmentRequest(BaseModel):
+    field_name: str
+    value: str | None = None
+    confidence: float | None = None
+    source_url: str | None = None
+    source_type: str = "web_search"
+
+
+class VerifyEnrichmentRequest(BaseModel):
+    value: str | None = None  # optional correction — if omitted, verifies the scraped value as-is
+
+
+@router.get("/{inventory_id}")
+async def get_inventory_detail(
+    inventory_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Single inventory record: mandatory/mirrored fields + current enrichment
+    state, in one call — what propguru_get_inventory_details (the enrichment
+    agent's tool) reads."""
+    ref = (
+        await session.execute(
+            select(PropguruInventoryReference).where(
+                PropguruInventoryReference.inventory_id == inventory_id
+            )
+        )
+    ).scalar_one_or_none()
+    if not ref:
+        raise HTTPException(
+            status_code=404, detail=f"Inventory '{inventory_id}' not found in the synced mirror"
+        )
+
+    enrichment_rows = (
+        (
+            await session.execute(
+                select(PropguruInventoryEnrichment).where(
+                    PropguruInventoryEnrichment.inventory_id == inventory_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    result = _reference_out(ref)
+    result["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
+    return result
+
+
+@router.get("/{inventory_id}/enrichment")
+async def list_inventory_enrichment(
+    inventory_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    rows = (
+        (
+            await session.execute(
+                select(PropguruInventoryEnrichment).where(
+                    PropguruInventoryEnrichment.inventory_id == inventory_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [_enrichment_out(r) for r in rows]
+
+
+@router.post("/{inventory_id}/enrichment")
+async def save_inventory_enrichment(
+    inventory_id: str,
+    req: SaveEnrichmentRequest,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Upsert one scraped field. Never written to `reference` — always here,
+    keyed by field, so a scrape is always distinguishable from a real MySQL
+    value (§5.2). An analyst-verified field is protected from being silently
+    overwritten by a later scrape — same discipline as source='analyst' scores
+    elsewhere in this app."""
+    ref = (
+        await session.execute(
+            select(PropguruInventoryReference).where(
+                PropguruInventoryReference.inventory_id == inventory_id
+            )
+        )
+    ).scalar_one_or_none()
+    if not ref:
+        raise HTTPException(
+            status_code=404, detail=f"Inventory '{inventory_id}' not found in the synced mirror"
+        )
+
+    existing = (
+        await session.execute(
+            select(PropguruInventoryEnrichment).where(
+                PropguruInventoryEnrichment.inventory_id == inventory_id,
+                PropguruInventoryEnrichment.field_name == req.field_name,
+            )
+        )
+    ).scalar_one_or_none()
+
+    if existing and existing.verified_by_analyst:
+        return _enrichment_out(existing)  # protected — no-op
+
+    now = datetime.now(UTC)
+    if existing:
+        existing.value = req.value
+        existing.confidence = req.confidence
+        existing.source_url = req.source_url
+        existing.source_type = req.source_type
+        existing.scraped_at = now
+        row = existing
+    else:
+        row = PropguruInventoryEnrichment(
+            inventory_id=inventory_id,
+            field_name=req.field_name,
+            value=req.value,
+            confidence=req.confidence,
+            source_url=req.source_url,
+            source_type=req.source_type,
+            scraped_at=now,
+        )
+        session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return _enrichment_out(row)
+
+
+@router.patch("/{inventory_id}/enrichment/{field_name}/verify")
+async def verify_inventory_enrichment(
+    inventory_id: str,
+    field_name: str,
+    req: VerifyEnrichmentRequest,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Analyst confirms (or corrects) a scraped field. Once verified, the
+    field is protected from being overwritten by a future scrape."""
+    row = (
+        await session.execute(
+            select(PropguruInventoryEnrichment).where(
+                PropguruInventoryEnrichment.inventory_id == inventory_id,
+                PropguruInventoryEnrichment.field_name == field_name,
+            )
+        )
+    ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No enrichment field '{field_name}' found for inventory '{inventory_id}'",
+        )
+    if req.value is not None:
+        row.value = req.value
+    row.verified_by_analyst = True
+    row.verified_at = datetime.now(UTC)
+    await session.commit()
+    await session.refresh(row)
+    return _enrichment_out(row)

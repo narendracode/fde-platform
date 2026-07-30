@@ -3,7 +3,6 @@
 from langchain_core.tools import BaseTool
 
 from fde_agent.agent.tools.calculator import calculator
-from fde_agent.agent.tools.platform import propose_action
 from fde_agent.agent.tools.dispatch import (
     dispatch_order,
     get_dispatch_rules,
@@ -11,63 +10,68 @@ from fde_agent.agent.tools.dispatch import (
     get_pending_orders,
     recommend_dispatch,
 )
+from fde_agent.agent.tools.memory import query_semantic_store
 from fde_agent.agent.tools.outreach import filter_prospects, list_retailers, send_email
-from fde_agent.agent.tools.search import web_search
-from fde_agent.agent.tools.sandhar.attendance import (
-    sandhar_get_attendance_summary,
-    sandhar_get_present_operators,
-    sandhar_check_certification_expiry,
-    sandhar_find_qualified_operators,
-    sandhar_get_operator_skills,
-    sandhar_get_crossskill_candidates,
-)
-from fde_agent.agent.tools.sandhar.workorders import (
-    sandhar_list_lines,
-    sandhar_get_open_work_orders,
-    sandhar_get_work_order_detail,
-    sandhar_rank_work_orders,
-)
-from fde_agent.agent.tools.sandhar.constraints import (
-    sandhar_get_machine_status,
-    sandhar_check_material_availability,
-    sandhar_get_quality_holds,
-    sandhar_get_constraint_summary,
-)
-from fde_agent.agent.tools.sandhar.planning import (
-    sandhar_calculate_planned_qty,
-    sandhar_allocate_line,
-    sandhar_save_plan_header,
-    sandhar_create_alert,
-    sandhar_propose_plan_for_review,
-)
-from fde_agent.agent.tools.sandhar.plan_refiner import (
-    sandhar_refine_get_plan,
-    sandhar_refine_update_qty,
-    sandhar_refine_move_wo,
-    sandhar_refine_add_wo,
-    sandhar_refine_remove_wo,
-    sandhar_refine_explain_constraint,
-)
+from fde_agent.agent.tools.platform import propose_action
 from fde_agent.agent.tools.propguru.deals import (
     propguru_get_deal,
     propguru_get_property_details,
     propguru_list_deals,
 )
+from fde_agent.agent.tools.propguru.enrichment import (
+    propguru_get_inventory_details,
+    propguru_save_inventory_enrichment,
+)
 from fde_agent.agent.tools.propguru.evaluation import (
+    propguru_calculate_price,
+    propguru_create_evaluation_report,
     propguru_get_criteria,
     propguru_get_market_comp,
-    propguru_create_evaluation_report,
-    propguru_save_evaluation_score,
-    propguru_calculate_price,
-    propguru_set_base_price,
-    propguru_score_proximity,
     propguru_propose_evaluation,
+    propguru_save_evaluation_score,
+    propguru_score_proximity,
+    propguru_set_base_price,
 )
 from fde_agent.agent.tools.propguru.refiner import (
     propguru_get_report_scores,
     propguru_update_score,
 )
-from fde_agent.agent.tools.memory import query_semantic_store
+from fde_agent.agent.tools.sandhar.attendance import (
+    sandhar_check_certification_expiry,
+    sandhar_find_qualified_operators,
+    sandhar_get_attendance_summary,
+    sandhar_get_crossskill_candidates,
+    sandhar_get_operator_skills,
+    sandhar_get_present_operators,
+)
+from fde_agent.agent.tools.sandhar.constraints import (
+    sandhar_check_material_availability,
+    sandhar_get_constraint_summary,
+    sandhar_get_machine_status,
+    sandhar_get_quality_holds,
+)
+from fde_agent.agent.tools.sandhar.plan_refiner import (
+    sandhar_refine_add_wo,
+    sandhar_refine_explain_constraint,
+    sandhar_refine_get_plan,
+    sandhar_refine_move_wo,
+    sandhar_refine_remove_wo,
+    sandhar_refine_update_qty,
+)
+from fde_agent.agent.tools.sandhar.planning import (
+    sandhar_allocate_line,
+    sandhar_calculate_planned_qty,
+    sandhar_create_alert,
+    sandhar_propose_plan_for_review,
+    sandhar_save_plan_header,
+)
+from fde_agent.agent.tools.sandhar.workorders import (
+    sandhar_get_open_work_orders,
+    sandhar_get_work_order_detail,
+    sandhar_list_lines,
+    sandhar_rank_work_orders,
+)
+from fde_agent.agent.tools.search import web_search
 
 _TOOL_REGISTRY: dict[str, BaseTool] = {
     "calculator": calculator,
@@ -79,7 +83,7 @@ _TOOL_REGISTRY: dict[str, BaseTool] = {
     "get_order_details": get_order_details,
     "get_dispatch_rules": get_dispatch_rules,
     "dispatch_order": dispatch_order,
-    "recommend_dispatch": recommend_dispatch,   # kept for backward compat
+    "recommend_dispatch": recommend_dispatch,  # kept for backward compat
     "propose_action": propose_action,
     "sandhar_get_attendance_summary": sandhar_get_attendance_summary,
     "sandhar_get_present_operators": sandhar_get_present_operators,
@@ -120,6 +124,8 @@ _TOOL_REGISTRY: dict[str, BaseTool] = {
     "propguru_propose_evaluation": propguru_propose_evaluation,
     "propguru_get_report_scores": propguru_get_report_scores,
     "propguru_update_score": propguru_update_score,
+    "propguru_get_inventory_details": propguru_get_inventory_details,
+    "propguru_save_inventory_enrichment": propguru_save_inventory_enrichment,
     # ── Platform Memory ───────────────────────────────────────────────────────
     "query_semantic_store": query_semantic_store,
 }
