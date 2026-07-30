@@ -794,6 +794,15 @@ class PropguruInventoryReference(Base):
     is_duplicate: Mapped[bool] = mapped_column(Boolean, default=False)
     valuation_blocked_reason: Mapped[str | None] = mapped_column(Text)
 
+    # Duplicate resolution (Phase 2, design doc §3.5) — computed at sync time,
+    # not sourced from MySQL. Groups rows sharing (society_name_id,
+    # society_tower_id, flat_number) and picks exactly one canonical submission.
+    duplicate_group_key: Mapped[str | None] = mapped_column(String(120), index=True)
+    is_canonical: Mapped[bool] = mapped_column(Boolean, default=True)
+    canonical_inventory_id: Mapped[str | None] = mapped_column(String(50))
+    canonical_selected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    canonical_selection_reason: Mapped[str | None] = mapped_column(Text)
+
     mysql_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=False))
     synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     sync_status: Mapped[str] = mapped_column(String(20), default="synced")

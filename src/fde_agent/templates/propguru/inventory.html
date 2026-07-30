@@ -117,36 +117,77 @@ async function loadInventory() {
     document.getElementById('inv-table').innerHTML = '<div class="empty">No data yet — click "Sync from CRM" above</div>';
     return;
   }
-  document.getElementById('inv-table').innerHTML = `
-    <table>
-      <thead><tr>
-        <th>Inventory ID</th><th>Name / Unit</th><th>Society</th><th>Locality / City</th>
-        <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Synced</th>
-      </tr></thead>
-      <tbody>${data.map(i => {
-        const unit = [i.flat_number, i.floor_number != null ? `Floor ${i.floor_number}` : null]
-          .filter(Boolean).join(' · ');
-        const localityLine = [i.locality_name, i.city_name].filter(Boolean).join(', ');
-        const price = i.initial_customer_asking_price != null
-          ? `₹${(i.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
-        const flags = [
-          i.is_duplicate ? '<span class="badge badge-dup">duplicate</span>' : '',
-          i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
-        ].filter(Boolean).join(' ') || '—';
-        return `<tr>
-          <td><strong>${i.inventory_id}</strong></td>
-          <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
-          <td>${i.society_name || '—'}</td>
-          <td>${localityLine || '—'}</td>
-          <td>${i.builder || '—'}</td>
-          <td>${price}</td>
-          <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
-          <td>${flags}</td>
-          <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
-        </tr>`;
-      }).join('')}
-      </tbody>
-    </table>`;
+
+  // Group by duplicate_group_key (Phase 2, design doc §3.5) so only the
+  // canonical submission for each unit shows by default — duplicates collapse
+  // behind an expandable link, per §12.1.
+  const groups = {};
+  data.forEach(i => {
+    const key = i.duplicate_group_key || i.inventory_id;
+    (groups[key] = groups[key] || []).push(i);
+  });
+
+  const rowHtml = (i, isCanonical) => {
+    const unit = [i.flat_number, i.floor_number != null ? `Floor ${i.floor_number}` : null]
+      .filter(Boolean).join(' · ');
+    const localityLine = [i.locality_name, i.city_name].filter(Boolean).join(', ');
+    const price = i.initial_customer_asking_price != null
+      ? `₹${(i.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
+    const flags = [
+      !isCanonical ? '<span class="badge badge-dup">duplicate</span>' : '',
+      i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
+    ].filter(Boolean).join(' ') || '—';
+    return `<tr${isCanonical ? '' : ' style="background:#fafafa"'}>
+      <td><strong>${i.inventory_id}</strong></td>
+      <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
+      <td>${i.society_name || '—'}</td>
+      <td>${localityLine || '—'}</td>
+      <td>${i.builder || '—'}</td>
+      <td>${price}</td>
+      <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
+      <td>${flags}</td>
+      <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
+    </tr>`;
+  };
+
+  let html = `<table>
+    <thead><tr>
+      <th>Inventory ID</th><th>Name / Unit</th><th>Society</th><th>Locality / City</th>
+      <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Synced</th>
+    </tr></thead>
+    <tbody>`;
+
+  Object.values(groups).forEach((members, idx) => {
+    const canonical = members.find(m => m.is_canonical) || members[0];
+    const others = members.filter(m => m !== canonical);
+    html += rowHtml(canonical, true);
+    if (others.length) {
+      const gid = `dupgrp-${idx}`;
+      html += `<tr>
+        <td colspan="9" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
+          <a href="#" onclick="toggleDupGroup('${gid}');return false;"
+             style="font-size:11px;color:#7c3aed;font-weight:600;text-decoration:none">
+            ▸ ${others.length} duplicate${others.length > 1 ? 's' : ''} for this unit — <span id="${gid}-label">show</span>
+          </a>
+          <div id="${gid}" style="display:none;margin-top:8px">
+            <div style="font-size:11px;color:#6b7280;margin-bottom:6px">${canonical.canonical_selection_reason || ''}</div>
+            <table style="width:100%">${others.map(o => rowHtml(o, false)).join('')}</table>
+          </div>
+        </td>
+      </tr>`;
+    }
+  });
+
+  html += '</tbody></table>';
+  document.getElementById('inv-table').innerHTML = html;
+}
+
+function toggleDupGroup(gid) {
+  const el = document.getElementById(gid);
+  const label = document.getElementById(`${gid}-label`);
+  const showing = el.style.display !== 'none';
+  el.style.display = showing ? 'none' : 'block';
+  label.textContent = showing ? 'show' : 'hide';
 }
 
 loadLastSync();

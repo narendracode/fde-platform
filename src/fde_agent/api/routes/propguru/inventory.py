@@ -1,7 +1,8 @@
 """Propguru inventory mirror — MySQL (CRM, read-only) -> Postgres `propguru_inventory` schema.
 
-Phase 1 of docs/propguru-inventory-evaluation-design.md §11. Deliberately minimal:
-no duplicate resolution yet (§11 Phase 2), no deal/property linkage yet (Phase 3).
+Phases 1-2 of docs/propguru-inventory-evaluation-design.md §11: syncs the raw
+mirror (Phase 1) and resolves duplicate submissions of the same unit to a
+single canonical row (Phase 2, §3.5). No deal/property linkage yet (Phase 3).
 This module is the only place in the codebase that queries MySQL, and it only
 ever SELECTs — see design doc §3.3 for why MySQL must stay strictly read-only,
 and §9 for the PII risk that makes the column whitelist below non-negotiable.
@@ -91,6 +92,13 @@ def _reference_out(r: PropguruInventoryReference) -> dict[str, Any]:
         "inventory_status_name": r.inventory_status_name,
         "is_duplicate": r.is_duplicate,
         "valuation_blocked_reason": r.valuation_blocked_reason,
+        "duplicate_group_key": r.duplicate_group_key,
+        "is_canonical": r.is_canonical,
+        "canonical_inventory_id": r.canonical_inventory_id,
+        "canonical_selection_reason": r.canonical_selection_reason,
+        "canonical_selected_at": r.canonical_selected_at.isoformat()
+        if r.canonical_selected_at
+        else None,
         "mysql_updated_at": r.mysql_updated_at.isoformat() if r.mysql_updated_at else None,
         "synced_at": r.synced_at.isoformat() if r.synced_at else None,
         "sync_status": r.sync_status,
@@ -128,6 +136,103 @@ def _row_to_values(row: Any) -> dict[str, Any]:
     )
 
 
+# ── Duplicate resolution (Phase 2, design doc §3.5) ─────────────────────────────
+# Same physical unit can be submitted by multiple channel partners as separate
+# inventory_ids. Exactly one per unit is "canonical" and eligible for promotion
+# into a deal (Phase 3) — everything below is deterministic, not an LLM call,
+# so the outcome is reproducible and auditable.
+
+# Mandatory fields (design doc §4) — "accurate details" is operationalized as
+# having all of these non-null/non-empty, not a fuzzy judgment call.
+_MANDATORY_FIELDS = (
+    "inventory_name",
+    "inventory_description",
+    "flat_number",
+    "floor_number",
+    "initial_customer_asking_price",
+    "poc_type_id",
+    "society_name_id",
+    "society_tower_id",
+)
+
+
+def _group_key(r: PropguruInventoryReference) -> str:
+    """Natural key for 'same physical unit' — society + tower + flat number."""
+    flat = (r.flat_number or "").strip().lower()
+    return f"soc{r.society_name_id}:tower{r.society_tower_id}:flat{flat}"
+
+
+def _mandatory_fields_missing(r: PropguruInventoryReference) -> list[str]:
+    missing = [f for f in _MANDATORY_FIELDS if getattr(r, f) in (None, "")]
+    if r.valuation_blocked_reason:
+        missing.append("valuation_blocked_reason (valuation blocked)")
+    return missing
+
+
+def _compute_canonical_assignments(rows: list[PropguruInventoryReference]) -> None:
+    """Group `rows` by unit and mutate each row's duplicate_group_key /
+    is_canonical / canonical_inventory_id / canonical_selection_reason in place.
+
+    Pure function — no DB access, no I/O — so it's testable directly against
+    plain constructed model instances (see tests/test_propguru_inventory.py).
+    Deliberately recomputes every group on every call (idempotent); Phase 2
+    does not yet freeze already-promoted groups, since propguru_deals has no
+    source_inventory_id link to check against until Phase 3 exists.
+    """
+    now = datetime.now(UTC)
+    groups: dict[str, list[PropguruInventoryReference]] = {}
+    for r in rows:
+        groups.setdefault(_group_key(r), []).append(r)
+
+    for key, members in groups.items():
+        for r in members:
+            r.duplicate_group_key = key
+            r.canonical_selected_at = now
+
+        if len(members) == 1:
+            solo = members[0]
+            solo.is_canonical = True
+            solo.canonical_inventory_id = None
+            solo.canonical_selection_reason = "Only submission for this unit — no duplicates found."
+            continue
+
+        candidates = [r for r in members if not _mandatory_fields_missing(r)]
+        excluded = [
+            f"{r.inventory_id} (missing {', '.join(_mandatory_fields_missing(r))})"
+            for r in members
+            if _mandatory_fields_missing(r)
+        ]
+
+        if not candidates:
+            reason = (
+                f"No candidate passed the mandatory-field completeness check among "
+                f"{len(members)} submissions for this unit — none promotable."
+            )
+            for r in members:
+                r.is_canonical = False
+                r.canonical_inventory_id = None
+                r.canonical_selection_reason = reason
+            continue
+
+        winner = min(candidates, key=lambda r: r.initial_customer_asking_price)
+        price_label = (
+            f"₹{winner.initial_customer_asking_price / 100000:.1f}L"
+            if winner.initial_customer_asking_price is not None
+            else "unknown price"
+        )
+        reason = (
+            f"lowest asking price {price_label} among {len(candidates)} valid candidate(s) "
+            f"of {len(members)} submissions for this unit"
+        )
+        if excluded:
+            reason += f" — excluded for incomplete data: {'; '.join(excluded)}"
+
+        for r in members:
+            r.is_canonical = r is winner
+            r.canonical_inventory_id = None if r is winner else winner.inventory_id
+            r.canonical_selection_reason = reason
+
+
 async def _run_sync(
     pg_session: AsyncSession,
     mysql_session: AsyncSession,
@@ -163,6 +268,14 @@ async def _run_sync(
 
     except Exception as exc:
         run.error = str(exc)
+
+    # Recompute duplicate resolution across ALL synced rows (not just this
+    # batch) — a duplicate sibling may have been synced in an earlier run.
+    try:
+        all_rows = (await pg_session.execute(select(PropguruInventoryReference))).scalars().all()
+        _compute_canonical_assignments(list(all_rows))
+    except Exception as exc:
+        run.error = (run.error + "; " if run.error else "") + f"canonicalization failed: {exc}"
 
     run.completed_at = datetime.now(UTC)
     await pg_session.commit()
