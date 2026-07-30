@@ -12,7 +12,8 @@ Checks (Phase 1)
 ----------------
 1. Coverage      — at least MIN_COVERAGE of 31 criteria must be scored
 2. Boolean       — boolean criteria must be exactly 0.0 or 1.0
-3. Price sanity  — recommended_price within ±MAX_PRICE_DEVIATION of base_price
+3. Price sanity  — X/Y/Z ordering (X <= Y <= Z) plus price_ceiling_y (Y) within
+                   ±MAX_PRICE_DEVIATION of base_price (design doc §5.4 / §7)
 4. Confidence    — "high" confidence requires ≥ HIGH_CONF_MIN_COVERAGE and
                    score_factor ≥ HIGH_CONF_MIN_FACTOR
 5. Category zero — no full category (amenity/location/property/society) may have
@@ -26,6 +27,7 @@ market_alignment                         0.20
 analyst_guidance                         0.10
 Pass threshold: weighted average ≥ 6.0 / 10
 """
+
 from __future__ import annotations
 
 import json
@@ -41,13 +43,13 @@ _log = logging.getLogger(__name__)
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
 
-MIN_COVERAGE = 29               # out of 31 — FAIL if fewer than this are scored
-MAX_PRICE_DEVIATION = 0.50      # ±50% from base_price
-HIGH_CONF_MIN_COVERAGE = 28     # ~90% of 31
-HIGH_CONF_MIN_FACTOR = 0.60     # minimum score_factor for "high" confidence
+MIN_COVERAGE = 29  # out of 31 — FAIL if fewer than this are scored
+MAX_PRICE_DEVIATION = 0.50  # ±50% from base_price
+HIGH_CONF_MIN_COVERAGE = 28  # ~90% of 31
+HIGH_CONF_MIN_FACTOR = 0.60  # minimum score_factor for "high" confidence
 
 # Phase 2 — Model Grader
-MODEL_GRADER_PASS_THRESHOLD = 6.0   # weighted average out of 10.0
+MODEL_GRADER_PASS_THRESHOLD = 6.0  # weighted average out of 10.0
 MODEL_GRADER_WEIGHTS: dict[str, float] = {
     "reasoning_coherence": 0.35,
     "price_justification": 0.35,
@@ -59,24 +61,26 @@ _DEFAULT_MODEL_GRADER_MODEL = "gpt-4o-mini"
 
 # ── Result types ──────────────────────────────────────────────────────────────
 
+
 @dataclass
 class GraderResult:
     passed: bool
     flags: list[str] = field(default_factory=list)
-    feedback: str = ""          # injected into evaluator's conversation on FAIL
+    feedback: str = ""  # injected into evaluator's conversation on FAIL
 
 
 @dataclass
 class ModelGraderResult:
     passed: bool
-    overall_score: float                    # weighted average 0.0–10.0
-    criteria_scores: dict[str, float]       # per-criterion score 0–10
-    criteria_rationales: dict[str, str]     # LLM explanation per criterion
-    feedback: str                           # narrative feedback for evaluator on FAIL
+    overall_score: float  # weighted average 0.0–10.0
+    criteria_scores: dict[str, float]  # per-criterion score 0–10
+    criteria_rationales: dict[str, str]  # LLM explanation per criterion
+    feedback: str  # narrative feedback for evaluator on FAIL
     flags: list[str] = field(default_factory=list)
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────
+
 
 def _http(base_url: str, api_key: str) -> httpx.Client:
     return httpx.Client(
@@ -108,9 +112,8 @@ def _fetch_data(
 
 # ── Individual checks ─────────────────────────────────────────────────────────
 
-def _check_coverage(
-    groups: dict[str, list], criteria: list[dict]
-) -> tuple[int, list[str]]:
+
+def _check_coverage(groups: dict[str, list], criteria: list[dict]) -> tuple[int, list[str]]:
     """Return (scored_count, list_of_missing_criterion_codes)."""
     scored_ids = {
         s["criterion_id"]
@@ -118,22 +121,14 @@ def _check_coverage(
         for s in scores
         if s.get("score") is not None
     }
-    missing = [
-        c["criterion_code"]
-        for c in criteria
-        if str(c["id"]) not in scored_ids
-    ]
+    missing = [c["criterion_code"] for c in criteria if str(c["id"]) not in scored_ids]
     return len(criteria) - len(missing), missing
 
 
-def _check_boolean_validity(
-    groups: dict[str, list], criteria: list[dict]
-) -> list[str]:
+def _check_boolean_validity(groups: dict[str, list], criteria: list[dict]) -> list[str]:
     """Return a list of error strings for boolean criteria with invalid scores."""
     bool_ids = {
-        str(c["id"]): c["criterion_code"]
-        for c in criteria
-        if c["scoring_type"] == "boolean"
+        str(c["id"]): c["criterion_code"] for c in criteria if c["scoring_type"] == "boolean"
     }
     errors: list[str] = []
     for scores in groups.values():
@@ -147,22 +142,43 @@ def _check_boolean_validity(
 
 
 def _check_price_sanity(report: dict) -> str | None:
-    """Return an error string if recommended_price deviates too far from base_price."""
+    """Return an error string if X/Y/Z pricing fails ordering or Y is out of a sane band.
+
+    Y (price_ceiling_y) must stay within ±MAX_PRICE_DEVIATION of base_price —
+    the same check the old single recommended_price used. X (price_floor_x)
+    must not exceed Y, and Z (listing_price_z, a resale estimate) must not be
+    below Y — both hold by construction from calculate_price today, but this
+    catches it if a future BRE rule (Phase 6) ever pushes them out of order.
+    """
     base = report.get("base_price") or 0.0
-    rec = report.get("recommended_price") or 0.0
-    if base <= 0 or rec <= 0:
+    x = report.get("price_floor_x") or 0.0
+    y = report.get("price_ceiling_y") or 0.0
+    z = report.get("listing_price_z") or 0.0
+
+    if base <= 0 or y <= 0:
         return None  # can't check without both values
-    ratio = rec / base
+
+    ratio = y / base
     if ratio > (1 + MAX_PRICE_DEVIATION):
         return (
-            f"recommended_price ₹{rec:,.0f} is {(ratio-1)*100:.0f}% above base_price ₹{base:,.0f} "
-            f"(max allowed: {int(MAX_PRICE_DEVIATION*100)}%)"
+            f"price_ceiling_y ₹{y:,.0f} is {(ratio - 1) * 100:.0f}% above base_price ₹{base:,.0f} "
+            f"(max allowed: {int(MAX_PRICE_DEVIATION * 100)}%)"
         )
     if ratio < (1 - MAX_PRICE_DEVIATION):
         return (
-            f"recommended_price ₹{rec:,.0f} is {(1-ratio)*100:.0f}% below base_price ₹{base:,.0f} "
-            f"(max allowed: {int(MAX_PRICE_DEVIATION*100)}%)"
+            f"price_ceiling_y ₹{y:,.0f} is {(1 - ratio) * 100:.0f}% below base_price ₹{base:,.0f} "
+            f"(max allowed: {int(MAX_PRICE_DEVIATION * 100)}%)"
         )
+
+    if x and x > y:
+        return f"price_floor_x ₹{x:,.0f} exceeds price_ceiling_y ₹{y:,.0f} — floor must not be above ceiling"
+
+    if z and z < y:
+        return (
+            f"listing_price_z ₹{z:,.0f} is below price_ceiling_y ₹{y:,.0f} — "
+            "the resale listing estimate must not be below the acquisition ceiling"
+        )
+
     return None
 
 
@@ -182,13 +198,15 @@ def _check_confidence(report: dict, scored_count: int) -> str | None:
             f"score_factor is {score_factor:.2f} (need ≥ {HIGH_CONF_MIN_FACTOR} for 'high')"
         )
     if issues:
-        return "confidence='high' but " + " AND ".join(issues) + ". Lower to 'medium' or fix the underlying issues."
+        return (
+            "confidence='high' but "
+            + " AND ".join(issues)
+            + ". Lower to 'medium' or fix the underlying issues."
+        )
     return None
 
 
-def _check_category_zeros(
-    groups: dict[str, list], criteria: list[dict]
-) -> list[str]:
+def _check_category_zeros(groups: dict[str, list], criteria: list[dict]) -> list[str]:
     """Return categories where every scored criterion is 0 or the category has no scores.
 
     Boolean criteria at 0 mean "amenity absent" — a valid score, not a missing one.
@@ -214,6 +232,7 @@ def _check_category_zeros(
 
 
 # ── Feedback builder ──────────────────────────────────────────────────────────
+
 
 def _build_feedback(issues: list[str], report: dict) -> str:
     """Format structured grader feedback to inject into the evaluator's conversation."""
@@ -242,13 +261,12 @@ def _build_feedback(issues: list[str], report: dict) -> str:
         )
     if "PRICE_SANITY" in flag_codes:
         lines.append(
-            "  3. Call propguru_calculate_price and verify the recommended_price is reasonable "
-            f"relative to the base_price (within ±{int(MAX_PRICE_DEVIATION*100)}%)."
+            "  3. Call propguru_calculate_price and verify price_ceiling_y (Y) is reasonable "
+            f"relative to base_price (within ±{int(MAX_PRICE_DEVIATION * 100)}%), and that "
+            "price_floor_x <= price_ceiling_y <= listing_price_z."
         )
     if "CONFIDENCE_MISMATCH" in flag_codes:
-        lines.append(
-            "  4. Adjust the confidence level to match actual coverage and score_factor."
-        )
+        lines.append("  4. Adjust the confidence level to match actual coverage and score_factor.")
     if "CATEGORY_ZEROED" in flag_codes:
         lines.append(
             "  5. At least one criterion per category must have a non-zero score. "
@@ -265,9 +283,8 @@ def _build_feedback(issues: list[str], report: dict) -> str:
 
 # ── Public API ────────────────────────────────────────────────────────────────
 
-def run_propguru_code_grader(
-    report_id: str, base_url: str, api_key: str
-) -> GraderResult:
+
+def run_propguru_code_grader(report_id: str, base_url: str, api_key: str) -> GraderResult:
     """Run all five code-based checks on a Propguru evaluation report.
 
     Returns GraderResult(passed=True) on success, or a result with flags and
@@ -288,7 +305,7 @@ def run_propguru_code_grader(
     scored_count, missing = _check_coverage(groups, criteria)
     if scored_count < MIN_COVERAGE:
         top_missing = missing[:12]
-        more = f" (and {len(missing)-12} more)" if len(missing) > 12 else ""
+        more = f" (and {len(missing) - 12} more)" if len(missing) > 12 else ""
         issues.append(
             f"COVERAGE: {scored_count}/{len(criteria)} criteria scored. "
             f"Missing: {', '.join(top_missing)}{more}"
@@ -372,6 +389,7 @@ def reset_report_to_draft(report_id: str, base_url: str, api_key: str) -> None:
 
 # ── Phase 2: Model Grader ─────────────────────────────────────────────────────
 
+
 def _fetch_model_grader_context(
     report_id: str,
     action_id: str | None,
@@ -422,7 +440,9 @@ def _build_model_grader_prompt(context: dict) -> str:
     reasoning = context.get("reasoning", "")
 
     base_price = report.get("base_price") or 0
-    rec_price = report.get("recommended_price") or 0
+    price_x = report.get("price_floor_x") or 0
+    price_y = report.get("price_ceiling_y") or 0
+    price_z = report.get("listing_price_z") or 0
     premium_pct = report.get("price_premium_pct") or 0
     score_factor = report.get("score_factor") or 0
     confidence = report.get("confidence") or "unknown"
@@ -436,7 +456,9 @@ provided by an AI evaluator for a property deal evaluation.
 Score factor (overall quality): {score_factor:.2f} / 1.0
 Confidence: {confidence}
 Base market price: ₹{base_price:,.0f}
-Recommended price: ₹{rec_price:,.0f}  ({premium_pct:+.1f}% premium/discount)
+Acquisition floor (X): ₹{price_x:,.0f}
+Acquisition ceiling (Y): ₹{price_y:,.0f}  ({premium_pct:+.1f}% premium/discount vs. base)
+Resale listing estimate (Z): ₹{price_z:,.0f}
 Category score averages (0 = absent/false, 5 = max for scale_1_5):
 {cat_lines}
 
@@ -451,8 +473,8 @@ Grade the reasoning text on exactly these 4 criteria, each scored 0–10:
    Is there a clear narrative thread rather than isolated facts?
 
 2. price_justification (weight 0.35)
-   Does the reasoning explain WHY the recommended price is appropriate relative to the base price?
-   Does it reference score_factor, market conditions, or specific property strengths/weaknesses?
+   Does the reasoning explain WHY the acquisition ceiling (Y) is appropriate relative to the base
+   price? Does it reference score_factor, market conditions, or specific property strengths/weaknesses?
 
 3. market_alignment (weight 0.20)
    Does the reasoning mention market comparables, location factors, or demand/supply dynamics
@@ -512,17 +534,19 @@ def _build_model_grader_feedback(
         label = criterion.replace("_", " ").title()
         lines.append(f"  • {label} (weight {weight:.0%}): {score:.0f}/10 — {rationale}")
 
-    lines.extend([
-        "",
-        "Required actions:",
-        "  1. Expand your reasoning to explain the price recommendation relative to "
-           "base_price and market conditions.",
-        "  2. Reference specific category scores or property features that drive your conclusion.",
-        "  3. Include actionable guidance for the analyst reviewing this proposal.",
-        "",
-        "After revising your reasoning, call propguru_propose_evaluation again with the "
-        "improved reasoning text.",
-    ])
+    lines.extend(
+        [
+            "",
+            "Required actions:",
+            "  1. Expand your reasoning to explain the price recommendation relative to "
+            "base_price and market conditions.",
+            "  2. Reference specific category scores or property features that drive your conclusion.",
+            "  3. Include actionable guidance for the analyst reviewing this proposal.",
+            "",
+            "After revising your reasoning, call propguru_propose_evaluation again with the "
+            "improved reasoning text.",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -597,15 +621,14 @@ def run_propguru_model_grader(
         criteria_rationales[criterion] = str(entry.get("rationale", ""))
 
     # Compute weighted average
-    overall_score = sum(
-        criteria_scores.get(c, 0.0) * w
-        for c, w in MODEL_GRADER_WEIGHTS.items()
-    )
+    overall_score = sum(criteria_scores.get(c, 0.0) * w for c, w in MODEL_GRADER_WEIGHTS.items())
 
     passed = overall_score >= MODEL_GRADER_PASS_THRESHOLD
     _log.info(
         "model_grader: report %s overall=%.2f/%s verdict=%s",
-        report_id, overall_score, MODEL_GRADER_PASS_THRESHOLD,
+        report_id,
+        overall_score,
+        MODEL_GRADER_PASS_THRESHOLD,
         "PASS" if passed else "FAIL",
     )
 
@@ -632,12 +655,8 @@ def run_propguru_model_grader(
 
 _UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
-_REPORT_ID_PAT = re.compile(
-    rf'report[_\s-]?id["\s:=]+({_UUID_RE})', re.IGNORECASE
-)
-_ACTION_ID_PAT = re.compile(
-    rf'action[_\s-]?id["\s:=]+({_UUID_RE})', re.IGNORECASE
-)
+_REPORT_ID_PAT = re.compile(rf'report[_\s-]?id["\s:=]+({_UUID_RE})', re.IGNORECASE)
+_ACTION_ID_PAT = re.compile(rf'action[_\s-]?id["\s:=]+({_UUID_RE})', re.IGNORECASE)
 
 
 def extract_report_id(messages: list[Any]) -> str | None:

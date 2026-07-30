@@ -84,7 +84,15 @@
                    box-shadow: 0 1px 4px rgba(0,0,0,.07); }
   .price-display { display: flex; align-items: baseline; gap: 12px; margin-bottom: 16px; }
   .price-main { font-size: 32px; font-weight: 800; color: #1a1a2e; }
-  .price-sub  { font-size: 14px; color: #6b7280; }
+  .price-sub  { font-size: 12px; color: #9ca3af; }
+  .xyz-display { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
+  .xyz-item { background: #f9fafb; border-radius: 8px; padding: 8px 14px; }
+  .xyz-item-main { background: #f5f3ff; }
+  .xyz-label { font-size: 10px; color: #9ca3af; font-weight: 700; text-transform: uppercase;
+               letter-spacing: .4px; margin-bottom: 2px; white-space: nowrap; }
+  .xyz-value { font-size: 19px; font-weight: 800; color: #1a1a2e; }
+  .xyz-value-main { font-size: 25px; color: #7c3aed; }
+  .xyz-sep { color: #d1d5db; font-size: 16px; }
   .meta-grid { display: grid; grid-template-columns: repeat(4,1fr); gap: 14px; margin-bottom: 18px; }
   .meta-card  { background: #f9fafb; border-radius: 8px; padding: 12px 14px; }
   .meta-label { font-size: 11px; color: #9ca3af; font-weight: 600; text-transform: uppercase;
@@ -348,9 +356,24 @@
         <span class="chip chip-analyst" id="rpt-refined-chip" style="display:none">👤 Analyst Refined</span>
       </div>
 
-      <div class="price-display">
-        <div class="price-main" id="rpt-price">—</div>
-        <div class="price-sub">recommended acquisition price</div>
+      <div class="xyz-display">
+        <div class="xyz-item">
+          <div class="xyz-label">Floor (X)</div>
+          <div class="xyz-value" id="rpt-price-x">—</div>
+        </div>
+        <div class="xyz-sep">–</div>
+        <div class="xyz-item xyz-item-main">
+          <div class="xyz-label">Ceiling (Y) · Acquisition</div>
+          <div class="xyz-value xyz-value-main" id="rpt-price-y">—</div>
+        </div>
+        <div class="xyz-sep">·</div>
+        <div class="xyz-item">
+          <div class="xyz-label">Listing Est. (Z) · Resale</div>
+          <div class="xyz-value" id="rpt-price-z">—</div>
+        </div>
+      </div>
+      <div class="price-sub" style="margin:-10px 0 16px 2px">
+        X–Y is the acceptable acquisition range. Z is a separate, preliminary resale listing estimate — not a negotiation buffer on X/Y.
       </div>
 
       <div class="meta-grid">
@@ -654,8 +677,10 @@ async function renderReport(report) {
     ? new Date(report.created_at).toLocaleDateString('en-IN', { day:'2-digit', month:'short', year:'numeric' })
     : '';
 
-  document.getElementById('rpt-price').textContent = report.recommended_price
-    ? `₹${(report.recommended_price/100000).toFixed(1)}L` : '—';
+  const xyzFmt = v => v ? `₹${(v / 100000).toFixed(1)}L` : '—';
+  document.getElementById('rpt-price-x').textContent = xyzFmt(report.price_floor_x);
+  document.getElementById('rpt-price-y').textContent = xyzFmt(report.price_ceiling_y);
+  document.getElementById('rpt-price-z').textContent = xyzFmt(report.listing_price_z);
   document.getElementById('rpt-base').textContent    = fmt(report.base_price);
   document.getElementById('rpt-score').textContent   = report.score_factor != null
     ? `${(report.score_factor*100).toFixed(1)}%` : '—';
@@ -694,9 +719,9 @@ async function renderReport(report) {
     rerunBtn.style.display   = 'none';
     actionHint.textContent   = 'Approval locks the price and advances the deal';
     // Show Refine when report has a price (pipeline done) regardless of exact status —
-    // draft with recommended_price means the evaluator ran but the status transition was missed
+    // draft with price_ceiling_y means the evaluator ran but the status transition was missed
     const canRefine = report.status === 'pending_review' ||
-                      (report.status === 'draft' && report.recommended_price);
+                      (report.status === 'draft' && report.price_ceiling_y);
     refineBtn.style.display = canRefine ? 'inline-flex' : 'none';
   }
 

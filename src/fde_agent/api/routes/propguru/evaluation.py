@@ -27,7 +27,18 @@ from fde_agent.db.session import get_session
 
 router = APIRouter(prefix="/api/v1/propguru", tags=["propguru"])
 
-MAX_PREMIUM_PCT = 0.35  # 35% maximum premium
+# X/Y/Z pricing model (Phase 5, design doc §7). This is the SINGLE place these
+# are computed — the refine-preview partial (pages.py) and the code grader
+# (propguru_verifier.py) must call into or exactly mirror this logic, never
+# duplicate it (see CLAUDE.md hard stop #3).
+MAX_PREMIUM_PCT = 0.35  # ceiling Y = base_price * (1 + score_factor * this)
+FLOOR_MARGIN_PCT = (
+    0.10  # floor X = Y * (1 - this) — acquisition floor, anchored to Y so X <= Y by construction
+)
+RESALE_MARGIN_PCT = 0.20  # listing Z = Y * (1 + this) — a PRELIMINARY resale/listing estimate,
+# a separate transaction from the acquisition X/Y range (confirmed with user, not a
+# negotiation buffer on the acquisition price). Placeholder until real refurbishment
+# cost and resale-market data exist (see design doc §7.3 / a future use case).
 
 
 # ── Serializers ────────────────────────────────────────────────────────────────
@@ -43,7 +54,9 @@ def _report_out(r: PropguruEvaluationReport) -> dict[str, Any]:
         "base_price": r.base_price,
         "score_factor": r.score_factor,
         "price_premium_pct": r.price_premium_pct,
-        "recommended_price": r.recommended_price,
+        "price_floor_x": r.price_floor_x,
+        "price_ceiling_y": r.price_ceiling_y,
+        "listing_price_z": r.listing_price_z,
         "final_price": r.final_price,
         "confidence": r.confidence,
         "agent_reasoning": r.agent_reasoning,
@@ -519,7 +532,9 @@ async def get_evaluation_scores(
         "report_id": report_id,
         "total_scored": len(enriched),
         "score_factor": report.score_factor,
-        "recommended_price": report.recommended_price,
+        "price_floor_x": report.price_floor_x,
+        "price_ceiling_y": report.price_ceiling_y,
+        "listing_price_z": report.listing_price_z,
         "final_price": report.final_price,
         "groups": grouped,
     }
@@ -664,7 +679,11 @@ async def calculate_price(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    """Compute score_factor + recommended_price from current scores and save to report."""
+    """Compute score_factor + X/Y/Z prices from current scores and save to report.
+
+    Y (ceiling) uses the exact same formula the old single recommended_price
+    did. X (floor) and Z (listing) are derived from Y — see FLOOR_MARGIN_PCT /
+    RESALE_MARGIN_PCT above and design doc §7.2."""
     try:
         rid = uuid.UUID(report_id)
     except ValueError:
@@ -722,7 +741,12 @@ async def calculate_price(
     price_premium_pct = score_factor * MAX_PREMIUM_PCT
 
     base_price = report.base_price or 0.0
-    recommended_price = base_price * (1 + price_premium_pct) if base_price > 0 else 0.0
+    price_ceiling_y = base_price * (1 + price_premium_pct) if base_price > 0 else 0.0
+    # X (floor) anchored to Y, not base_price directly, so X <= Y holds by
+    # construction. Z (listing) is a separate resale estimate, not part of the
+    # acquisition negotiation Y/X represent — see RESALE_MARGIN_PCT above.
+    price_floor_x = price_ceiling_y * (1 - FLOOR_MARGIN_PCT)
+    listing_price_z = price_ceiling_y * (1 + RESALE_MARGIN_PCT)
 
     # Determine confidence based on coverage
     all_criteria_count = (
@@ -749,7 +773,9 @@ async def calculate_price(
 
     report.score_factor = round(score_factor, 4)
     report.price_premium_pct = round(price_premium_pct * 100, 2)
-    report.recommended_price = round(recommended_price, 2)
+    report.price_floor_x = round(price_floor_x, 2)
+    report.price_ceiling_y = round(price_ceiling_y, 2)
+    report.listing_price_z = round(listing_price_z, 2)
     report.confidence = confidence
     report.updated_at = datetime.now(UTC)
     await session.commit()
@@ -760,7 +786,9 @@ async def calculate_price(
         "score_factor": report.score_factor,
         "price_premium_pct": report.price_premium_pct,
         "base_price": report.base_price,
-        "recommended_price": report.recommended_price,
+        "price_floor_x": report.price_floor_x,
+        "price_ceiling_y": report.price_ceiling_y,
+        "listing_price_z": report.listing_price_z,
         "confidence": report.confidence,
         "scored_criteria": scored_count,
         "total_criteria": total_criteria,
@@ -797,7 +825,7 @@ async def approve_evaluation(
 
     now = datetime.now(UTC)
     report.status = "approved"
-    report.final_price = req.final_price or report.recommended_price
+    report.final_price = req.final_price or report.price_ceiling_y
     report.analyst_notes = req.analyst_notes
     report.approved_by = req.approved_by
     report.approved_at = now

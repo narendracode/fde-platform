@@ -2,10 +2,14 @@
 <div class="rp-container">
 
   <div class="rp-summary">
-    <div class="rp-sum-row">
-      <span class="rp-label">Current price</span>
-      <span class="rp-price">
-        {% if report.recommended_price %}₹{{ "%.1f"|format(report.recommended_price / 100000) }}L{% else %}—{% endif %}
+    <div class="rp-sum-row rp-sum-row-wide">
+      <span class="rp-label">X floor / Y ceiling / Z listing</span>
+      <span class="rp-price rp-xyz">
+        {% if report.price_floor_x %}₹{{ "%.1f"|format(report.price_floor_x / 100000) }}L{% else %}—{% endif %}
+        /
+        {% if report.price_ceiling_y %}₹{{ "%.1f"|format(report.price_ceiling_y / 100000) }}L{% else %}—{% endif %}
+        /
+        {% if report.listing_price_z %}₹{{ "%.1f"|format(report.listing_price_z / 100000) }}L{% else %}—{% endif %}
       </span>
     </div>
     <div class="rp-sum-row">
@@ -69,8 +73,10 @@
 .rp-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 16px;
               background: #f9fafb; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
 .rp-sum-row { display: flex; justify-content: space-between; align-items: center; min-width: 0; }
+.rp-sum-row-wide { grid-column: 1 / -1; }
 .rp-label { color: #9ca3af; white-space: nowrap; }
 .rp-price { font-size: 16px; font-weight: 800; color: #1a1a2e; }
+.rp-xyz { font-size: 13px; }
 .rp-conf-high { color: #16a34a; font-weight: 700; }
 .rp-conf-medium { color: #d97706; font-weight: 700; }
 .rp-conf-low { color: #dc2626; font-weight: 700; }

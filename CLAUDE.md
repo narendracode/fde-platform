@@ -105,7 +105,7 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 
 1. **Boolean scores are strictly `0.0` or `1.0`** — `evaluation.py:_validate_score` rejects anything else with HTTP 422. Storing `3.0` for a boolean criterion causes >100% category scores.
 2. **`/simulation/reset` wipes evaluation data** — drops all `propguru_evaluation_reports` and `propguru_evaluation_scores` rows. `agent_actions` and `propguru_refine_sessions` are preserved.
-3. **Normalization must match in all three places** — `evaluation.py:calculate_price`, `pages.py` refine preview partial, and any future display logic must use the same formula per scoring type (`boolean`: clamp 0–1, `scale_1_5`: `(s-1)/4`, `proximity_km`: `s/5`).
+3. **Normalization must match in all three places** — `evaluation.py:calculate_price`, `pages.py` refine preview partial, and any future display logic must use the same formula per scoring type (`boolean`: clamp 0–1, `scale_1_5`: `(s-1)/4`, `proximity_km`: `s/5`). Since Phase 5 (design doc §7), `calculate_price` is also the single place `price_floor_x`/`price_ceiling_y`/`listing_price_z` are computed — `recommended_price` no longer exists (renamed to `price_ceiling_y`).
 4. **`await` chains in JS** — `selectDeal()` and `renderReport()` are async. Missing `await` causes race conditions where `scrollIntoView` or canvas open fires before the report renders.
 
 # Known gotchas / issues

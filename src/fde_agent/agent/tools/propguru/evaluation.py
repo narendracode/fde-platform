@@ -1,4 +1,5 @@
 """Propguru evaluation tools — scoring, pricing, HITL proposal."""
+
 from __future__ import annotations
 
 import json
@@ -46,21 +47,24 @@ def propguru_get_criteria() -> str:
         if resp.status_code != 200:
             return json.dumps({"error": f"Failed to fetch criteria: {resp.text}"})
         data = resp.json()
-        return json.dumps({
-            "total": len(data),
-            "criteria": [
-                {
-                    "id": c["id"],
-                    "criterion_code": c["criterion_code"],
-                    "name": c["name"],
-                    "category": c["category"],
-                    "weight": c["weight"],
-                    "scoring_type": c["scoring_type"],
-                    "description": c.get("description", ""),
-                }
-                for c in data
-            ],
-        }, indent=2)
+        return json.dumps(
+            {
+                "total": len(data),
+                "criteria": [
+                    {
+                        "id": c["id"],
+                        "criterion_code": c["criterion_code"],
+                        "name": c["name"],
+                        "category": c["category"],
+                        "weight": c["weight"],
+                        "scoring_type": c["scoring_type"],
+                        "description": c.get("description", ""),
+                    }
+                    for c in data
+                ],
+            },
+            indent=2,
+        )
 
 
 @tool
@@ -80,23 +84,28 @@ def propguru_get_market_comp(locality: str) -> str:
             return json.dumps({"error": f"Failed to fetch market comps: {resp.text}"})
         data = resp.json()
         if not data:
-            return json.dumps({
-                "locality": locality,
-                "found": False,
-                "message": "No market comp data found for this locality. Use citywide average or mark confidence as low.",
-            })
+            return json.dumps(
+                {
+                    "locality": locality,
+                    "found": False,
+                    "message": "No market comp data found for this locality. Use citywide average or mark confidence as low.",
+                }
+            )
         comp = data[0]
-        return json.dumps({
-            "locality": comp["locality"],
-            "found": True,
-            "avg_price_per_sqft": comp["avg_price_per_sqft"],
-            "min_price_per_sqft": comp["min_price_per_sqft"],
-            "max_price_per_sqft": comp["max_price_per_sqft"],
-            "price_trend_6m_pct": comp["price_trend_6m_pct"],
-            "transaction_count_6m": comp["transaction_count_6m"],
-            "data_source": comp["data_source"],
-            "as_of_date": comp["as_of_date"],
-        }, indent=2)
+        return json.dumps(
+            {
+                "locality": comp["locality"],
+                "found": True,
+                "avg_price_per_sqft": comp["avg_price_per_sqft"],
+                "min_price_per_sqft": comp["min_price_per_sqft"],
+                "max_price_per_sqft": comp["max_price_per_sqft"],
+                "price_trend_6m_pct": comp["price_trend_6m_pct"],
+                "transaction_count_6m": comp["transaction_count_6m"],
+                "data_source": comp["data_source"],
+                "as_of_date": comp["as_of_date"],
+            },
+            indent=2,
+        )
 
 
 @tool
@@ -115,13 +124,16 @@ def propguru_create_evaluation_report(deal_id: str, version: int = 1) -> str:
         if resp.status_code not in (200, 201):
             return json.dumps({"error": f"Failed to create report: {resp.text}"})
         data = resp.json()
-        return json.dumps({
-            "report_id": data["id"],
-            "deal_id": data["deal_id"],
-            "version": data["version"],
-            "status": data["status"],
-            "message": "Draft report created. Use report_id in all subsequent scoring calls.",
-        }, indent=2)
+        return json.dumps(
+            {
+                "report_id": data["id"],
+                "deal_id": data["deal_id"],
+                "version": data["version"],
+                "status": data["status"],
+                "message": "Draft report created. Use report_id in all subsequent scoring calls.",
+            },
+            indent=2,
+        )
 
 
 @tool
@@ -149,31 +161,40 @@ def propguru_save_evaluation_score(
         notes: Optional explanation of how this score was determined
     """
     with _client() as c:
-        resp = c.post(f"/api/v1/propguru/evaluations/{report_id}/scores", json={
-            "criterion_id": criterion_id,
-            "score": score,
-            "raw_value": raw_value or None,
-            "source": "agent",
-            "notes": notes or None,
-        })
+        resp = c.post(
+            f"/api/v1/propguru/evaluations/{report_id}/scores",
+            json={
+                "criterion_id": criterion_id,
+                "score": score,
+                "raw_value": raw_value or None,
+                "source": "agent",
+                "notes": notes or None,
+            },
+        )
         if resp.status_code not in (200, 201):
             return json.dumps({"error": f"Failed to save score: {resp.text}"})
         data = resp.json()
-        return json.dumps({
-            "saved": True,
-            "score_id": data["id"],
-            "criterion_id": criterion_id,
-            "score": data["score"],
-            "raw_value": data["raw_value"],
-        }, indent=2)
+        return json.dumps(
+            {
+                "saved": True,
+                "score_id": data["id"],
+                "criterion_id": criterion_id,
+                "score": data["score"],
+                "raw_value": data["raw_value"],
+            },
+            indent=2,
+        )
 
 
 @tool
 def propguru_calculate_price(report_id: str) -> str:
-    """Compute the weighted score_factor and recommended_price from all saved scores.
+    """Compute the weighted score_factor and X/Y/Z acquisition/listing prices from all saved scores.
 
     Formula: score_factor = Σ(weight_i × normalized_score_i) / Σ(weight_i)
-             recommended_price = base_price × (1 + score_factor × 35%)
+             price_ceiling_y (Y) = base_price × (1 + score_factor × 35%) — max acquisition price
+             price_floor_x (X)   = Y × (1 - 10%) — min acquisition price, floor anchored to Y
+             listing_price_z (Z) = Y × (1 + 20%) — a SEPARATE preliminary resale listing estimate,
+                                    not part of the acquisition negotiation X/Y represent
     Saves results to the report and returns the full pricing breakdown.
     Call this after saving all criterion scores and after setting base_price via
     propguru_set_base_price.
@@ -187,24 +208,35 @@ def propguru_calculate_price(report_id: str) -> str:
             return json.dumps({"error": f"Failed to calculate price: {resp.text}"})
         data = resp.json()
         base = data.get("base_price") or 0
-        rec = data.get("recommended_price") or 0
-        return json.dumps({
-            "report_id": report_id,
-            "score_factor": data["score_factor"],
-            "price_premium_pct": data["price_premium_pct"],
-            "base_price": base,
-            "base_price_lakhs": round(base / 100000, 2) if base else None,
-            "recommended_price": rec,
-            "recommended_price_lakhs": round(rec / 100000, 2) if rec else None,
-            "confidence": data["confidence"],
-            "scored_criteria": data["scored_criteria"],
-            "total_criteria": data["total_criteria"],
-            "coverage_pct": data["coverage_pct"],
-        }, indent=2)
+        x = data.get("price_floor_x") or 0
+        y = data.get("price_ceiling_y") or 0
+        z = data.get("listing_price_z") or 0
+        return json.dumps(
+            {
+                "report_id": report_id,
+                "score_factor": data["score_factor"],
+                "price_premium_pct": data["price_premium_pct"],
+                "base_price": base,
+                "base_price_lakhs": round(base / 100000, 2) if base else None,
+                "price_floor_x": x,
+                "price_floor_x_lakhs": round(x / 100000, 2) if x else None,
+                "price_ceiling_y": y,
+                "price_ceiling_y_lakhs": round(y / 100000, 2) if y else None,
+                "listing_price_z": z,
+                "listing_price_z_lakhs": round(z / 100000, 2) if z else None,
+                "confidence": data["confidence"],
+                "scored_criteria": data["scored_criteria"],
+                "total_criteria": data["total_criteria"],
+                "coverage_pct": data["coverage_pct"],
+            },
+            indent=2,
+        )
 
 
 @tool
-def propguru_set_base_price(report_id: str, market_rate_per_sqft: float, carpet_area_sqft: float) -> str:
+def propguru_set_base_price(
+    report_id: str, market_rate_per_sqft: float, carpet_area_sqft: float
+) -> str:
     """Set the base price on the evaluation report.
 
     base_price = market_rate_per_sqft × carpet_area_sqft
@@ -217,21 +249,27 @@ def propguru_set_base_price(report_id: str, market_rate_per_sqft: float, carpet_
     """
     base_price = market_rate_per_sqft * carpet_area_sqft
     with _client() as c:
-        resp = c.patch(f"/api/v1/propguru/evaluations/{report_id}/base-price", json={
-            "market_rate_per_sqft": market_rate_per_sqft,
-            "base_price": base_price,
-        })
+        resp = c.patch(
+            f"/api/v1/propguru/evaluations/{report_id}/base-price",
+            json={
+                "market_rate_per_sqft": market_rate_per_sqft,
+                "base_price": base_price,
+            },
+        )
         if resp.status_code != 200:
             return json.dumps({"error": f"Failed to set base price: {resp.text}"})
         data = resp.json()
-        return json.dumps({
-            "report_id": report_id,
-            "market_rate_per_sqft": market_rate_per_sqft,
-            "carpet_area_sqft": carpet_area_sqft,
-            "base_price": data.get("base_price"),
-            "base_price_lakhs": round(base_price / 100000, 2),
-            "message": "Base price set. Now call propguru_calculate_price after scoring all criteria.",
-        }, indent=2)
+        return json.dumps(
+            {
+                "report_id": report_id,
+                "market_rate_per_sqft": market_rate_per_sqft,
+                "carpet_area_sqft": carpet_area_sqft,
+                "base_price": data.get("base_price"),
+                "base_price_lakhs": round(base_price / 100000, 2),
+                "message": "Base price set. Now call propguru_calculate_price after scoring all criteria.",
+            },
+            indent=2,
+        )
 
 
 @tool
@@ -255,22 +293,28 @@ def propguru_score_proximity(
     score = _proximity_score(distance_km)
     raw = f"{distance_km} km" + (f" to {landmark_name}" if landmark_name else "")
     with _client() as c:
-        resp = c.post(f"/api/v1/propguru/evaluations/{report_id}/scores", json={
-            "criterion_id": criterion_id,
-            "score": score,
-            "raw_value": raw,
-            "source": "agent",
-            "notes": f"Proximity band: {distance_km} km → score {score}/5",
-        })
+        resp = c.post(
+            f"/api/v1/propguru/evaluations/{report_id}/scores",
+            json={
+                "criterion_id": criterion_id,
+                "score": score,
+                "raw_value": raw,
+                "source": "agent",
+                "notes": f"Proximity band: {distance_km} km → score {score}/5",
+            },
+        )
         if resp.status_code not in (200, 201):
             return json.dumps({"error": f"Failed to save proximity score: {resp.text}"})
-        return json.dumps({
-            "criterion_id": criterion_id,
-            "distance_km": distance_km,
-            "score": score,
-            "raw_value": raw,
-            "message": f"Distance {distance_km} km → proximity score {score}/5",
-        }, indent=2)
+        return json.dumps(
+            {
+                "criterion_id": criterion_id,
+                "distance_km": distance_km,
+                "score": score,
+                "raw_value": raw,
+                "message": f"Distance {distance_km} km → proximity score {score}/5",
+            },
+            indent=2,
+        )
 
 
 @tool
@@ -278,7 +322,9 @@ def propguru_propose_evaluation(
     report_id: str,
     deal_code: str,
     property_summary: str,
-    recommended_price: float,
+    price_floor_x: float,
+    price_ceiling_y: float,
+    listing_price_z: float,
     confidence: str,
     score_factor: float,
     scored_count: int,
@@ -288,38 +334,52 @@ def propguru_propose_evaluation(
     """Propose the completed evaluation for analyst review via the HITL inbox.
 
     Creates an AgentAction visible at /approvals and /propguru/evaluation.
-    On approval, the deal stage advances to evaluation_done.
-    Call this as the FINAL step after propguru_calculate_price.
+    On approval, the deal stage advances to evaluation_done at price_ceiling_y
+    (unless the analyst overrides it). Call this as the FINAL step after
+    propguru_calculate_price — pass through the price_floor_x/price_ceiling_y/
+    listing_price_z values it returned.
 
     Args:
         report_id: UUID of the evaluation report
         deal_code: Deal code for display (e.g. 'DEAL-001')
         property_summary: One-line property description (e.g. '3BHK, 1250 sqft, Whitefield')
-        recommended_price: Recommended acquisition price in INR
+        price_floor_x: Acquisition floor (X) in INR — from propguru_calculate_price
+        price_ceiling_y: Acquisition ceiling (Y) in INR — from propguru_calculate_price
+        listing_price_z: Preliminary resale listing estimate (Z) in INR — from propguru_calculate_price
         confidence: 'high', 'medium', or 'low'
         score_factor: Weighted score factor 0-1
         scored_count: Number of criteria scored by agent
         total_count: Total criteria (30)
         reasoning: Agent's explanation of the evaluation
     """
-    price_lakhs = round(recommended_price / 100_000, 2) if recommended_price else 0
-    price_premium = round(score_factor * 35, 1)
+    x_lakhs = round(price_floor_x / 100_000, 2) if price_floor_x else 0
+    y_lakhs = round(price_ceiling_y / 100_000, 2) if price_ceiling_y else 0
+    z_lakhs = round(listing_price_z / 100_000, 2) if listing_price_z else 0
     auto_scored = scored_count
     analyst_needed = total_count - scored_count
 
     display_data = [
         {"label": "Property", "value": property_summary},
-        {"label": "Score Factor", "value": f"{round(score_factor * 100, 1)}% ({confidence} confidence)"},
-        {"label": "Price Premium", "value": f"+{price_premium}%"},
-        {"label": "Recommended Price", "value": f"₹{price_lakhs} L (₹{round(recommended_price/10_000_000, 2)} Cr)"},
-        {"label": "Criteria Coverage", "value": f"{auto_scored}/{total_count} auto-scored" + (f", {analyst_needed} need review" if analyst_needed else "")},
+        {
+            "label": "Score Factor",
+            "value": f"{round(score_factor * 100, 1)}% ({confidence} confidence)",
+        },
+        {"label": "Acquisition Floor (X)", "value": f"₹{x_lakhs} L"},
+        {"label": "Acquisition Ceiling (Y)", "value": f"₹{y_lakhs} L"},
+        {"label": "Resale Listing Estimate (Z)", "value": f"₹{z_lakhs} L"},
+        {
+            "label": "Criteria Coverage",
+            "value": f"{auto_scored}/{total_count} auto-scored"
+            + (f", {analyst_needed} need review" if analyst_needed else ""),
+        },
     ]
 
     payload = {
         "agent_name": "propguru-evaluator",
         "title": f"Property Evaluation — {deal_code} ({property_summary})",
-        "summary": f"Recommended ₹{price_lakhs}L — confidence: {confidence} — {auto_scored}/{total_count} criteria scored",
-        "reasoning": reasoning or f"Evaluation completed for {deal_code}. Score factor: {round(score_factor * 100, 1)}%.",
+        "summary": f"Acquisition ₹{x_lakhs}L–₹{y_lakhs}L, resale est. ₹{z_lakhs}L — confidence: {confidence} — {auto_scored}/{total_count} criteria scored",
+        "reasoning": reasoning
+        or f"Evaluation completed for {deal_code}. Score factor: {round(score_factor * 100, 1)}%.",
         "confidence": confidence,
         "display_data": display_data,
         "tags": ["propguru", "evaluation", f"{confidence}_confidence"],
@@ -338,12 +398,16 @@ def propguru_propose_evaluation(
         data = resp.json()
 
         # Transition report to pending_review so the analyst UI shows the correct state
-        c.patch(f"/api/v1/propguru/evaluations/{report_id}/status",
-                json={"status": "pending_review"})
+        c.patch(
+            f"/api/v1/propguru/evaluations/{report_id}/status", json={"status": "pending_review"}
+        )
 
-        return json.dumps({
-            "success": True,
-            "action_id": data.get("id"),
-            "report_id": report_id,
-            "message": f"Evaluation for {deal_code} proposed for analyst review at /approvals",
-        }, indent=2)
+        return json.dumps(
+            {
+                "success": True,
+                "action_id": data.get("id"),
+                "report_id": report_id,
+                "message": f"Evaluation for {deal_code} proposed for analyst review at /approvals",
+            },
+            indent=2,
+        )

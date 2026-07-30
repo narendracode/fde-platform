@@ -25,7 +25,9 @@ from fde_agent.agent.propguru_verifier import (
 
 GOOD_REPORT = {
     "base_price": 5_000_000,
-    "recommended_price": 5_500_000,
+    "price_floor_x": 4_950_000,
+    "price_ceiling_y": 5_500_000,
+    "listing_price_z": 6_600_000,
     "price_premium_pct": 10.0,
     "score_factor": 0.68,
     "confidence": "medium",

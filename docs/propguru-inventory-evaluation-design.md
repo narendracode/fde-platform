@@ -201,30 +201,51 @@ To avoid order-dependent surprises (a −10% rule followed by a +10% rule not re
 
 ## 7. X / Y / Z pricing model
 
-### 7.1 Definitions (as given — flagged for confirmation, see 7.3)
+### 7.1 Definitions — ✅ confirmed with user 2026-07-30 (see former §7.3)
 
-- **X** — floor: the lowest acquisition price Propguru will accept; a bare-minimum, worst-case number.
-- **Y** — ceiling: the highest acquisition price Propguru is willing to pay; a deal is acceptable anywhere in `[X, Y]`.
-- **Z** — listing/initial price: `Y` plus a negotiation buffer, sized so that after the customer negotiates down, the settled price still lands in `[X, Y]`.
+- **X** — floor: the lowest acquisition price Propguru will accept; a bare-minimum, worst-case number. **Acquisition-side.**
+- **Y** — ceiling: the highest acquisition price Propguru is willing to pay; a deal is acceptable anywhere in `[X, Y]`. **Acquisition-side.**
+- **Z** — a **separate resale/listing price estimate** — the price Propguru would list the refurbished property at when reselling to an end buyer via the distribution CP. **Not part of the same negotiation as X/Y** — it is a different transaction (the resale leg, not the acquisition leg), not a negotiation buffer layered on top of Y. This resolves cleanly with `docs/propguru-prd.md` Appendix A2's pre-existing "Acquisition Price (X) / Selling Price (Y)" backlog item — this design's Z is the same concept as that item's "Y," just relabeled to avoid a naming collision with this design's own acquisition-side X/Y. Appendix A2 should be treated as superseded by this section, not separately implemented.
 
-### 7.2 Proposed formula (builds directly on the existing, proven `calculate_price` machinery — does not replace it)
+### 7.2 Formula (builds directly on the existing, proven `calculate_price` machinery — does not replace it) — ✅ Implemented 2026-07-30
 
 1. `base_price` — unchanged: `market_rate_per_sqft × carpet_area_sqft`, from `propguru_market_comps` (locality now sourced from the synced inventory's resolved locality, not a manually-entered property field).
 2. `score_factor` — unchanged formula, but now summed over the expanded criteria set (mandatory + scraped-backed + derived), each normalized exactly as today (`boolean`/`scale_1_5`/`proximity_km`).
 3. **`Y` (ceiling) = today's `recommended_price`**, i.e. `base_price × (1 + score_factor × MAX_PREMIUM_PCT)`, then adjusted by any BRE rules scoped to `price_y`. This is a direct rename/repurposing of the existing single output — no new formula risk here.
-4. **`X` (floor)** = `Y × (1 − FLOOR_MARGIN_PCT)` by default (a new configurable constant, analogous to `MAX_PREMIUM_PCT`), then adjusted by any BRE rules scoped to `price_x`. Using `Y` as the anchor (rather than deriving X independently from `base_price`) guarantees `X ≤ Y` by construction before BRE rules are applied; BRE rules on `price_x` must be validated to never push `X` above `Y`.
-5. **`Z` (listing price)** = `Y × (1 + NEGOTIATION_BUFFER_PCT)` by default, then adjusted by any BRE rules scoped to `price_z`. `NEGOTIATION_BUFFER_PCT` and `FLOOR_MARGIN_PCT` should be configurable (env var or Ops-editable, same tier as `MAX_PREMIUM_PCT`), not hardcoded.
-6. `confidence` — unchanged calculation, inputs expanded per §5.4.
+4. **`X` (floor)** = `Y × (1 − FLOOR_MARGIN_PCT)` by default (`FLOOR_MARGIN_PCT = 0.10`), then adjusted by any BRE rules scoped to `price_x`. Using `Y` as the anchor (rather than deriving X independently from `base_price`) guarantees `X ≤ Y` by construction before BRE rules are applied; BRE rules on `price_x` must be validated to never push `X` above `Y`.
+5. **`Z` (resale listing estimate)** = `Y × (1 + RESALE_MARGIN_PCT)` by default (`RESALE_MARGIN_PCT = 0.20`), then adjusted by any BRE rules scoped to `price_z`. Both constants live in `evaluation.py` next to `MAX_PREMIUM_PCT`, Ops-editable candidates for the Phase 6 BRE, not hardcoded forever — but hardcoded module constants for now, consistent with how `MAX_PREMIUM_PCT` already works.
+6. `confidence` — unchanged calculation, inputs expanded per §5.4 (not yet — §5.4's expansion needs Phase 7/9 data that doesn't exist yet).
 
-This means: `evaluation.py:calculate_price` becomes the **single place** where `X`, `Y`, `Z` are computed (extended, not duplicated), and it must remain the only place — the refine-preview partial in `pages.py` and the code grader must call into (or exactly mirror) this same logic, continuing the existing hard-stop discipline rather than adding a fourth silent copy.
+This means: `evaluation.py:calculate_price` is the **single place** where `X`, `Y`, `Z` are computed (extended, not duplicated) — the refine-preview partial in `pages.py` and the code grader read/mirror this same logic, continuing the existing hard-stop discipline rather than adding a fourth silent copy.
 
-### 7.3 Open question — confirm before implementation
+### 7.3 ~~Open question~~ — resolved, see §7.1
 
-The direction of Z is ambiguous from a pure buyer-negotiation standpoint: normally a buyer (Propguru, acquiring from a seller) would open *low* and let the price rise during negotiation, not open high and let it fall. The requirement as stated — "listing prices are little inflated... Z... so after negotiation values still fall in range X and Y" — reads as Z being the number **shown to the seller/CP as Propguru's opening position**, deliberately above the true ceiling `Y`, expecting the negotiated settlement to land in `[X, Y]`. Please confirm this is the intended mechanic (and who Z is actually shown to — the seller, the CP, or used only internally as a target-setting device) before the formula in §7.2 is locked in, since getting the direction wrong here directly misprices every deal.
+### 7.4 Schema changes to `propguru_evaluation_reports` — ✅ Implemented
 
-### 7.4 Schema changes to `propguru_evaluation_reports`
+`recommended_price` renamed to `price_ceiling_y` (real rename via `ALTER TABLE ... RENAME COLUMN`, not an aliased/duplicate column, per the original recommendation — this is still a POC with no external consumers of the old field name per FR-072). Added `price_floor_x`, `listing_price_z`. `final_price` unchanged — still means "the analyst-approved final acquisition price," defaults to `price_ceiling_y` on approval unless overridden.
 
-Add `price_floor_x`, `price_ceiling_y`, `listing_price_z` (`recommended_price`/`final_price` either renamed with a migration-backed rename or kept alongside as deprecated aliases during a transition period — recommend a real rename given this is still a POC with no external consumers of the current field names per FR-072, rather than carrying two names forward).
+**What was actually built** (this phase touched more files than §7.2/§7.4 alone suggest — it's a cross-cutting rename, not just a schema change):
+- `alembic/versions/025_propguru_xyz_pricing.py` (new) — the rename + 2 new columns.
+- `src/fde_agent/db/models.py` — `PropguruEvaluationReport.recommended_price` → `price_floor_x` / `price_ceiling_y` / `listing_price_z`.
+- `src/fde_agent/api/routes/propguru/evaluation.py` — `calculate_price` rewritten to compute all three; `_report_out` and the scores-by-category endpoint both updated; `approve_evaluation`'s `final_price` default now reads `price_ceiling_y`. New constants `FLOOR_MARGIN_PCT`/`RESALE_MARGIN_PCT` added next to `MAX_PREMIUM_PCT`.
+- `src/fde_agent/api/routes/propguru/pages.py` + `templates/propguru/_refine_preview_propguru-evaluation.html` — refine-preview partial now shows X/Y/Z together instead of one price.
+- `src/fde_agent/agent/propguru_verifier.py` — `_check_price_sanity` rewritten as an ordering check (`X ≤ price_ceiling_y within ±50% of base_price ≤` sanity, `Z ≥ Y`), not just a single-value band check. Model-grader prompt updated to show all three prices instead of one.
+- `src/fde_agent/agent/tools/propguru/evaluation.py` — `propguru_calculate_price` tool returns X/Y/Z; `propguru_propose_evaluation` tool's signature changed from a single `recommended_price: float` param to `price_floor_x`/`price_ceiling_y`/`listing_price_z` — **this is a real LLM-facing contract change**, not just internal plumbing, since the evaluator agent calls this tool directly.
+- `src/fde_agent/agent/tools/propguru/refiner.py` — `propguru_get_report_scores` tool output updated to match.
+- `agents/configs/propguru-evaluator.yaml`, `propguru-evaluation-supervisor.yaml`, `propguru-evaluation-refiner.yaml` — system prompts updated to reference the new tool parameter names and to explicitly warn the LLM that "Z is a separate resale estimate, never describe it as a discount/premium on the seller's price" — added specifically because the old vs. new Z semantics are easy to conflate and the model has no other way to know the distinction.
+- `templates/propguru/evaluation.html` — the old single-number `price-display` hero replaced with a three-item `xyz-display` (Floor / Ceiling·Acquisition / Listing Est.·Resale) plus a one-line caption clarifying Z is a separate transaction, per §12.3.
+- `tests/test_propguru_verifier.py` — `_make_report` fixture and all call sites renamed; 3 new tests added for the X≤Y and Z≥Y ordering checks. `tests/test_propguru_model_grader.py` fixture updated.
+- `docs/propguru-system-design.md` (the flagship, always-loaded reference doc) — schema table, formula block, and price-sanity check description all updated to match; the other historical docs (`propguru-pre-evaluate-refactor.md`, `bre-design.md`, `propguru-verification-loop.md`, `stores-memory-architecture.md`) were deliberately left as point-in-time artifacts, not updated.
+- `CLAUDE.md` hard stop #3 — noted that `calculate_price` is now the single source for all three prices, and that `recommended_price` no longer exists.
+
+**Implementation findings not obvious from the design alone:**
+- **This was a genuinely cross-cutting rename, not a contained schema change** — `grep -rl recommended_price` initially hit 14 non-doc files. The design doc's own §7.2/§7.4 undersold the blast radius (it reads like "extend calculate_price and the two mirrors"); in practice the rename reached into LangChain tool signatures the LLM calls directly, three agent YAML prompts, and two test fixture files.
+- **The tool signature change for `propguru_propose_evaluation` is a real LLM-facing contract change, not internal refactoring** — renaming a `@tool`-decorated function's parameters changes what the agent must pass at runtime. This required updating `propguru-evaluator.yaml`'s prompt in lockstep, in a way that a pure Python rename never would have required. Verified the new tool schema is correct by importing the tools directly and inspecting `.args` (LangChain auto-generates the schema from the function signature) rather than assuming the rename was cosmetic.
+- **A pre-existing hardcoded-constant smell was found and left alone, deliberately** — `propguru_propose_evaluation` used to re-derive `price_premium = score_factor * 35` locally (a second, hardcoded copy of `MAX_PREMIUM_PCT`'s `35`, independent of the real constant in `evaluation.py`). Removed this derived "Price Premium" display row entirely rather than perpetuating a duplicate constant, since the new X/Y/Z display rows already convey the key numbers — simpler than fixing the duplication by threading `price_premium_pct` through as a new parameter for a display row that's now redundant.
+- **§7.1's resolution directly reconciles a previously-flagged inconsistency**: this design's Z is the same concept as `docs/propguru-prd.md` Appendix A2's "Selling Price (Y)" backlog item, just relabeled. Appendix A2 should now be considered superseded by this section rather than a separate future backlog item — worth a follow-up edit to the PRD itself if/when someone reviews it, not done here since it's a different document with its own review process.
+- **Verified no regressions**: `uv run pytest -q` — 85/86 pass (same single pre-existing unrelated failure as every prior phase), including 3 new ordering-check tests. Re-verified `app.openapi()` still resolves all 149 routes after the rename.
+- **Repeated the now-expected formatter import-drop hazard** while editing `evaluation.py`'s constants block and imports — caught immediately since the constants were added with a comment block (not a bare import line), so this phase didn't actually hit the bug; noted here only because it was checked for, not because it recurred.
+- **Not yet done** (deliberately out of scope for this phase): no BRE hooks on `price_x`/`price_y`/`price_z` (that's Phase 6, and per §9.7 needs the two-BRE-designs reconciliation first); confidence calculation still uses the old coverage/score_factor inputs only, not the expanded inputs §5.4 describes (those need Phase 7/9 data that doesn't exist yet); no live end-to-end test against a running Postgres (same limitation as every prior phase — verified via unit tests and static wiring checks only).
 
 ---
 
@@ -415,12 +436,14 @@ Convert the already-shipped `propguru-vastu-scorer` from a supervisor worker to 
 
 *— end of the foundational "Track A" chain. Phases 5–7 below are independent of each other and of Track A, except where noted, and can be sequenced in any order relative to Phases 1–4.*
 
-### Phase 5 — X / Y / Z pricing model — Track B, parallelizable with Phases 1–4
+### Phase 5 — X / Y / Z pricing model — Track B, parallelizable with Phases 1–4 — ✅ Implemented 2026-07-30
 
-- **Blocked on**: resolving §7.3 (confirm the actual negotiation mechanics/audience for Z) before formula sign-off — this should be the first thing settled once this phase starts, not discovered mid-build.
+- **Blocked on**: resolving §7.3 (confirm the actual negotiation mechanics/audience for Z) before formula sign-off — this should be the first thing settled once this phase starts, not discovered mid-build. **Resolved via AskUserQuestion before any code was written** — Z is a separate resale/listing estimate, not an acquisition-side negotiation buffer (§7.1).
 - **Ships**: `calculate_price` extended to emit `price_floor_x` / `price_ceiling_y` / `listing_price_z`; refine-preview partial (`pages.py`) and code-grader price-sanity check updated to match (single source of truth preserved, §7.2); `propguru_evaluation_reports` schema migration.
 - **Depends on**: nothing from Track A — testable entirely against today's existing deals/criteria, no inventory data required.
 - **Test**: run evaluation on an existing seeded deal, confirm `X ≤ Y ≤ Z` and the refine canvas / code grader agree on the same three numbers.
+
+Full implementation write-up (what was actually built, findings, deviations) lives in §7.4 rather than duplicated here, since this phase's real content **is** the §7 pricing-model change — §11's job for this phase is just to record that it's done and point at §7.
 
 ### Phase 6 — Business Rule Engine (BRE) — Track B, follows Phase 5
 

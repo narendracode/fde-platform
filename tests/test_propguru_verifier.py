@@ -65,13 +65,17 @@ def _make_groups(criteria: list[dict], score_override: dict | None = None) -> di
 
 def _make_report(
     base_price: float = 1_000_000,
-    recommended_price: float = 1_100_000,
+    price_ceiling_y: float = 1_100_000,
+    price_floor_x: float | None = None,
+    listing_price_z: float | None = None,
     confidence: str = "medium",
     score_factor: float = 0.55,
 ) -> dict:
     return {
         "base_price": base_price,
-        "recommended_price": recommended_price,
+        "price_floor_x": price_floor_x,
+        "price_ceiling_y": price_ceiling_y,
+        "listing_price_z": listing_price_z,
         "confidence": confidence,
         "score_factor": score_factor,
     }
@@ -145,27 +149,50 @@ class TestCheckBooleanValidity:
 
 class TestCheckPriceSanity:
     def test_within_range_passes(self):
-        report = _make_report(base_price=1_000_000, recommended_price=1_200_000)
+        report = _make_report(base_price=1_000_000, price_ceiling_y=1_200_000)
         assert _check_price_sanity(report) is None
 
     def test_50pct_above_fails(self):
-        report = _make_report(base_price=1_000_000, recommended_price=1_600_000)
+        report = _make_report(base_price=1_000_000, price_ceiling_y=1_600_000)
         result = _check_price_sanity(report)
         assert result is not None
         assert "above" in result
 
     def test_50pct_below_fails(self):
-        report = _make_report(base_price=1_000_000, recommended_price=400_000)
+        report = _make_report(base_price=1_000_000, price_ceiling_y=400_000)
         result = _check_price_sanity(report)
         assert result is not None
         assert "below" in result
 
     def test_missing_prices_passes(self):
-        report = {"base_price": None, "recommended_price": None}
+        report = {"base_price": None, "price_ceiling_y": None}
         assert _check_price_sanity(report) is None
 
     def test_zero_base_price_skipped(self):
-        report = {"base_price": 0, "recommended_price": 1_000_000}
+        report = {"base_price": 0, "price_ceiling_y": 1_000_000}
+        assert _check_price_sanity(report) is None
+
+    def test_floor_above_ceiling_fails(self):
+        report = _make_report(base_price=1_000_000, price_ceiling_y=1_100_000, price_floor_x=1_200_000)
+        result = _check_price_sanity(report)
+        assert result is not None
+        assert "exceeds" in result
+
+    def test_listing_below_ceiling_fails(self):
+        report = _make_report(
+            base_price=1_000_000, price_ceiling_y=1_100_000, listing_price_z=1_000_000
+        )
+        result = _check_price_sanity(report)
+        assert result is not None
+        assert "below price_ceiling_y" in result
+
+    def test_valid_xyz_ordering_passes(self):
+        report = _make_report(
+            base_price=1_000_000,
+            price_ceiling_y=1_100_000,
+            price_floor_x=1_000_000,
+            listing_price_z=1_300_000,
+        )
         assert _check_price_sanity(report) is None
 
 
@@ -261,7 +288,7 @@ class TestExtractIds:
 FAKE_CRITERIA = _make_criteria(30)
 FAKE_GROUPS_FULL = _make_groups(FAKE_CRITERIA)
 FAKE_REPORT_GOOD = _make_report(
-    base_price=1_000_000, recommended_price=1_200_000,
+    base_price=1_000_000, price_ceiling_y=1_200_000,
     confidence="medium", score_factor=0.55
 )
 
@@ -296,7 +323,7 @@ class TestRunCodeGrader:
 
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
     def test_price_anomaly_fails(self, mock_fetch):
-        report = _make_report(base_price=1_000_000, recommended_price=2_000_000)
+        report = _make_report(base_price=1_000_000, price_ceiling_y=2_000_000)
         mock_fetch.return_value = (report, FAKE_GROUPS_FULL, FAKE_CRITERIA)
         result = run_propguru_code_grader("any", "http://localhost:8000", "key")
         assert not result.passed
@@ -320,7 +347,7 @@ class TestRunCodeGrader:
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
     def test_multiple_issues_all_flagged(self, mock_fetch):
         bad_report = _make_report(
-            base_price=1_000_000, recommended_price=2_500_000,
+            base_price=1_000_000, price_ceiling_y=2_500_000,
             confidence="high", score_factor=0.2
         )
         groups = _make_groups(FAKE_CRITERIA)

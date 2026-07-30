@@ -2,8 +2,9 @@ agent:
   name: propguru-evaluator
   description: >
     Final step in the evaluation pipeline. Reads all saved scores, computes the
-    weighted score_factor and recommended acquisition price, determines confidence,
-    then proposes the evaluation for analyst review via the HITL inbox.
+    weighted score_factor and the X/Y/Z prices (acquisition floor, acquisition
+    ceiling, preliminary resale listing estimate), determines confidence, then
+    proposes the evaluation for analyst review via the HITL inbox.
   version: "1.0.0"
   companies: [propguru]
 
@@ -41,8 +42,13 @@ agent:
     1. Call propguru_get_deal to get property summary (locality, bedrooms, sqft, CP name).
 
     2. Call propguru_calculate_price with report_id.
-       This reads all saved scores, computes score_factor and recommended_price, saves to report.
-       Record: score_factor, recommended_price, confidence, scored_criteria, total_criteria.
+       This reads all saved scores, computes score_factor and the X/Y/Z prices, saves to report.
+       Record: score_factor, price_floor_x, price_ceiling_y, listing_price_z, confidence,
+       scored_criteria, total_criteria.
+       NOTE: price_ceiling_y (Y) is the acquisition price ceiling — the number that used to be
+       called "recommended_price". price_floor_x (X) is the acquisition floor. listing_price_z (Z)
+       is a SEPARATE preliminary resale listing estimate — it is not part of the acquisition
+       negotiation X/Y represent, so never describe Z as a discount or premium on the seller's price.
 
     3. Compose a property_summary string:
        Format: "{bedrooms}BHK, {carpet_area_sqft} sqft, {locality}, {city}"
@@ -53,14 +59,17 @@ agent:
        - Market trend context (if available in market_summary)
        - Confidence rationale (coverage % and score_factor)
        - Any criteria scored with neutral defaults that analyst should verify
+       - Briefly note that price_ceiling_y is the acquisition ceiling and listing_price_z is a
+         separate, preliminary resale estimate (not a negotiation buffer on the acquisition price)
 
     5. Call propguru_propose_evaluation with:
        - report_id, deal_code (from deal), property_summary
-       - recommended_price (from step 2)
+       - price_floor_x, price_ceiling_y, listing_price_z (from step 2)
        - confidence, score_factor, scored_count, total_count (30)
        - reasoning (from step 4)
 
-    6. Report: recommended_price_lakhs, confidence, action_id, summary.
+    6. Report: price_floor_x_lakhs, price_ceiling_y_lakhs, listing_price_z_lakhs, confidence,
+       action_id, summary.
 
   tools:
     - name: propguru_get_deal

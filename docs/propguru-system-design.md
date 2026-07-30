@@ -409,7 +409,9 @@ market_rate_per_sqft    FLOAT NULLABLE
 base_price              FLOAT NULLABLE
 score_factor            FLOAT NULLABLE          -- weighted normalized score [0,1]
 price_premium_pct       FLOAT NULLABLE          -- score_factor × 35%
-recommended_price       FLOAT NULLABLE
+price_floor_x           FLOAT NULLABLE          -- acquisition floor — see docs/propguru-inventory-evaluation-design.md §7
+price_ceiling_y         FLOAT NULLABLE          -- acquisition ceiling (renamed from recommended_price, same formula)
+listing_price_z         FLOAT NULLABLE          -- preliminary resale listing estimate — a separate transaction, not an acquisition negotiation buffer
 final_price             FLOAT NULLABLE          -- may differ after analyst override
 confidence              VARCHAR(20) NULLABLE    -- high | medium | low
 agent_reasoning         TEXT NULLABLE
@@ -519,12 +521,18 @@ def normalize(score, scoring_type):
 
 score_factor      = Σ(weight × normalize(score)) / Σ(weight)
 price_premium_pct = score_factor × 0.35
-recommended_price = base_price × (1 + price_premium_pct)
+price_ceiling_y   = base_price × (1 + price_premium_pct)      # Y — acquisition ceiling (was recommended_price)
+price_floor_x     = price_ceiling_y × (1 - 0.10)               # X — acquisition floor, anchored to Y
+listing_price_z   = price_ceiling_y × (1 + 0.20)               # Z — preliminary RESALE listing estimate,
+                                                                #     a separate transaction, not a
+                                                                #     negotiation buffer on X/Y
 
 confidence = "high"   if scored_count ≥ 27 and score_factor ≥ 0.60
            = "medium" if scored_count ≥ 21
            = "low"    otherwise
 ```
+
+See `docs/propguru-inventory-evaluation-design.md` §7 / §11 Phase 5 for the full X/Y/Z design rationale, including why Z is deliberately a separate resale estimate rather than an acquisition-side negotiation buffer.
 
 This normalization formula must be identical in three places: `evaluation.py:calculate_price`, `pages.py` refine preview partial, and any future reporting logic.
 
@@ -543,7 +551,7 @@ Five sequential checks:
 |---|---|---|
 | Coverage | ≥ 28 of 30 criteria scored | `COVERAGE` |
 | Boolean validity | All boolean scores exactly 0.0 or 1.0 | `BOOLEAN_INVALID` |
-| Price sanity | `recommended_price` within ±50% of `base_price` | `PRICE_SANITY` |
+| Price sanity | X ≤ Y ≤ Z ordering, plus `price_ceiling_y` within ±50% of `base_price` | `PRICE_SANITY` |
 | Confidence calibration | `high` requires ≥27 scored AND score_factor ≥ 0.60 | `CONFIDENCE_MISMATCH` |
 | Category zero-out | Every category must have ≥1 non-zero score | `CATEGORY_ZERO` |
 

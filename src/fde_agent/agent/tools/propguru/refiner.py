@@ -1,4 +1,5 @@
 """Propguru evaluation refinement tools — read and update individual scores."""
+
 from __future__ import annotations
 
 import json
@@ -36,26 +37,33 @@ def propguru_get_report_scores(report_id: str) -> str:
         for cat, items in groups.items():
             for s in items:
                 crit = s.get("criterion") or {}
-                all_scores.append({
-                    "score_id": s["id"],
-                    "criterion_code": crit.get("criterion_code", "?"),
-                    "name": crit.get("name", "?"),
-                    "category": crit.get("category", cat),
-                    "weight": crit.get("weight", 0),
-                    "scoring_type": crit.get("scoring_type", ""),
-                    "current_score": s["score"],
-                    "raw_value": s.get("raw_value", ""),
-                    "source": s.get("source", "agent"),
-                    "notes": s.get("notes", ""),
-                })
+                all_scores.append(
+                    {
+                        "score_id": s["id"],
+                        "criterion_code": crit.get("criterion_code", "?"),
+                        "name": crit.get("name", "?"),
+                        "category": crit.get("category", cat),
+                        "weight": crit.get("weight", 0),
+                        "scoring_type": crit.get("scoring_type", ""),
+                        "current_score": s["score"],
+                        "raw_value": s.get("raw_value", ""),
+                        "source": s.get("source", "agent"),
+                        "notes": s.get("notes", ""),
+                    }
+                )
         all_scores.sort(key=lambda x: x["criterion_code"])
-        return json.dumps({
-            "report_id": report_id,
-            "total_scored": data.get("total_scored", 0),
-            "score_factor": data.get("score_factor"),
-            "recommended_price": data.get("recommended_price"),
-            "scores": all_scores,
-        }, indent=2)
+        return json.dumps(
+            {
+                "report_id": report_id,
+                "total_scored": data.get("total_scored", 0),
+                "score_factor": data.get("score_factor"),
+                "price_floor_x": data.get("price_floor_x"),
+                "price_ceiling_y": data.get("price_ceiling_y"),
+                "listing_price_z": data.get("listing_price_z"),
+                "scores": all_scores,
+            },
+            indent=2,
+        )
 
 
 @tool
@@ -70,7 +78,7 @@ def propguru_update_score(
 
     Use this when the analyst has provided a correction or you have better data.
     Source is automatically set to 'analyst' to indicate a human override.
-    Call propguru_calculate_price after all updates to recompute the recommended price.
+    Call propguru_calculate_price after all updates to recompute X/Y/Z prices.
 
     Args:
         report_id: UUID of the evaluation report
@@ -93,10 +101,13 @@ def propguru_update_score(
         if resp.status_code != 200:
             return json.dumps({"error": f"Failed to update score: {resp.text}"})
         data = resp.json()
-        return json.dumps({
-            "updated": True,
-            "score_id": score_id,
-            "new_score": data.get("score"),
-            "source": data.get("source"),
-            "notes": data.get("notes"),
-        }, indent=2)
+        return json.dumps(
+            {
+                "updated": True,
+                "score_id": score_id,
+                "new_score": data.get("score"),
+                "source": data.get("source"),
+                "notes": data.get("notes"),
+            },
+            indent=2,
+        )

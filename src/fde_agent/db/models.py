@@ -701,7 +701,14 @@ class PropguruEvaluationReport(Base):
     base_price: Mapped[float | None] = mapped_column(Float)
     score_factor: Mapped[float | None] = mapped_column(Float)
     price_premium_pct: Mapped[float | None] = mapped_column(Float)
-    recommended_price: Mapped[float | None] = mapped_column(Float)
+    # X/Y/Z pricing model (Phase 5, design doc §7) — price_ceiling_y is a direct
+    # rename of the old single recommended_price (acquisition ceiling, unchanged
+    # formula); price_floor_x is the acquisition floor; listing_price_z is a
+    # preliminary RESALE listing estimate — a separate transaction from the
+    # acquisition X/Y range, not a negotiation buffer on it (confirmed with user).
+    price_floor_x: Mapped[float | None] = mapped_column(Float)
+    price_ceiling_y: Mapped[float | None] = mapped_column(Float)
+    listing_price_z: Mapped[float | None] = mapped_column(Float)
     final_price: Mapped[float | None] = mapped_column(Float)
     confidence: Mapped[str | None] = mapped_column(String(20))
     agent_reasoning: Mapped[str | None] = mapped_column(Text)

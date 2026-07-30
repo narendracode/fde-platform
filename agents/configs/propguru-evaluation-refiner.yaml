@@ -2,7 +2,8 @@ agent:
   name: propguru-evaluation-refiner
   description: >
     Re-scores specific evaluation criteria based on analyst instructions or
-    site-visit data, then recalculates the recommended acquisition price.
+    site-visit data, then recalculates the X/Y/Z prices (acquisition floor,
+    acquisition ceiling, preliminary resale listing estimate).
     Used by the refinement canvas when the analyst overrides or corrects AI scores.
   version: "1.0.0"
   companies: [propguru]
@@ -53,10 +54,12 @@ agent:
        - Set source to "analyst" for direct overrides, or "agent" for AI-inferred updates
 
     4. After ALL updates are done, call propguru_calculate_price to recompute
-       score_factor, recommended_price, and confidence from the updated scores.
+       score_factor, price_floor_x, price_ceiling_y, listing_price_z, and confidence
+       from the updated scores. Remember: listing_price_z is a separate resale
+       estimate, not a negotiation buffer on the acquisition price_ceiling_y.
 
     5. Report: summarise which criteria were changed, old vs new scores, and
-       the updated recommended price with the delta from the original.
+       the updated X/Y/Z prices with the delta from the original.
        If any part of the request cannot be fulfilled (e.g. base price changes
        require re-running the market analyst), clearly say so.
 

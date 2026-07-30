@@ -21,8 +21,9 @@ agent:
     - agent: propguru-evaluator
       description: >
         Reads all saved scores, calls propguru_calculate_price to compute
-        score_factor and recommended_price, determines confidence, and
-        proposes the evaluation for analyst review via HITL. Call LAST.
+        score_factor and the X/Y/Z prices (acquisition floor/ceiling, resale
+        listing estimate), determines confidence, and proposes the evaluation
+        for analyst review via HITL. Call LAST.
 
   routing:
     max_rounds: 10
