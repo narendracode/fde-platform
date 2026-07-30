@@ -30,7 +30,10 @@ make up          # Build + start all services (api, worker, postgres, redis, mys
 make migrate     # Run Alembic migrations
 make seed        # Seed agent configs into DB (also runs automatically on every `make up`)
 
-# Propguru: reset + reseed evaluation data (wipes reports + scores, keeps HITL history)
+# Propguru: reset + reseed evaluation data (wipes reports + scores, keeps HITL history).
+# Since Phase 4 (design doc §11), seed syncs MySQL inventories and promotes a
+# ~12-property sample into deals — leaves propguru_inventory.* untouched by
+# default; pass ?resync=true to reset to also wipe and re-pull the mirror.
 curl -s -X POST http://localhost:8000/api/v1/propguru/simulation/reset \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 curl -s -X POST http://localhost:8000/api/v1/propguru/simulation/seed \
@@ -114,4 +117,6 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 - **Two separate "BRE" designs now exist in this repo** — `docs/bre-design.md` (generic company-scoped parameter/lookup store, status "Design review", not yet implemented) and `docs/propguru-inventory-evaluation-design.md` §6 (Propguru-specific conditional X/Y/Z price adjustments, Phase 6, not yet implemented). They solve different problems but overlap in name. Reconcile before building either — see the inventory design doc §9.7.
 - **`propguru-data-collector.yaml` is intentionally left alone, do not delete or repurpose it without checking `docs/bre-design.md` first** — that doc already earmarks it for a future `lookup_bre` integration. The inventory-evaluation design doc originally suggested repurposing it for Phase 3 deal intake; that was reversed once this conflict was found (see design doc §5.1).
 - **Inventory sync recomputes duplicate/canonical status for ALL synced rows on every sync, not just the ones just pulled** — a duplicate submission for a unit can arrive in a later sync than its sibling, so `POST /inventory/sync` re-derives `is_canonical` across the whole `propguru_inventory.reference` table each time (see docs/propguru-inventory-evaluation-design.md §11 Phase 2). Cheap at ~700 rows; revisit if the mirror grows large.
+- **`/simulation/seed` now depends on MySQL being reachable, but fails open** — it syncs `propguru_inventory.reference` and promotes a sample of canonical inventories into deals (design doc §11 Phase 4). If MySQL/`fde_reader` isn't ready yet, seeding still succeeds for channel partners/criteria but reports `properties: 0` with a `warning` field explaining what to do — check the seed response, not just its HTTP status, if deals seem to be missing after `make up`.
+- **Demo scenarios (`s1-normal`/`s2-luxury`/`s3-missing-data`) no longer create a second deal** — they pick and highlight one of the already-seeded inventory-sourced deals by relative price/age instead (one inventory is always exactly one deal, design doc §3.4). `PROP-001`/`DEAL-S1`-style hardcoded codes from before Phase 4 no longer exist.
 - **MySQL read-only user (`fde_reader`) only gets created on a fresh `mysql_data` volume** — `mysql-readonly-user.sql` runs via `docker-entrypoint-initdb.d`, which MySQL only executes on first container init. If you already had the `mysql` container running before this user existed, either `docker compose down -v` and re-run `make up` (re-imports `crm.sql` from scratch — fine, it's read-only reference data) or run the two `CREATE USER`/`GRANT` statements from that file manually via `docker compose exec mysql mysql -uroot -p...`. Without it, `MYSQL_URL` in `api`/`worker` will fail to authenticate.
