@@ -71,6 +71,13 @@ curl -s -X POST http://localhost:8000/api/v1/propguru/inventory/sync \
   | python3 -m json.tool
 curl -s http://localhost:8000/api/v1/propguru/inventory \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
+# Propguru inventory -> deal intake (Phase 3): promote a canonical inventory into a
+# propguru_deals + propguru_properties row. Idempotent. 422s if the inventory isn't
+# the canonical submission for its unit. Also available as "+ Create Deal" on the
+# /propguru/inventory page.
+curl -s -X POST "http://localhost:8000/api/v1/propguru/inventory/{inventory_id}/create-deal" \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 ```
 
 Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
@@ -89,6 +96,7 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 
 @docs/propguru-prd.md
 @docs/propguru-system-design.md
+@docs/propguru-inventory-evaluation-design.md
 
 # Hard stops
 
@@ -103,5 +111,7 @@ Run Python/tests inside container: `uv run python ...` / `uv run pytest ...`
 - **OpenAI structured output** — requires `method="function_calling"` in `with_structured_output()`; the default JSON mode fails for complex nested schemas.
 - **Deal stuck in `evaluation_pending`** — if a Celery task crashes mid-run, the deal stage is not rolled back automatically. Reset via `/simulation/reset` + `/simulation/seed` or manually patch the deal stage.
 - **Vastu (CRIT-031) is scored on demand, not automatically** — `propguru-vastu-scorer` was pulled out of the evaluation supervisor's worker list (see docs/propguru-inventory-evaluation-design.md §11 Phase 0) to save tokens, since Vastu compliance doesn't change between evaluation attempts. Click "Score Vastu Compliance" on the evaluation page before running "Evaluate" if you want it included; if skipped, the report still passes verification with 30/31 criteria (the code grader's coverage threshold already tolerates one missing criterion).
+- **Two separate "BRE" designs now exist in this repo** — `docs/bre-design.md` (generic company-scoped parameter/lookup store, status "Design review", not yet implemented) and `docs/propguru-inventory-evaluation-design.md` §6 (Propguru-specific conditional X/Y/Z price adjustments, Phase 6, not yet implemented). They solve different problems but overlap in name. Reconcile before building either — see the inventory design doc §9.7.
+- **`propguru-data-collector.yaml` is intentionally left alone, do not delete or repurpose it without checking `docs/bre-design.md` first** — that doc already earmarks it for a future `lookup_bre` integration. The inventory-evaluation design doc originally suggested repurposing it for Phase 3 deal intake; that was reversed once this conflict was found (see design doc §5.1).
 - **Inventory sync recomputes duplicate/canonical status for ALL synced rows on every sync, not just the ones just pulled** — a duplicate submission for a unit can arrive in a later sync than its sibling, so `POST /inventory/sync` re-derives `is_canonical` across the whole `propguru_inventory.reference` table each time (see docs/propguru-inventory-evaluation-design.md §11 Phase 2). Cheap at ~700 rows; revisit if the mirror grows large.
 - **MySQL read-only user (`fde_reader`) only gets created on a fresh `mysql_data` volume** — `mysql-readonly-user.sql` runs via `docker-entrypoint-initdb.d`, which MySQL only executes on first container init. If you already had the `mysql` container running before this user existed, either `docker compose down -v` and re-run `make up` (re-imports `crm.sql` from scratch — fine, it's read-only reference data) or run the two `CREATE USER`/`GRANT` statements from that file manually via `docker compose exec mysql mysql -uroot -p...`. Without it, `MYSQL_URL` in `api`/`worker` will fail to authenticate.

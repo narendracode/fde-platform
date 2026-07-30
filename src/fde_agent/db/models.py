@@ -658,6 +658,9 @@ class PropguruProperty(Base):
     facing: Mapped[str | None] = mapped_column(String(20))
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
+    # Soft reference to propguru_inventory.reference.inventory_id (Phase 3, design
+    # doc §3.4) — deliberately no FK constraint; see migration 024 for rationale.
+    source_inventory_id: Mapped[str | None] = mapped_column(String(50), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

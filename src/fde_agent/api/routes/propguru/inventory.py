@@ -13,14 +13,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
-from fde_agent.db.models import PropguruInventoryReference, PropguruInventorySyncRun
+from fde_agent.db.models import (
+    PropguruDeal,
+    PropguruInventoryReference,
+    PropguruInventorySyncRun,
+    PropguruProperty,
+)
 from fde_agent.db.mysql_session import get_mysql_session
 from fde_agent.db.session import get_session
 
@@ -297,6 +302,115 @@ async def sync_inventory(
     return _sync_run_out(run)
 
 
+# ── Inventory -> deal/property intake (Phase 3, design doc §11) ────────────────
+# Deterministic field mapping, not an LLM agent — no judgment is required to
+# copy known inventory fields onto the domain schema, consistent with the
+# platform's existing trend of replacing agent workers with plain code wherever
+# the task is fully structured (see pre_evaluate). Deliberately does NOT create
+# an evaluation report here — that still happens lazily via the existing
+# pre-evaluate endpoint when an analyst clicks "Evaluate", exactly as for any
+# other deal; creating one at intake time would be premature.
+
+
+def _property_code_for(inventory_id: str) -> str:
+    return f"PROP-{inventory_id}"
+
+
+def _deal_code_for(inventory_id: str) -> str:
+    return f"DEAL-{inventory_id}"
+
+
+def _address_line1_for(ref: PropguruInventoryReference) -> str:
+    parts = [p for p in (ref.flat_number, ref.society_name) if p]
+    return ", ".join(parts) if parts else (ref.inventory_name or ref.inventory_id)
+
+
+@router.post("/{inventory_id}/create-deal")
+async def create_deal_from_inventory(
+    inventory_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Promote a canonical inventory record into a propguru_properties +
+    propguru_deals row. Idempotent — calling again for the same inventory_id
+    returns the existing property/deal instead of creating duplicates. Only
+    the canonical submission for a unit (§3.5) may be promoted."""
+    ref = (
+        await session.execute(
+            select(PropguruInventoryReference).where(
+                PropguruInventoryReference.inventory_id == inventory_id
+            )
+        )
+    ).scalar_one_or_none()
+    if not ref:
+        raise HTTPException(
+            status_code=404, detail=f"Inventory '{inventory_id}' not found in the synced mirror"
+        )
+
+    if not ref.is_canonical:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Inventory '{inventory_id}' is not the canonical submission for its unit — "
+                f"only the canonical row can be promoted to a deal. "
+                f"Canonical: {ref.canonical_inventory_id or 'none (see canonical_selection_reason)'}."
+            ),
+        )
+
+    existing_property = (
+        await session.execute(
+            select(PropguruProperty).where(PropguruProperty.source_inventory_id == inventory_id)
+        )
+    ).scalar_one_or_none()
+    if existing_property:
+        existing_deal = (
+            await session.execute(
+                select(PropguruDeal).where(PropguruDeal.property_id == existing_property.id)
+            )
+        ).scalar_one_or_none()
+        return {
+            "already_existed": True,
+            "property_id": str(existing_property.id),
+            "deal_id": str(existing_deal.id) if existing_deal else None,
+            "deal_code": existing_deal.deal_code if existing_deal else None,
+        }
+
+    prop = PropguruProperty(
+        property_code=_property_code_for(inventory_id),
+        address_line1=_address_line1_for(ref),
+        city=ref.city_name,
+        locality=ref.locality_name,
+        # inventories are unit/flat records — no independent_house signal exists
+        # in the mandatory field set yet, so "apartment" is the safe default.
+        property_type="apartment",
+        floor_number=ref.floor_number,
+        total_floors=ref.total_floor,
+        building_age_years=ref.society_age_years,
+        source_inventory_id=inventory_id,
+    )
+    session.add(prop)
+    await session.flush()
+
+    deal = PropguruDeal(
+        deal_code=_deal_code_for(inventory_id),
+        property_id=prop.id,
+        stage="lead",
+        lead_source="propguru_inventory_sync",
+        notes=f"Auto-created from canonical inventory {inventory_id} ({ref.inventory_name or 'unnamed'}).",
+    )
+    session.add(deal)
+    await session.commit()
+    await session.refresh(prop)
+    await session.refresh(deal)
+
+    return {
+        "already_existed": False,
+        "property_id": str(prop.id),
+        "deal_id": str(deal.id),
+        "deal_code": deal.deal_code,
+    }
+
+
 @router.get("")
 async def list_inventory(
     session: AsyncSession = Depends(get_session),
@@ -305,7 +419,33 @@ async def list_inventory(
     result = await session.execute(
         select(PropguruInventoryReference).order_by(PropguruInventoryReference.synced_at.desc())
     )
-    return [_reference_out(r) for r in result.scalars().all()]
+    refs = result.scalars().all()
+
+    # Look up already-created deals so the UI can offer "View Deal" instead of
+    # "Create Deal" (Phase 3) — avoids accidentally promoting the same
+    # inventory into a second deal.
+    prop_result = await session.execute(
+        select(PropguruProperty).where(PropguruProperty.source_inventory_id.isnot(None))
+    )
+    props_by_inventory_id = {p.source_inventory_id: p for p in prop_result.scalars().all()}
+    deals_by_property_id: dict[Any, PropguruDeal] = {}
+    if props_by_inventory_id:
+        deal_result = await session.execute(
+            select(PropguruDeal).where(
+                PropguruDeal.property_id.in_([p.id for p in props_by_inventory_id.values()])
+            )
+        )
+        deals_by_property_id = {d.property_id: d for d in deal_result.scalars().all()}
+
+    out = []
+    for r in refs:
+        item = _reference_out(r)
+        prop = props_by_inventory_id.get(r.inventory_id)
+        deal = deals_by_property_id.get(prop.id) if prop else None
+        item["linked_deal_id"] = str(deal.id) if deal else None
+        item["linked_deal_code"] = deal.deal_code if deal else None
+        out.append(item)
+    return out
 
 
 @router.get("/sync-runs")

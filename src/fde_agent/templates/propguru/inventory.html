@@ -137,6 +137,13 @@ async function loadInventory() {
       !isCanonical ? '<span class="badge badge-dup">duplicate</span>' : '',
       i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
     ].filter(Boolean).join(' ') || '—';
+    // Only canonical rows may be promoted to a deal (design doc §3.5) — non-
+    // canonical duplicates get no action at all, not even a disabled button.
+    const dealCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
+      : i.linked_deal_code
+        ? `<a href="/propguru/evaluation?deal_id=${i.linked_deal_id}" style="font-size:12px;color:#7c3aed;font-weight:600;text-decoration:none">${i.linked_deal_code} →</a>`
+        : `<button class="btn btn-primary" style="font-size:11px;padding:5px 10px"
+             onclick="createDeal('${i.inventory_id}', this)">+ Create Deal</button>`;
     return `<tr${isCanonical ? '' : ' style="background:#fafafa"'}>
       <td><strong>${i.inventory_id}</strong></td>
       <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
@@ -146,6 +153,7 @@ async function loadInventory() {
       <td>${price}</td>
       <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
       <td>${flags}</td>
+      <td>${dealCell}</td>
       <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
     </tr>`;
   };
@@ -153,7 +161,7 @@ async function loadInventory() {
   let html = `<table>
     <thead><tr>
       <th>Inventory ID</th><th>Name / Unit</th><th>Society</th><th>Locality / City</th>
-      <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Synced</th>
+      <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Deal</th><th>Synced</th>
     </tr></thead>
     <tbody>`;
 
@@ -164,7 +172,7 @@ async function loadInventory() {
     if (others.length) {
       const gid = `dupgrp-${idx}`;
       html += `<tr>
-        <td colspan="9" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
+        <td colspan="10" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
           <a href="#" onclick="toggleDupGroup('${gid}');return false;"
              style="font-size:11px;color:#7c3aed;font-weight:600;text-decoration:none">
             ▸ ${others.length} duplicate${others.length > 1 ? 's' : ''} for this unit — <span id="${gid}-label">show</span>
@@ -188,6 +196,24 @@ function toggleDupGroup(gid) {
   const showing = el.style.display !== 'none';
   el.style.display = showing ? 'none' : 'block';
   label.textContent = showing ? 'show' : 'hide';
+}
+
+async function createDeal(inventoryId, btn) {
+  btn.disabled = true;
+  const original = btn.innerHTML;
+  btn.innerHTML = '<span class="spinner"></span>';
+  const r = await fetch(`/api/v1/propguru/inventory/${inventoryId}/create-deal`, {
+    method: 'POST', headers: H,
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    toast(d.detail || 'Failed to create deal', false);
+    btn.disabled = false;
+    btn.innerHTML = original;
+    return;
+  }
+  toast(d.already_existed ? `Deal already exists: ${d.deal_code}` : `Deal created: ${d.deal_code}`);
+  await loadInventory();
 }
 
 loadLastSync();

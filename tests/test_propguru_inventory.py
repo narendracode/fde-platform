@@ -1,15 +1,20 @@
-"""Unit tests for Propguru inventory duplicate resolution (Phase 2 — no DB, no network).
+"""Unit tests for Propguru inventory duplicate resolution and deal intake
+(Phases 2-3 — no DB, no network).
 
-_compute_canonical_assignments is a pure function (see inventory.py) — these tests
-construct plain PropguruInventoryReference instances directly, never touching a
-database or MySQL. Run with: uv run pytest tests/test_propguru_inventory.py -v
+_compute_canonical_assignments and the Phase 3 intake helpers are pure
+functions (see inventory.py) — these tests construct plain
+PropguruInventoryReference instances directly, never touching a database or
+MySQL. Run with: uv run pytest tests/test_propguru_inventory.py -v
 """
 from __future__ import annotations
 
 from fde_agent.api.routes.propguru.inventory import (
+    _address_line1_for,
     _compute_canonical_assignments,
+    _deal_code_for,
     _group_key,
     _mandatory_fields_missing,
+    _property_code_for,
 )
 from fde_agent.db.models import PropguruInventoryReference
 
@@ -136,3 +141,38 @@ class TestCanonicalAssignment:
         canonical_group1 = [r for r in rows if r.inventory_id in ("INV-1", "INV-2") and r.is_canonical]
         assert len(canonical_group1) == 1
         assert canonical_group1[0].inventory_id == "INV-2"
+
+
+class TestDealIntakeHelpers:
+    """Phase 3 — pure field-mapping helpers used by create_deal_from_inventory."""
+
+    def test_property_code_deterministic_and_prefixed(self):
+        assert _property_code_for("KHFN0376") == "PROP-KHFN0376"
+
+    def test_deal_code_deterministic_and_prefixed(self):
+        assert _deal_code_for("KHFN0376") == "DEAL-KHFN0376"
+
+    def test_property_and_deal_codes_fit_column_limit(self):
+        # propguru_properties.property_code / propguru_deals.deal_code are
+        # String(30) — real MySQL inventory_id values are <=8 chars (verified
+        # against crm.sql), but guard the assumption explicitly.
+        long_id = "X" * 21  # worst case still observed in the real dump is 8 chars
+        assert len(_property_code_for(long_id)) <= 30
+        assert len(_deal_code_for(long_id)) <= 30
+
+    def test_address_prefers_flat_and_society(self):
+        ref = _row("INV-1", flat_number="A-101")
+        ref.society_name = "Green Meadows"
+        assert _address_line1_for(ref) == "A-101, Green Meadows"
+
+    def test_address_falls_back_to_inventory_name_when_flat_and_society_missing(self):
+        ref = _row("INV-1", flat_number=None)
+        ref.society_name = None
+        ref.inventory_name = "Some Unit"
+        assert _address_line1_for(ref) == "Some Unit"
+
+    def test_address_falls_back_to_inventory_id_as_last_resort(self):
+        ref = _row("INV-1", flat_number=None)
+        ref.society_name = None
+        ref.inventory_name = None
+        assert _address_line1_for(ref) == "INV-1"
