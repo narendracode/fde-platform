@@ -681,7 +681,13 @@ async function triggerEval(dealId, dealCode, btn) {
   });
   const d = await r.json();
   if (r.ok) {
-    toast(`Pipeline started — Run ${d.run_id.slice(0,8)}`);
+    // Phase 10 readiness gate (design doc §5.1.1/§11/§12.2) — non-strict by
+    // default, so evaluation still proceeds; this is the informational warning.
+    if (d.readiness && !d.readiness.ready) {
+      toast(`⚠ Started, but enrichment incomplete — see the Inventory page. (${d.readiness.reason})`, false);
+    } else {
+      toast(`Pipeline started — Run ${d.run_id.slice(0,8)}`);
+    }
     showRunStatus('AI evaluation pipeline running… (typically 2–5 minutes)');
     // Reload deals so stage updates, then start polling for report
     await loadDeals();

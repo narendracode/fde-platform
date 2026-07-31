@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fde_agent.agent.propguru_geo import geocode_address
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
+    Agent,
+    AgentRun,
     PropguruDeal,
     PropguruInventoryEnrichment,
     PropguruInventoryReference,
@@ -64,6 +66,13 @@ _INVENTORY_QUERY_ONE = text(_INVENTORY_SELECT + " WHERE i.inventory_id = :invent
 
 class SyncRequest(BaseModel):
     inventory_id: str | None = None  # sync a single record; omit to sync everything
+    # Phase 10, design doc §5.1.1/§11 "automated mode" — when true, automatically
+    # queue enrichment (Phase 7) for every newly-canonical inventory this sync
+    # pulled in, instead of waiting for a manual "Enrich" click. Defaults to
+    # false: this incurs real LLM/web-search cost per inventory, so it must be
+    # opted into explicitly rather than firing on every routine sync (and
+    # deliberately never auto-enabled for /simulation/seed — see simulation.py).
+    auto_pipeline: bool = False
 
 
 def _sync_run_out(run: PropguruInventorySyncRun) -> dict[str, Any]:
@@ -242,15 +251,81 @@ def _compute_canonical_assignments(rows: list[PropguruInventoryReference]) -> No
             r.canonical_selection_reason = reason
 
 
+# ── Readiness gate (Phase 10, design doc §5.1.1/§11) ────────────────────────────
+# Number of distinct fields the enrichment agent's prompt declares it looks for
+# (agents/configs/propguru-enrichment-scraper.yaml) — kept in sync by hand, same
+# spirit as other cross-file constants in this codebase (e.g. MAX_PREMIUM_PCT).
+# Used only as a soft signal for the list-view badge below, NOT as a hard
+# completeness requirement — many inventories will legitimately never reach 13
+# saved rows, since the agent skips fields already present in the MySQL mirror
+# (total_floor, sunlight_score) rather than re-saving them as enrichment.
+ENRICHMENT_EXPECTED_FIELD_COUNT = 13
+
+# How old the most recent enrichment scrape can be before it's considered stale
+# and worth re-running — design doc §5.1.1's "staleness window."
+ENRICHMENT_STALENESS_DAYS = 90
+
+
+def evaluate_inventory_readiness(
+    enrichment_count: int,
+    most_recent_scraped_at: datetime | None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Pure readiness check for one inventory — no DB access.
+
+    Deliberately checks only what's actually computable pre-deal: whether
+    enrichment (Phase 7) has run at all, and whether it's stale. It does NOT
+    check qualitative derived scores (vastu/builder/society/water, Phase 0/9)
+    — those are scored per evaluation *report*, which doesn't exist until a
+    deal is created, so they can't be verified before that point under the
+    current architecture (a real gap between this design doc's §12.1 vision —
+    "step 3 derived scores... before any deal/report exists" — and how Phases
+    0/9 actually tied those scorers to report_id; not resolved here, see
+    design doc §11 Phase 10 for the full note).
+    """
+    now = now or datetime.now(UTC)
+    if enrichment_count <= 0:
+        return {
+            "ready": False,
+            "status": "synced",
+            "reason": "No enrichment has been run yet for this property's source inventory.",
+        }
+    if most_recent_scraped_at is not None:
+        age_days = (now - most_recent_scraped_at).days
+        if age_days > ENRICHMENT_STALENESS_DAYS:
+            return {
+                "ready": False,
+                "status": "stale",
+                "reason": (
+                    f"Enrichment data is {age_days} days old "
+                    f"(stale after {ENRICHMENT_STALENESS_DAYS} days) — consider re-running it."
+                ),
+            }
+    return {"ready": True, "status": "ready", "reason": None}
+
+
 async def _run_sync(
     pg_session: AsyncSession,
     mysql_session: AsyncSession,
     inventory_id: str | None,
     triggered_by: str,
-) -> PropguruInventorySyncRun:
+) -> tuple[PropguruInventorySyncRun, list[str]]:
+    """Sync from MySQL. Returns (sync_run, newly_canonical_inventory_ids) —
+    the second element is the set of inventory_ids that (a) didn't already
+    exist in propguru_inventory.reference before this call and (b) ended up
+    canonical after this call's canonicalization pass. This is what Phase 10's
+    automation trigger (design doc §5.1.1/§11) uses to decide which inventories
+    to auto-enrich — re-synced/updated rows and non-canonical duplicates are
+    deliberately excluded so a routine re-sync doesn't repeatedly re-trigger
+    enrichment for inventories that already went through the pipeline."""
     run = PropguruInventorySyncRun(triggered_by=triggered_by, started_at=datetime.now(UTC))
     pg_session.add(run)
     await pg_session.flush()
+
+    existing_ids = set(
+        (await pg_session.execute(select(PropguruInventoryReference.inventory_id))).scalars().all()
+    )
+    seen_ids: list[str] = []
 
     try:
         query = _INVENTORY_QUERY_ONE if inventory_id else _INVENTORY_QUERY_ALL
@@ -272,6 +347,7 @@ async def _run_sync(
                 async with pg_session.begin_nested():
                     await pg_session.execute(stmt)
                 run.rows_upserted += 1
+                seen_ids.append(values["inventory_id"])
             except Exception:
                 run.rows_failed += 1
 
@@ -280,15 +356,75 @@ async def _run_sync(
 
     # Recompute duplicate resolution across ALL synced rows (not just this
     # batch) — a duplicate sibling may have been synced in an earlier run.
+    newly_canonical_ids: list[str] = []
     try:
         all_rows = (await pg_session.execute(select(PropguruInventoryReference))).scalars().all()
         _compute_canonical_assignments(list(all_rows))
+        canonical_by_id = {r.inventory_id: r.is_canonical for r in all_rows}
+        new_ids = set(seen_ids) - existing_ids
+        newly_canonical_ids = [i for i in new_ids if canonical_by_id.get(i)]
     except Exception as exc:
         run.error = (run.error + "; " if run.error else "") + f"canonicalization failed: {exc}"
 
     run.completed_at = datetime.now(UTC)
     await pg_session.commit()
-    return run
+    return run, newly_canonical_ids
+
+
+_AUTO_ENRICH_AGENT_NAME = "propguru-enrichment-scraper"
+
+
+async def _auto_enrich_inventories(
+    pg_session: AsyncSession, inventory_ids: list[str]
+) -> dict[str, Any]:
+    """Queue an enrichment run for each inventory_id — the same dispatch the
+    manual "Enrich" button's endpoint performs (POST /agents/{name}/run/async),
+    just called in-process instead of over HTTP, and for many inventories at
+    once. Fail-open: if the enrichment agent isn't registered/active yet (the
+    one-time setup CLAUDE.md documents), this skips queuing entirely rather
+    than raising — a sync call should never fail because of an unrelated
+    agent-activation gap."""
+    if not inventory_ids:
+        return {"queued": 0, "skipped_reason": None}
+
+    agent = (
+        await pg_session.execute(select(Agent).where(Agent.name == _AUTO_ENRICH_AGENT_NAME))
+    ).scalar_one_or_none()
+    if not agent or not agent.is_active:
+        return {
+            "queued": 0,
+            "skipped_reason": (
+                f"'{_AUTO_ENRICH_AGENT_NAME}' is not registered/active — "
+                "see CLAUDE.md for the one-time register+activate step."
+            ),
+        }
+
+    from fde_agent.queue.tasks import run_agent_task
+
+    queued = 0
+    for inv_id in inventory_ids:
+        run = AgentRun(
+            agent_id=agent.id,
+            input={
+                "message": "Enrich this inventory record.",
+                "extra_context": {"inventory_id": inv_id},
+            },
+            status="pending",
+        )
+        pg_session.add(run)
+        await pg_session.flush()
+
+        task = run_agent_task.delay(
+            run_id=str(run.id),
+            agent_name=_AUTO_ENRICH_AGENT_NAME,
+            user_message="Enrich this inventory record.",
+            extra_context={"inventory_id": inv_id},
+        )
+        run.task_id = task.id
+        queued += 1
+
+    await pg_session.commit()
+    return {"queued": queued, "skipped_reason": None}
 
 
 @router.post("/sync")
@@ -299,11 +435,17 @@ async def sync_inventory(
     _: str = Depends(verify_api_key),
 ):
     """Manually trigger a read-only sync from MySQL `inventories` into
-    `propguru_inventory.reference`. Manual-only for now — Celery-scheduled
-    automation is Phase 10 (design doc §11)."""
+    `propguru_inventory.reference`. Pass auto_pipeline=true to also
+    automatically queue enrichment for newly-canonical inventories (Phase 10,
+    design doc §11) — off by default, see SyncRequest.auto_pipeline."""
     triggered_by = "single_inventory" if req.inventory_id else "manual"
-    run = await _run_sync(pg_session, mysql_session, req.inventory_id, triggered_by)
-    return _sync_run_out(run)
+    run, newly_canonical_ids = await _run_sync(
+        pg_session, mysql_session, req.inventory_id, triggered_by
+    )
+    out = _sync_run_out(run)
+    if req.auto_pipeline:
+        out["auto_enrich"] = await _auto_enrich_inventories(pg_session, newly_canonical_ids)
+    return out
 
 
 # ── Inventory -> deal/property intake (Phase 3, design doc §11) ────────────────
@@ -461,13 +603,16 @@ async def list_inventory(
         deals_by_property_id = {d.property_id: d for d in deal_result.scalars().all()}
 
     # Enrichment progress per inventory (Phase 7) — powers the "N fields found"
-    # indicator on the Inventory list without a separate call per row.
-    enrichment_counts_result = await session.execute(
-        select(PropguruInventoryEnrichment.inventory_id, func.count()).group_by(
-            PropguruInventoryEnrichment.inventory_id
-        )
+    # indicator and the Phase 10 readiness badge on the Inventory list, without
+    # a separate call per row.
+    enrichment_stats_result = await session.execute(
+        select(
+            PropguruInventoryEnrichment.inventory_id,
+            func.count(),
+            func.max(PropguruInventoryEnrichment.scraped_at),
+        ).group_by(PropguruInventoryEnrichment.inventory_id)
     )
-    enrichment_counts = dict(enrichment_counts_result.all())
+    enrichment_stats = {row[0]: (row[1], row[2]) for row in enrichment_stats_result.all()}
 
     out = []
     for r in refs:
@@ -476,7 +621,9 @@ async def list_inventory(
         deal = deals_by_property_id.get(prop.id) if prop else None
         item["linked_deal_id"] = str(deal.id) if deal else None
         item["linked_deal_code"] = deal.deal_code if deal else None
-        item["enrichment_count"] = enrichment_counts.get(r.inventory_id, 0)
+        count, most_recent_scraped_at = enrichment_stats.get(r.inventory_id, (0, None))
+        item["enrichment_count"] = count
+        item["readiness"] = evaluate_inventory_readiness(count, most_recent_scraped_at)
         out.append(item)
     return out
 

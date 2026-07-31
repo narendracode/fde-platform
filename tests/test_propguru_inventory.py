@@ -8,13 +8,17 @@ MySQL. Run with: uv run pytest tests/test_propguru_inventory.py -v
 """
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from fde_agent.api.routes.propguru.inventory import (
+    ENRICHMENT_STALENESS_DAYS,
     _address_line1_for,
     _compute_canonical_assignments,
     _deal_code_for,
     _group_key,
     _mandatory_fields_missing,
     _property_code_for,
+    evaluate_inventory_readiness,
 )
 from fde_agent.db.models import PropguruInventoryReference
 
@@ -176,3 +180,44 @@ class TestDealIntakeHelpers:
         ref.society_name = None
         ref.inventory_name = None
         assert _address_line1_for(ref) == "INV-1"
+
+
+class TestInventoryReadiness:
+    def test_never_enriched_not_ready(self):
+        result = evaluate_inventory_readiness(0, None)
+        assert result["ready"] is False
+        assert result["status"] == "synced"
+
+    def test_fresh_enrichment_ready(self):
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        scraped_at = now - timedelta(days=1)
+        result = evaluate_inventory_readiness(5, scraped_at, now=now)
+        assert result["ready"] is True
+        assert result["status"] == "ready"
+        assert result["reason"] is None
+
+    def test_stale_enrichment_not_ready(self):
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        scraped_at = now - timedelta(days=ENRICHMENT_STALENESS_DAYS + 1)
+        result = evaluate_inventory_readiness(5, scraped_at, now=now)
+        assert result["ready"] is False
+        assert result["status"] == "stale"
+        assert "days old" in result["reason"]
+
+    def test_boundary_exactly_at_staleness_window_still_ready(self):
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        scraped_at = now - timedelta(days=ENRICHMENT_STALENESS_DAYS)
+        result = evaluate_inventory_readiness(5, scraped_at, now=now)
+        assert result["ready"] is True
+
+    def test_enrichment_count_with_no_scraped_at_still_ready(self):
+        # defensive case — shouldn't happen in practice (scraped_at has a
+        # server_default), but a missing timestamp shouldn't crash staleness math.
+        result = evaluate_inventory_readiness(3, None)
+        assert result["ready"] is True
+
+    def test_defaults_now_when_omitted(self):
+        # exercises the `now = now or datetime.now(UTC)` branch directly —
+        # just confirm it doesn't raise and returns a sane, fresh-looking result.
+        result = evaluate_inventory_readiness(2, datetime.now(UTC))
+        assert result["ready"] is True

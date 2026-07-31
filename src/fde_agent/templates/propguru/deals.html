@@ -222,7 +222,14 @@ async function triggerEval(dealId, dealCode, btn) {
   });
   const d = await r.json();
   if (r.ok) {
-    toast(`Evaluation started for ${dealCode} — Run #${d.run_id.slice(0,8)}`);
+    // Phase 10 readiness gate (design doc §5.1.1/§11/§12.2) — non-strict by
+    // default, so a not-ready inventory still lets evaluation proceed; this
+    // is the "informational, not a hard block" toast that warning surfaces as.
+    if (d.readiness && !d.readiness.ready) {
+      toast(`⚠ Started, but enrichment incomplete — finish on the Inventory page. (${d.readiness.reason})`, false);
+    } else {
+      toast(`Evaluation started for ${dealCode} — Run #${d.run_id.slice(0,8)}`);
+    }
     setTimeout(loadDeals, 1200);
   } else {
     toast(d.detail || 'Failed to start evaluation', false);

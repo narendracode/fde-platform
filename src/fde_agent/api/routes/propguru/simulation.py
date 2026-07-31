@@ -634,6 +634,10 @@ async def _seed_master_data(
     sync_note = None
     if mysql_session is not None:
         try:
+            # Discard newly_canonical_ids — seed deliberately never auto-enriches
+            # (Phase 10, see SyncRequest.auto_pipeline's docstring): seeding
+            # must stay cheap/fast/offline-friendly, unlike a real production
+            # sync, and shouldn't require an LLM key just to run `make up`.
             await _run_sync(session, mysql_session, inventory_id=None, triggered_by="seed")
         except Exception as exc:
             sync_note = (
