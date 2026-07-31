@@ -11,10 +11,12 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from fde_agent.api.routes.propguru.inventory import (
+    ALL_ENRICHMENT_FIELDS,
     ENRICHMENT_STALENESS_DAYS,
     _address_line1_for,
     _apply_builder_enrichment_fallback,
     _compute_canonical_assignments,
+    _compute_enrichment_todo,
     _compute_property_enrichment_backfill,
     _deal_code_for,
     _filter_inventory_by_deal_status,
@@ -509,3 +511,65 @@ class TestNormalizeEnrichmentWrite:
 
     def test_none_value_with_found_false_stays_not_found(self):
         assert _normalize_enrichment_write(None, False) == (None, False)
+
+
+class TestComputeEnrichmentTodo:
+    """Design doc §31 — the fix for a real, live-observed bug: the enrichment
+    agent was asked to judge "is this field already known" itself from raw
+    JSON, and got it wrong (treated builder="" as already-known, silently
+    never attempting it, even after the prompt explicitly said empty strings
+    count as missing). This function makes that decision in code instead."""
+
+    def test_all_fields_covered(self):
+        todo = _compute_enrichment_todo({"builder": "", "total_floor": None, "sunlight_score": None})
+        assert set(todo.keys()) == set(ALL_ENRICHMENT_FIELDS)
+
+    def test_empty_string_mirror_field_is_attempt_not_skip(self):
+        # The exact bug: "builder": "" must mean ATTEMPT, not SKIP.
+        todo = _compute_enrichment_todo({"builder": ""})
+        assert todo["builder"] == "ATTEMPT"
+
+    def test_none_mirror_field_is_attempt(self):
+        todo = _compute_enrichment_todo({"total_floor": None})
+        assert todo["total_floor"] == "ATTEMPT"
+
+    def test_real_mirror_value_is_skip(self):
+        todo = _compute_enrichment_todo({"builder": "Gaurs Group"})
+        assert todo["builder"].startswith("SKIP")
+        assert "Gaurs Group" in todo["builder"]
+
+    def test_regular_field_found_true_is_skip(self):
+        detail = {"enrichment": {"toilet_id": {"found": True, "value": "2"}}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["toilet_id"].startswith("SKIP")
+        assert "2" in todo["toilet_id"]
+
+    def test_regular_field_found_false_is_attempt(self):
+        detail = {"enrichment": {"toilet_id": {"found": False, "value": None}}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["toilet_id"] == "ATTEMPT"
+
+    def test_regular_field_absent_entirely_is_attempt(self):
+        todo = _compute_enrichment_todo({"enrichment": {}})
+        assert todo["toilet_id"] == "ATTEMPT"
+
+    def test_mirror_fallback_fields_check_mirror_before_enrichment(self):
+        # builder is real in the mirror — must be SKIP even if enrichment
+        # also (redundantly) has a found=false row for it.
+        detail = {"builder": "Real Builder", "enrichment": {"builder": {"found": False}}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["builder"].startswith("SKIP")
+        assert "Real Builder" in todo["builder"]
+
+    def test_mirror_fallback_field_falls_through_to_enrichment_when_mirror_empty(self):
+        detail = {"builder": "", "enrichment": {"builder": {"found": True, "value": "Scraped Builder"}}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["builder"].startswith("SKIP")
+        assert "Scraped Builder" in todo["builder"]
+
+    def test_non_mirror_fallback_field_never_reads_top_level(self):
+        # toilet_id isn't a mirror-fallback field — a stray top-level key of
+        # the same name (shouldn't exist in practice) must be ignored.
+        detail = {"toilet_id": "should be ignored", "enrichment": {}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["toilet_id"] == "ATTEMPT"

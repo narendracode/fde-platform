@@ -147,6 +147,61 @@ def _apply_builder_enrichment_fallback(
         item["builder_source"] = "enrichment"
 
 
+# The 14 fields propguru-enrichment-scraper is responsible for — kept here as
+# the one canonical list (mirrors ENRICHMENT_FIELD_LABELS' keys in
+# inventory.html and the field list in propguru-enrichment-scraper.yaml;
+# duplicated across languages/files necessarily, but this is the copy
+# _compute_enrichment_todo below is authoritative against).
+ALL_ENRICHMENT_FIELDS = (
+    "toilet_id",
+    "last_registry_year",
+    "housing_listing_range",
+    "acre_99_listing_range",
+    "open_parking",
+    "covered_parking",
+    "unit_size_id",
+    "registry_maxima",
+    "registry_status_id",
+    "exit_facing_id",
+    "balcony_facing_id",
+    "total_floor",
+    "sunlight_score",
+    "builder",
+)
+# These three may already be populated directly from the CRM mirror (real
+# MySQL columns) rather than needing a web search at all.
+MIRROR_FALLBACK_ENRICHMENT_FIELDS = {"total_floor", "sunlight_score", "builder"}
+
+
+def _compute_enrichment_todo(detail: dict[str, Any]) -> dict[str, str]:
+    """Pure — design doc §31's fix for a real, live-observed failure mode:
+    the enrichment agent was asked to judge "is builder already known" itself
+    by reading raw JSON (an empty string "" counts as missing, per the
+    prompt) — and it got this wrong live, treating `"builder": ""` as
+    already-known and silently never attempting it, even after the prompt
+    was rewritten to state the rule explicitly twice. Judgment calls left to
+    an LLM over raw data are not reliable enough for something this
+    consequential — so this function makes the SKIP/ATTEMPT decision in code
+    instead, for all 14 fields, and the agent is instructed to just read the
+    answer rather than re-derive it. `detail` is the same dict get_inventory_detail
+    returns (mandatory/mirrored fields at the top level + "enrichment" dict).
+    """
+    enrichment = detail.get("enrichment") or {}
+    todo: dict[str, str] = {}
+    for field in ALL_ENRICHMENT_FIELDS:
+        if field in MIRROR_FALLBACK_ENRICHMENT_FIELDS:
+            mirror_value = detail.get(field)
+            if mirror_value:
+                todo[field] = f"SKIP — already known from the CRM mirror: {mirror_value!r}"
+                continue
+        entry = enrichment.get(field)
+        if entry and entry.get("found"):
+            todo[field] = f"SKIP — already known from enrichment: {entry.get('value')!r}"
+        else:
+            todo[field] = "ATTEMPT"
+    return todo
+
+
 # Facing tokens propguru_properties.facing is actually read against — see
 # pre_evaluate's facing_map and propguru-vastu-scorer's prompt in evaluation.py.
 # A scraped exit_facing_id value only gets applied if it matches one of these
@@ -1047,6 +1102,12 @@ async def get_inventory_detail(
     result["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
     builder_enrichment_value = result["enrichment"].get("builder", {}).get("value")
     _apply_builder_enrichment_fallback(result, builder_enrichment_value)
+    # Pre-computed SKIP/ATTEMPT per field (design doc §31) — this is what
+    # propguru_get_inventory_details (the enrichment agent's own tool) reads
+    # so it never has to judge "is this field already known" from raw data
+    # itself. Computed AFTER the builder fallback above so it sees the same
+    # effective builder value a human reading this response would.
+    result["enrichment_todo"] = _compute_enrichment_todo(result)
     return result
 
 

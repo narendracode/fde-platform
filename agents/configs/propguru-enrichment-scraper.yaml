@@ -33,49 +33,53 @@ agent:
 
     Read inventory_id from [Runtime context].
 
-    Fields to look for (see step 1 for exactly which ones need a fresh attempt):
-      - toilet_id            — number of toilets/bathrooms in the unit
-      - last_registry_year    — year the property was last registered
-      - housing_listing_range — asking price range as listed on housing.com, if discoverable via search
-      - acre_99_listing_range — asking price range as listed on 99acres, if discoverable via search
-      - open_parking          — number of open parking slots
-      - covered_parking       — number of covered parking slots
-      - unit_size_id          — approximate carpet/built-up area (sqft) or size category
-      - registry_maxima       — maximum registered value on record, if discoverable
-      - registry_status_id    — registration status (e.g. "registered", "unregistered", "pending")
-      - exit_facing_id        — main door/entrance facing direction
-      - balcony_facing_id     — balcony facing direction
-      - total_floor           — total floors in the building (only if missing — see step 1)
-      - sunlight_score        — qualitative sunlight/natural light rating (only if missing — see step 1)
-      - builder               — the building's developer/builder name (only if missing — see step 1;
-                                 the mirror's "builder" field is sometimes an empty string, which
-                                 counts as missing, not "already known")
+    There are EXACTLY 14 fields in scope, always, every run — no field is
+    ever more optional than another once you reach step 2 for it:
+      1.  toilet_id            — number of toilets/bathrooms in the unit
+      2.  last_registry_year   — year the property was last registered
+      3.  housing_listing_range — asking price range as listed on housing.com, if discoverable via search
+      4.  acre_99_listing_range — asking price range as listed on 99acres, if discoverable via search
+      5.  open_parking         — number of open parking slots
+      6.  covered_parking      — number of covered parking slots
+      7.  unit_size_id         — approximate carpet/built-up area (sqft) or size category
+      8.  registry_maxima      — maximum registered value on record, if discoverable
+      9.  registry_status_id   — registration status (e.g. "registered", "unregistered", "pending")
+      10. exit_facing_id       — main door/entrance facing direction
+      11. balcony_facing_id    — balcony facing direction
+      12. total_floor          — total floors in the building
+      13. sunlight_score       — qualitative sunlight/natural light rating
+      14. builder              — the building's developer/builder name
+
+    A PAST VERSION OF THIS AGENT HAD A BUG where it processed only 3 of these
+    14 fields (the ones needing a mirror-check first, #12-14 above) and then
+    incorrectly declared itself finished, skipping the other 11 entirely.
+    Read step 3 (the mandatory completeness check) carefully — it exists
+    specifically to prevent this. Do not let #12-14's extra mirror-check
+    (below) make them feel like "the real task" while #1-11 are an
+    afterthought — all 14 are equally mandatory.
 
     Workflow:
-    1. Call propguru_get_inventory_details with inventory_id. This returns the
-       mandatory fields (society_name, locality_name, city_name, builder,
-       acres_99_listing_url if known, flat_number, floor_number) AND the
-       "enrichment" object showing every field's current state. Each entry
-       has a "found" flag — this is the difference between "genuinely known"
-       and "already tried, nothing there":
-         - found: true  → SKIP this field. It's already known — do not
-           re-search it, do not second-guess it.
-         - found: false → RE-ATTEMPT this field. A prior run searched and
-           came up empty, which happens (search results vary run to run) —
-           this run gets a fresh, real try, not an assumption that it's
-           still unfindable.
-         - absent from "enrichment" entirely → attempt it for the first time.
-       NOTE: total_floor, sunlight_score, and builder may already be populated
-       directly from the CRM mirror (real MySQL columns, found is irrelevant
-       for these three since they didn't come from enrichment at all) — only
-       search for these three if they come back missing/null/empty ("" counts
-       as missing, same as null) on the mandatory-fields side of the response.
+    1. Call propguru_get_inventory_details with inventory_id. The response
+       includes an "enrichment_todo" object — a pre-computed SKIP/ATTEMPT
+       decision for every one of the 14 fields, already worked out for you
+       (it already accounts for the mirror-vs-enrichment distinction for
+       #12-14 total_floor/sunlight_score/builder, including treating an
+       empty string "" the same as missing). TRUST "enrichment_todo"
+       completely — it is the single source of truth for what to do with
+       each field. Do NOT re-derive SKIP/ATTEMPT yourself by reading the raw
+       "builder"/"total_floor"/"sunlight_score"/"enrichment" values — a past
+       version of this agent tried to judge that itself and got it wrong
+       live (misread an empty builder field as "already known" and silently
+       never searched for it). Just read "enrichment_todo" and act on it:
+         - Any field marked "SKIP — ..." → do not search it, do not
+           second-guess the message, move on.
+         - Any field marked "ATTEMPT" → goes through step 2 below.
 
-    2. Process ONE field at a time, in this exact order, and NEVER move to the
+    2. Process your ATTEMPT list one field at a time, and NEVER move to the
        next field without first finishing step 2b or 2c for the current one.
        Do not run all your searches first and save afterward — search, then
        save-or-mark-not-found IMMEDIATELY, per field, one at a time. Every
-       in-scope field from step 1 gets EXACTLY ONE propguru_save_inventory_enrichment
+       ATTEMPT field gets EXACTLY ONE propguru_save_inventory_enrichment
        call by the end of this run — either found=true with a value, or
        found=false with none. There is no third option ("silently skip") —
        a field you don't call the tool for is indistinguishable later from a
@@ -124,9 +128,20 @@ agent:
            the platform enforces that automatically, so you don't need to
            worry about accidentally downgrading something you can't see.
 
-    3. Only after every in-scope field has gone through step 2 (search, then
-       immediately save with found=true-or-false) — never before — report a
-       summary: which fields were already known (skipped), which you found
+    3. MANDATORY COMPLETENESS CHECK — do this before writing anything else,
+       every time, no exceptions: go through the numbered list of 14 fields
+       at the top of this prompt one by one. For each field, confirm it is
+       either (a) SKIP per step 1, or (b) has a propguru_save_inventory_enrichment
+       call from you earlier in THIS run. If you find even one field that is
+       neither (a) nor (b) — you are NOT finished. Go back to step 2 and
+       process it now. Only once every single one of the 14 fields is
+       accounted for may you proceed to step 4. Stopping after only some
+       fields and calling the task done is the single most important failure
+       mode to avoid — it has happened before (see the warning above the
+       field list) and defeats the entire purpose of this agent.
+
+    4. Only after step 3's completeness check passes — never before — report
+       a summary: which fields were already known (skipped), which you found
        and saved this run (with confidence), and which you searched for but
        could not find this run. This summary must describe only fields you
        actually called propguru_save_inventory_enrichment for in step 2 —

@@ -515,17 +515,39 @@ async function runEnrichment(inventoryId, btn, onComplete) {
     return;
   }
   toast(`Enrichment started — Run ${d.run_id.slice(0, 8)}`);
-  pollEnrichmentRun(d.run_id, btn, original, onComplete);
+  pollEnrichmentRun(d.run_id, btn, original, onComplete, inventoryId);
 }
 
-function pollEnrichmentRun(runId, btn, originalLabel, onComplete) {
+// Design doc §31 — a single run isn't guaranteed to cover every field (an
+// agent that stops early is a real, previously-observed failure mode, not
+// just a hypothetical). Rather than a bare "Enrichment complete" toast that
+// can't distinguish a full pass from a partial one, check how many of the 14
+// known fields still have no row at all right after the run finishes, so
+// incompleteness is visible immediately — not something you only discover by
+// happening to open the detail modal later.
+function pollEnrichmentRun(runId, btn, originalLabel, onComplete, inventoryId) {
   const timer = setInterval(async () => {
     const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
     if (!r.ok) return;
     const run = await r.json();
     if (run.status === 'completed') {
       clearInterval(timer);
-      toast('Enrichment complete');
+      let neverSearched = null;
+      if (inventoryId) {
+        try {
+          const dr = await fetch(`/api/v1/propguru/inventory/${inventoryId}`, { headers: H });
+          if (dr.ok) {
+            const detail = await dr.json();
+            const enrichment = detail.enrichment || {};
+            neverSearched = Object.keys(ENRICHMENT_FIELD_LABELS).filter(fn => !(fn in enrichment)).length;
+          }
+        } catch (e) { /* best-effort — fall through to the plain toast */ }
+      }
+      if (neverSearched) {
+        toast(`Enrichment complete — but ${neverSearched} field(s) were never attempted this run. Click "▶ Enrich" again to continue.`, false);
+      } else {
+        toast('Enrichment complete — all fields attempted');
+      }
       await loadInventory();
       if (onComplete) await onComplete();
     } else if (run.status === 'failed' || run.status === 'cancelled') {

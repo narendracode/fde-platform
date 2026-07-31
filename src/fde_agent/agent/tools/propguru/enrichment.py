@@ -28,7 +28,12 @@ def propguru_get_inventory_details(inventory_id: str) -> str:
 
     Use this first to see what's already known (society name, locality, city,
     builder, acres_99_listing_url if present) and which scraped fields are
-    still missing before searching for anything.
+    still missing before searching for anything. The response includes an
+    "enrichment_todo" object — a pre-computed SKIP/ATTEMPT decision for every
+    enrichable field, already accounting for the mirror-vs-enrichment
+    distinction. Trust it; do not re-derive skip/attempt yourself from the
+    raw field values (design doc §31 — a past version of this agent tried
+    that and got it wrong on a live inventory).
 
     Args:
         inventory_id: The inventory_id (e.g. 'KHFN0376'), not a UUID
