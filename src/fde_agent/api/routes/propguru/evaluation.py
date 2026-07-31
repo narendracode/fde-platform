@@ -287,15 +287,54 @@ async def pre_evaluate(
 
     base_price = round(market_rate * (prop.carpet_area_sqft or 0), 2)
 
-    # ── Create draft report ────────────────────────────────────────────────────
-    report = PropguruEvaluationReport(
-        deal_id=deal.id,
-        version=1,
-        status="draft",
-        market_rate_per_sqft=market_rate,
-        base_price=base_price,
-    )
-    session.add(report)
+    # ── Create or reuse the draft report ───────────────────────────────────────
+    # This endpoint is now called two ways: standalone (a "Prepare for
+    # Evaluation" UI action that only wants the deterministic scores + a
+    # report_id, so the Vastu/Reputation manual scorers can run before any AI
+    # cost is spent — see design doc §11 Phase 10 deviation #1) and bundled
+    # inside trigger_evaluation (deals.py), which always calls this right
+    # before queuing the AI pipeline. Without reuse, the bundled call would
+    # create a SECOND report and silently orphan any Vastu/Reputation scores
+    # added against the first one. Reusing the deal's existing draft report
+    # (and skipping criteria that already have a score) makes both callers,
+    # and repeated "Prepare" clicks, idempotent.
+    existing_report = (
+        await session.execute(
+            select(PropguruEvaluationReport)
+            .where(PropguruEvaluationReport.deal_id == deal.id)
+            .where(PropguruEvaluationReport.status == "draft")
+            .order_by(desc(PropguruEvaluationReport.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    if existing_report:
+        report = existing_report
+        report.market_rate_per_sqft = market_rate
+        report.base_price = base_price
+        already_scored_codes = {
+            row[0]
+            for row in (
+                await session.execute(
+                    select(PropguruEvaluationCriteria.criterion_code)
+                    .join(
+                        PropguruEvaluationScore,
+                        PropguruEvaluationScore.criterion_id == PropguruEvaluationCriteria.id,
+                    )
+                    .where(PropguruEvaluationScore.report_id == report.id)
+                )
+            ).all()
+        }
+    else:
+        report = PropguruEvaluationReport(
+            deal_id=deal.id,
+            version=1,
+            status="draft",
+            market_rate_per_sqft=market_rate,
+            base_price=base_price,
+        )
+        session.add(report)
+        already_scored_codes: set[str] = set()
     await session.flush()  # populate report.id before scoring
 
     # ── Deterministic scoring helpers ──────────────────────────────────────────
@@ -303,10 +342,13 @@ async def pre_evaluate(
     scored: list[dict] = []
 
     async def _save(code: str, score: float, raw: str, notes: str) -> None:
+        if code in already_scored_codes:
+            return
         crit = criteria_by_code.get(code)
         if not crit:
             return
         _validate_score(score, crit.scoring_type, code)
+        already_scored_codes.add(code)
         session.add(
             PropguruEvaluationScore(
                 report_id=report.id,
@@ -458,6 +500,7 @@ async def pre_evaluate(
         "latitude": prop.latitude,
         "longitude": prop.longitude,
         "property_type": prop.property_type,
+        "reused_existing_report": existing_report is not None,
         "pre_scored_count": len(scored),
         "pre_scored_criteria": [s["code"] for s in scored],
         "location_precomputed_codes": location_scored_codes,
@@ -564,7 +607,7 @@ async def get_evaluation_scores(
         enriched.append(_score_out(s, crit))
 
     # Group by category — order determines display order in the UI
-    categories = ["amenity", "location", "property", "society", "vastu"]
+    categories = ["amenity", "location", "property", "society", "vastu", "reputation"]
     grouped = {cat: [] for cat in categories}
     for item in enriched:
         cat = (item.get("criterion") or {}).get("category", "")

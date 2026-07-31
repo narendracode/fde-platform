@@ -257,8 +257,8 @@
         <div class="lc-box">
           <div class="lc-badge lc-badge-lead">Step 1</div>
           <div class="lc-who">Deal Manager</div>
-          <div class="lc-label">Start Evaluation</div>
-          <div class="lc-desc">Manager clicks "▶ Evaluate". A Celery task is queued to run the 4-agent AI pipeline.</div>
+          <div class="lc-label">Prepare, then Evaluate</div>
+          <div class="lc-desc">"▶ Prepare for Evaluation" scores deterministic criteria and unlocks Vastu/Reputation scoring below. "▶ Run AI Evaluation" then queues the AI pipeline.</div>
         </div>
       </div>
 
@@ -390,6 +390,8 @@
         <button class="btn btn-outline"  id="rerun-btn"
                 style="display:none;color:#7c3aed;border-color:#7c3aed"
                 onclick="rerunEvaluation()">↺ Re-run Evaluation</button>
+        <button class="btn btn-primary" id="run-ai-btn" style="display:none"
+                onclick="startAiFromReport()">▶ Run AI Evaluation</button>
         <span id="action-hint" style="color:#9ca3af;font-size:12px;margin-left:6px">Approval locks the price and advances the deal</span>
       </div>
     </div>
@@ -576,8 +578,12 @@ async function selectDeal(dealId, { scroll = false } = {}) {
     const code = _currentDeal?.deal_code || dealId;
     if (stage === 'lead') {
       emptyEl.innerHTML = `No evaluation report yet for <strong>${code}</strong>.
-        <button class="btn btn-success" style="font-size:12px;padding:6px 14px;margin-left:8px"
-                onclick="triggerEval('${dealId}','${code}',this)">▶ Evaluate</button>`;
+        <button class="btn btn-primary" style="font-size:12px;padding:6px 14px;margin-left:8px"
+                onclick="prepareEvaluation('${dealId}','${code}',this)">▶ Prepare for Evaluation</button>
+        <div style="margin-top:10px;font-size:11px;color:#9ca3af">
+          Scores deterministic criteria (property / society / location) and creates the report so
+          Vastu &amp; Reputation can be scored below. Run AI Evaluation afterward to compute the price.
+        </div>`;
     } else if (['evaluation_done', 'listed', 'sold'].includes(stage)) {
       emptyEl.innerHTML = `<strong>${code}</strong> is in <em>${stage}</em> stage but has no evaluation report on record — it was likely advanced to this stage manually or via seed data, bypassing the AI pipeline. To generate a report, the deal stage would need to be reset to <em>lead</em> first.`;
     } else {
@@ -585,6 +591,44 @@ async function selectDeal(dealId, { scroll = false } = {}) {
     }
     if (scroll) emptyEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
+}
+
+// Standalone "Prepare for Evaluation" step (design doc §11 Phase 10 deviation
+// #1 / this fix): calls pre-evaluate directly, without queuing the AI
+// pipeline. Creates the report + deterministic scores so the Vastu/Reputation
+// manual scorers (MANUAL_SCORERS) become available to click before any AI
+// cost is spent. Safe to call more than once — pre-evaluate now reuses the
+// deal's existing draft report and skips already-scored criteria instead of
+// creating a second report.
+async function prepareEvaluation(dealId, dealCode, btn) {
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    const r = await fetch(`/api/v1/propguru/deals/${dealId}/pre-evaluate`, {
+      method: 'POST', headers: H,
+    });
+    const d = await r.json();
+    if (r.ok) {
+      toast(`Prepared — ${d.pre_scored_count} criteria pre-scored. Score Vastu/Reputation below, then Run AI Evaluation.`);
+      await selectDeal(dealId, { scroll: true });
+    } else {
+      toast(d.detail || 'Failed to prepare evaluation', false);
+      btn.disabled = false;
+      btn.innerHTML = '▶ Prepare for Evaluation';
+    }
+  } catch (e) {
+    toast('Error: ' + e.message, false);
+    btn.disabled = false;
+    btn.innerHTML = '▶ Prepare for Evaluation';
+  }
+}
+
+// Second step, from the report panel once it's been prepared — starts the
+// actual AI pipeline (trigger_evaluation, which internally reuses the report
+// pre-evaluate already created rather than making a new one).
+function startAiFromReport() {
+  if (!_currentDeal) return;
+  triggerEval(_currentDeal.id, _currentDeal.deal_code, document.getElementById('run-ai-btn'));
 }
 
 async function triggerEval(dealId, dealCode, btn) {
@@ -610,7 +654,8 @@ async function triggerEval(dealId, dealCode, btn) {
   } else {
     toast(d.detail || 'Failed to start evaluation', false);
     btn.disabled = false;
-    btn.innerHTML = btn.id === 'rerun-btn' ? '↺ Re-run Evaluation' : '▶ Evaluate';
+    btn.innerHTML = btn.id === 'rerun-btn' ? '↺ Re-run Evaluation'
+      : btn.id === 'run-ai-btn' ? '▶ Run AI Evaluation' : '▶ Evaluate';
   }
 }
 
@@ -683,6 +728,7 @@ async function renderReport(report) {
   const rejectBtn  = document.getElementById('reject-btn');
   const refineBtn  = document.getElementById('refine-btn');
   const rerunBtn   = document.getElementById('rerun-btn');
+  const runAiBtn   = document.getElementById('run-ai-btn');
   const actionHint = document.getElementById('action-hint');
 
   if (report.status === 'approved') {
@@ -692,13 +738,27 @@ async function renderReport(report) {
     approveBtn.style.display = 'none';
     rejectBtn.style.display  = 'none';
     refineBtn.style.display  = 'none';
+    runAiBtn.style.display   = 'none';
     rerunBtn.style.display   = 'inline-flex';
     actionHint.textContent   = 'Re-run will start a fresh AI evaluation pipeline for this deal.';
+  } else if (!report.price_ceiling_y) {
+    // Prepared (deterministic scores present, report.status is still 'draft')
+    // but the AI pipeline hasn't produced a price yet — nothing to
+    // approve/reject/refine. Vastu/Reputation can be scored below via
+    // MANUAL_SCORERS first; this is the gate into the actual AI run.
+    actionRow.style.display  = 'flex';
+    approveBtn.style.display = 'none';
+    rejectBtn.style.display  = 'none';
+    refineBtn.style.display  = 'none';
+    rerunBtn.style.display   = 'none';
+    runAiBtn.style.display   = 'inline-flex';
+    actionHint.textContent   = 'Score Vastu / Reputation below if desired, then run the AI pipeline to compute price.';
   } else {
     actionRow.style.display  = 'flex';
     approveBtn.style.display = '';
     rejectBtn.style.display  = '';
     rerunBtn.style.display   = 'none';
+    runAiBtn.style.display   = 'none';
     actionHint.textContent   = 'Approval locks the price and advances the deal';
     // Show Refine when report has a price (pipeline done) regardless of exact status —
     // draft with price_ceiling_y means the evaluator ran but the status transition was missed

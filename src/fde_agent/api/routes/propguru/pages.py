@@ -70,14 +70,14 @@ async def propguru_inventory(request: Request):
     )
 
 
-@router.get("/propguru/master", response_class=HTMLResponse)
-async def propguru_master(request: Request):
+@router.get("/propguru/rules", response_class=HTMLResponse)
+async def propguru_rules(request: Request):
     return templates.TemplateResponse(
         request,
-        "propguru/master.html",
+        "propguru/rules.html",
         {
             "api_key": settings.api_key,
-            "active_page": "propguru_master",
+            "active_page": "propguru_rules",
         },
     )
 

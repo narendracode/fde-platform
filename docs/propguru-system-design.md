@@ -48,7 +48,7 @@ When Propguru adds a new use case (e.g., Channel Partner Lead Scoring, Refurbish
 ```
 ┌──────────────────────────────────────────────────────────────────────┐
 │                        CLIENT (Browser)                              │
-│   /propguru/deals    /propguru/evaluation    /propguru/master        │
+│   /propguru/deals    /propguru/evaluation    /propguru/rules         │
 │   Jinja2 or nextjs app  + vanilla JS + server-rendered partials               │
 └─────────────────────────┬────────────────────────────────────────────┘
                           │ HTTP
