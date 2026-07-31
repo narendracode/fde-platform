@@ -338,7 +338,12 @@ async def trigger_evaluation(
                     func.max(PropguruInventoryEnrichment.scraped_at),
                 ).where(
                     PropguruInventoryEnrichment.inventory_id
-                    == prop_for_readiness.source_inventory_id
+                    == prop_for_readiness.source_inventory_id,
+                    # found=True only (design doc §30) — a "searched, nothing
+                    # there" attempt is real progress but must not count as
+                    # readiness, or a re-run that finds nothing new would
+                    # still misleadingly look "more ready" than before.
+                    PropguruInventoryEnrichment.found == True,
                 )
             )
         ).one()

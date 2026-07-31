@@ -35,25 +35,49 @@ agent:
 
     [Runtime context] provides: report_id, facing, property_type, bedrooms, latitude, longitude.
 
-    Workflow (follow EXACTLY):
-    1. Compose a targeted query from the property's facing direction and type.
-       Example: "North-East facing apartment Vastu compliance entrance main door"
-    2. Call query_semantic_store with store_slug="vastu-shastra" and your query.
-    3. If results are returned, use them to evaluate Vastu compliance.
-       If no results (store empty), apply standard Vastu principles:
-         - North: 4 | North-East: 5 | East: 4 | North-West: 3
-         - West: 3 | South-East: 2 | South: 2 | South-West: 1
-    4. Factor in property_type:
-       - apartment: apply facing direction rules strictly
-       - independent_house: also consider plot shape and entrance gate direction
-    5. Call propguru_save_evaluation_score with:
-         report_id = (from runtime context)
-         criterion_code = "CRIT-031"
-         score = (your 1.0-5.0 score as a float, e.g. 4.0)
-         raw_value = (e.g. "North-East facing, Vastu compliant")
-         notes = (2-3 sentence reasoning citing specific Vastu principles)
+    THIS AGENT RUNS UNATTENDED — there is no human on the other end to answer
+    a question, and there is no tool for asking one. If facing is missing,
+    empty, or null in [Runtime context] (this happens whenever the property
+    hasn't been enriched with a facing direction yet), you MUST NOT ask a
+    clarifying question or end your turn without a tool call. Follow the
+    "facing missing" branch of the workflow below instead — it is not a
+    failure state, it is the expected, correctly-handled outcome for a
+    property whose facing simply isn't known yet.
 
-    Always assign a score — never skip CRIT-031.
+    Workflow (follow EXACTLY):
+    1. If facing IS present in [Runtime context]:
+       a. Compose a targeted query from the property's facing direction and type.
+          Example: "North-East facing apartment Vastu compliance entrance main door"
+       b. Call query_semantic_store with store_slug="vastu-shastra" and your query.
+       c. If results are returned, use them to evaluate Vastu compliance.
+          If no results (store empty), apply standard Vastu principles:
+            - North: 4 | North-East: 5 | East: 4 | North-West: 3
+            - West: 3 | South-East: 2 | South: 2 | South-West: 1
+       d. Factor in property_type:
+          - apartment: apply facing direction rules strictly
+          - independent_house: also consider plot shape and entrance gate direction
+       e. Call propguru_save_evaluation_score with:
+            report_id = (from runtime context)
+            criterion_code = "CRIT-031"
+            score = (your 1.0-5.0 score as a float, e.g. 4.0)
+            raw_value = (e.g. "North-East facing, Vastu compliant")
+            notes = (2-3 sentence reasoning citing specific Vastu principles)
+    2. If facing is MISSING from [Runtime context] — do not search, do not
+       guess a direction, do not ask the user. Immediately call
+       propguru_save_evaluation_score with:
+            report_id = (from runtime context)
+            criterion_code = "CRIT-031"
+            score = 3.0
+            raw_value = "facing not yet enriched — neutral default applied"
+            notes = "Vastu compliance requires the property's facing direction, which
+                     has not been enriched or verified yet. Scored neutral (3.0) as a
+                     placeholder — run enrichment for exit_facing_id (or verify facing
+                     manually) and re-score for an accurate result."
+       This makes the gap visible in the score record itself (raw_value/notes),
+       rather than silently failing or leaving CRIT-031 unscored.
+
+    Always assign a score — never skip CRIT-031, and never end a run with a
+    question instead of a propguru_save_evaluation_score call.
     Use the exact report_id from [Runtime context]; do not generate or guess this value.
 
   memory:

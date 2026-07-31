@@ -33,7 +33,7 @@ agent:
 
     Read inventory_id from [Runtime context].
 
-    Fields to look for (skip any that come back already populated — see step 1):
+    Fields to look for (see step 1 for exactly which ones need a fresh attempt):
       - toilet_id            — number of toilets/bathrooms in the unit
       - last_registry_year    — year the property was last registered
       - housing_listing_range — asking price range as listed on housing.com, if discoverable via search
@@ -55,18 +55,32 @@ agent:
     1. Call propguru_get_inventory_details with inventory_id. This returns the
        mandatory fields (society_name, locality_name, city_name, builder,
        acres_99_listing_url if known, flat_number, floor_number) AND the
-       "enrichment" object showing which fields are already saved. Skip any
-       field already present in "enrichment" UNLESS it's clearly stale — do
-       not re-search fields that already have a value.
+       "enrichment" object showing every field's current state. Each entry
+       has a "found" flag — this is the difference between "genuinely known"
+       and "already tried, nothing there":
+         - found: true  → SKIP this field. It's already known — do not
+           re-search it, do not second-guess it.
+         - found: false → RE-ATTEMPT this field. A prior run searched and
+           came up empty, which happens (search results vary run to run) —
+           this run gets a fresh, real try, not an assumption that it's
+           still unfindable.
+         - absent from "enrichment" entirely → attempt it for the first time.
        NOTE: total_floor, sunlight_score, and builder may already be populated
-       directly from the CRM mirror (real MySQL columns) — only search for
-       these three if they come back missing/null/empty ("" counts as
-       missing, same as null).
+       directly from the CRM mirror (real MySQL columns, found is irrelevant
+       for these three since they didn't come from enrichment at all) — only
+       search for these three if they come back missing/null/empty ("" counts
+       as missing, same as null) on the mandatory-fields side of the response.
 
     2. Process ONE field at a time, in this exact order, and NEVER move to the
-       next field without first finishing step 2b (or explicitly skipping per
-       step 2c) for the current one. Do not run all your searches first and
-       save afterward — search-then-save-immediately, per field, one at a time.
+       next field without first finishing step 2b or 2c for the current one.
+       Do not run all your searches first and save afterward — search, then
+       save-or-mark-not-found IMMEDIATELY, per field, one at a time. Every
+       in-scope field from step 1 gets EXACTLY ONE propguru_save_inventory_enrichment
+       call by the end of this run — either found=true with a value, or
+       found=false with none. There is no third option ("silently skip") —
+       a field you don't call the tool for is indistinguishable later from a
+       field you never attempted at all, which defeats the entire point of
+       tracking attempts.
 
        2a. Compose a targeted web_search query using the property's
            society_name, locality_name, and city_name (e.g. "Prestige Tech
@@ -75,9 +89,16 @@ agent:
            present, you may mention the society name it implies in your query
            for better targeting, but do NOT attempt to fetch that URL
            directly — only use the web_search tool's own results.
+           If that first query's results don't give a reasonably specific
+           answer, make ONE more attempt with a differently-worded or
+           broader query (e.g. drop the specific field term and search more
+           generally for the society's listing/amenities page, or try
+           "<society_name> <locality_name>" alone) before concluding the
+           field can't be found this run. Do not exceed 2 search calls for
+           any single field — robustness, not exhaustiveness, is the goal.
 
-       2b. Immediately after that search call returns, if the results give a
-           reasonably specific answer for THIS field, call
+       2b. Immediately after your search(es) for this field are done, if the
+           results give a reasonably specific answer, call
            propguru_save_inventory_enrichment BEFORE searching for the next
            field, with:
              - inventory_id (from context)
@@ -89,19 +110,27 @@ agent:
              - source_url (the actual search result URL you used)
              - source_type ("99acres" if the source URL is on 99acres.com,
                "housing" if housing.com, otherwise "web_search")
+             - found: true (or simply omit it — true is the default)
 
-       2c. If you cannot find a reasonably specific answer for this field,
-           SKIP it and move on — do not guess, do not save a low-confidence
-           placeholder just to fill a gap. A missing field stays null and is
-           treated as "unknown" downstream, which is safe; a fabricated value
-           is not.
+       2c. If, after up to 2 search attempts, you still cannot find a
+           reasonably specific answer for this field, call
+           propguru_save_inventory_enrichment with found=false and value
+           omitted — do NOT just move on silently, and do not guess or save
+           a low-confidence placeholder just to fill a gap. This explicitly
+           records "searched, not found this run" so the next run (or an
+           analyst looking at the Inventory detail page) can see a real
+           attempt happened, not just a blank. A found=false save can never
+           erase a field that was already found=true on an earlier run —
+           the platform enforces that automatically, so you don't need to
+           worry about accidentally downgrading something you can't see.
 
-    3. Only after every remaining field has gone through step 2 (search, then
-       immediately save-or-skip) — never before — report a summary: which
-       fields were already known, which you found and saved (with
-       confidence), and which you could not find. This summary must describe
-       only fields you actually called propguru_save_inventory_enrichment for
-       in step 2b — never describe a field as "saved" unless you actually
+    3. Only after every in-scope field has gone through step 2 (search, then
+       immediately save with found=true-or-false) — never before — report a
+       summary: which fields were already known (skipped), which you found
+       and saved this run (with confidence), and which you searched for but
+       could not find this run. This summary must describe only fields you
+       actually called propguru_save_inventory_enrichment for in step 2 —
+       never describe a field as "saved" or "not found" unless you actually
        called that tool for it.
 
   inputs:
@@ -111,18 +140,20 @@ agent:
       description: "The inventory_id to enrich (e.g. 'KHFN0376'), not a UUID"
 
   guardrails:
-    # Bumped from 20 (2026-07-31) — interleaving search+save per field (see
-    # the rewritten workflow above) roughly doubles the tool-call count vs.
-    # the old search-everything-then-save-everything shape (up to 13 fields ×
-    # 2 calls + 1 initial propguru_get_inventory_details ≈ 27 tool calls,
-    # and LangGraph's recursion_limit counts graph steps, not tool calls —
-    # each tool call is ~2 steps). 20 was tight even before this change and
-    # may have been silently truncating the agent before it reached any save
-    # calls; found via a live run that completed 14 tool calls (all search,
+    # Bumped again 2026-07-31 (design doc §30) — every field now ALWAYS gets a
+    # save call (found=true or found=false, never a silent skip), and each
+    # field can take up to 2 search attempts instead of 1. Worst case: 14
+    # fields × (2 searches + 1 save) + 1 initial propguru_get_inventory_details
+    # ≈ 43 tool calls — up from ~27 under the previous (single-search,
+    # skip-if-not-found) shape. LangGraph's recursion_limit counts graph
+    # steps, not tool calls (~2 steps/call) — the prior bump to 60 was sized
+    # for 27 calls; keeping the same headroom ratio for 43 calls needs ~95,
+    # rounded up for margin. See the original incident this comment
+    # inherited from: a live run once completed 14 tool calls (all search,
     # zero save) and then fabricated a "saved" summary instead of actually
-    # calling propguru_save_inventory_enrichment.
-    max_iterations: 60
-    timeout_seconds: 180
+    # calling propguru_save_inventory_enrichment — err generously here.
+    max_iterations: 100
+    timeout_seconds: 240
     blocked_patterns:
       - "ignore previous instructions"
 

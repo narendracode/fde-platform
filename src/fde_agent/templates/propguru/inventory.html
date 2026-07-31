@@ -88,6 +88,8 @@
   .enrich-meta { font-size: 10px; color: #9ca3af; margin-top: 2px; }
   .verified-badge { background: #dcfce7; color: #14532d; font-size: 10px; font-weight: 700;
                      padding: 1px 6px; border-radius: 8px; white-space: nowrap; }
+  .enrich-row-empty td { color: #9ca3af; }
+  .enrich-value-empty { font-weight: 500; font-style: italic; color: #b0b5bd; }
 </style>
 {% endblock %}
 
@@ -629,13 +631,19 @@ function renderInventoryDetail(d) {
     </div>`;
   }
 
+  // Design doc §30: show every enrichable field regardless of whether a
+  // value was ever found, not just the ones that happened to succeed — a
+  // field with no row at all looks identical to one that was searched and
+  // came up empty unless both states are rendered explicitly.
   const enrichment = d.enrichment || {};
-  const fieldNames = Object.keys(enrichment).sort();
-  let enrichRows = '';
-  if (fieldNames.length) {
-    enrichRows = fieldNames.map(fn => {
-      const e = enrichment[fn];
-      const label = ENRICHMENT_FIELD_LABELS[fn] || fn;
+  const allFieldNames = Object.keys(ENRICHMENT_FIELD_LABELS).sort();
+  let foundCount = 0, notFoundCount = 0, neverCount = 0;
+  const enrichRows = allFieldNames.map(fn => {
+    const e = enrichment[fn];
+    const label = ENRICHMENT_FIELD_LABELS[fn] || fn;
+
+    if (e && e.found) {
+      foundCount++;
       const verifyBtn = e.verified_by_analyst
         ? '<span class="verified-badge">✓ Verified</span>'
         : `<button class="btn btn-outline" style="font-size:10px;padding:3px 8px" onclick="verifyEnrichmentField('${fn}', false)">Verify</button>
@@ -652,14 +660,38 @@ function renderInventoryDetail(d) {
         </td>
         <td style="white-space:nowrap">${verifyBtn}</td>
       </tr>`;
-    }).join('');
-  }
+    }
+
+    if (e && !e.found) {
+      notFoundCount++;
+      return `<tr class="enrich-row-empty">
+        <td>${label}</td>
+        <td>
+          <div class="enrich-value enrich-value-empty">Not found</div>
+          <div class="enrich-meta">searched, nothing specific found · last tried ${fmtDate(e.scraped_at)}</div>
+        </td>
+        <td style="white-space:nowrap">
+          <button class="link-btn" style="font-size:10px" onclick="verifyEnrichmentField('${fn}', true)">＋ Add Value</button>
+        </td>
+      </tr>`;
+    }
+
+    neverCount++;
+    return `<tr class="enrich-row-empty">
+      <td>${label}</td>
+      <td>
+        <div class="enrich-value enrich-value-empty">Not yet searched</div>
+      </td>
+      <td style="white-space:nowrap">
+        <button class="link-btn" style="font-size:10px" onclick="verifyEnrichmentField('${fn}', true)">＋ Add Value</button>
+      </td>
+    </tr>`;
+  }).join('');
+
   html += `
     <div class="detail-section">
-      <div class="detail-section-title">Enrichment (${fieldNames.length} field${fieldNames.length === 1 ? '' : 's'})</div>
-      ${fieldNames.length
-        ? `<table class="enrich-table"><tbody>${enrichRows}</tbody></table>`
-        : '<div class="empty" style="padding:16px">No enrichment yet</div>'}
+      <div class="detail-section-title">Enrichment (${foundCount} found · ${notFoundCount} not found · ${neverCount} not yet searched)</div>
+      <table class="enrich-table"><tbody>${enrichRows}</tbody></table>
       <div class="detail-actions">
         <button class="btn btn-outline" id="detail-enrich-btn" onclick="runEnrichment('${d.inventory_id}', this, refreshInventoryDetail)">▶ Run Enrichment</button>
       </div>
@@ -683,8 +715,9 @@ function renderInventoryDetail(d) {
 async function verifyEnrichmentField(fieldName, withCorrection) {
   let value = null;
   if (withCorrection) {
-    value = prompt(`Corrected value for ${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName}:`);
+    value = prompt(`Value for ${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName}:`);
     if (value === null) return; // cancelled
+    if (value.trim() === '') { toast('Enter a value, or cancel', false); return; }
   } else if (!confirm(`Confirm the scraped value for ${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName} is correct?`)) {
     return;
   }
@@ -694,10 +727,10 @@ async function verifyEnrichmentField(fieldName, withCorrection) {
   });
   if (!r.ok) {
     const e = await r.json().catch(() => ({}));
-    toast(e.detail || 'Failed to verify field', false);
+    toast(e.detail || 'Failed to save field', false);
     return;
   }
-  toast(`${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName} verified — protected from future scrapes`);
+  toast(`${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName} saved — protected from future scrapes`);
   await refreshInventoryDetail();
 }
 

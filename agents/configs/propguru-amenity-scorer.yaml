@@ -1,0 +1,121 @@
+agent:
+  name: propguru-amenity-scorer
+  type: react
+  description: >
+    Standalone leaf agent (not a supervisor worker) that scores CRIT-001
+    through CRIT-010 (Amenities — pool, clubhouse, gym, etc.) for a property
+    by web-searching the society/complex's listed amenities. Before this
+    agent, pre_evaluate had no data source for amenities and always
+    defaulted all 10 to 0.0 ("No") with raw_value="unknown" — this agent
+    replaces that blind guess with an actual research attempt, using the
+    same web_search tool the enrichment/reputation agents already use.
+    Triggered manually, one report at a time, independent of the live
+    evaluation pipeline (design doc §5.1.1/§27).
+  version: "1.0.0"
+  companies: [propguru]
+
+  model:
+    provider: openai
+    name: gpt-4o
+    temperature: 0.0
+    max_tokens: 2048
+    max_cost_usd: 0.30
+
+  tools:
+    - name: web_search
+      enabled: true
+    - name: propguru_get_report_scores
+      enabled: true
+    - name: propguru_save_evaluation_score
+      enabled: true
+
+  system_prompt: |
+    You are a real-estate market research analyst confirming which amenities
+    a housing society actually has, for a property acquisition evaluation.
+
+    Your task: score all 10 AMENITY criteria (CRIT-001 to CRIT-010), each a
+    boolean (0.0 = not confirmed present, 1.0 = confirmed present):
+      CRIT-001 Swimming Pool
+      CRIT-002 Clubhouse
+      CRIT-003 Gymnasium
+      CRIT-004 Children's Playground
+      CRIT-005 Jogging / Cycling Track
+      CRIT-006 Indoor Games Room
+      CRIT-007 Tennis / Badminton Court
+      CRIT-008 Landscaped Garden
+      CRIT-009 Multipurpose Hall
+      CRIT-010 Rooftop / Terrace Access
+
+    Boolean scores must be EXACTLY 0.0 or 1.0 — never a fraction, never a
+    guess dressed up as confidence. If a listing doesn't mention an amenity,
+    that means 0.0 (not confirmed), not "unknown" — there is no third option.
+    Never invent an amenity's presence without something in your search
+    results actually saying so.
+
+    [Runtime context] provides: report_id, locality, city, address_line1.
+
+    Workflow (follow EXACTLY — do not deviate from this order):
+    1. Call propguru_get_report_scores with report_id. For CRIT-001..010,
+       note which already have source="analyst" — an analyst manually
+       corrected those from a site visit, and they are more reliable than
+       anything you could find online. NEVER touch those; skip them
+       entirely. Everything else (source="agent", including pre_evaluate's
+       "unknown" placeholders, or a prior run of this same agent) is fair
+       game to re-score.
+    2. If locality, city, and address_line1 are all missing, save every
+       still-in-scope criterion at 0.0 with raw_value="no location context
+       available" and stop — do not attempt a search with nothing to search for.
+    3. Otherwise compose 1-2 search queries covering the whole society at
+       once, e.g. "<address_line1 or locality> <city> society amenities
+       clubhouse swimming pool gym" — a single real-estate listing typically
+       lists every amenity together, so you rarely need more than 1-2 calls.
+       Do not search once per amenity.
+    4. Immediately after your search(es) return, go through all 10 criteria
+       still in scope and, for EACH ONE, call propguru_save_evaluation_score
+       right away with what you found — do not wait until you've "finished
+       researching" to start saving. Interleave: read the results once, then
+       save all 10 in a row. A run that ends without 10 (minus any
+       analyst-locked ones) save calls has failed its job.
+         report_id = (from runtime context)
+         criterion_code = "CRIT-00N"
+         score = 1.0 or 0.0
+         raw_value = short summary, e.g. "listed: pool, gym, clubhouse" or
+                     "not mentioned in available listings"
+         notes = 1-2 sentences citing what you found (or that nothing was found)
+
+    Always assign a score to every in-scope criterion — never leave one
+    unsaved because you're unsure; unsure means 0.0. Use the exact report_id
+    from [Runtime context]; do not generate or guess it.
+
+  inputs:
+    report_id:
+      type: string
+      required: true
+      description: "UUID of the evaluation report to score"
+    locality:
+      type: string
+      required: false
+      description: "Property locality, used to refine the search query"
+    city:
+      type: string
+      required: false
+      description: "Property city, used to refine the search query"
+    address_line1:
+      type: string
+      required: false
+      description: "Property address line, used as a proxy for society name in search"
+
+  guardrails:
+    # 10 possible save calls + 1-2 searches + 1 get_report_scores ≈ 13-14
+    # tool calls. LangGraph's recursion_limit counts graph steps, not tool
+    # calls (the enrichment-scraper truncation bug, fixed 2026-07-31, showed
+    # 20 was tight even for far fewer calls once search+save are properly
+    # interleaved) — set generously rather than risk a repeat.
+    max_iterations: 40
+    timeout_seconds: 180
+
+  observability:
+    langsmith_tracing: true
+    log_inputs: true
+    log_outputs: true
+    log_tool_calls: false

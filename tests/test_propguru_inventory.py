@@ -15,12 +15,15 @@ from fde_agent.api.routes.propguru.inventory import (
     _address_line1_for,
     _apply_builder_enrichment_fallback,
     _compute_canonical_assignments,
+    _compute_property_enrichment_backfill,
     _deal_code_for,
     _filter_inventory_by_deal_status,
     _filter_inventory_by_readiness,
     _filter_inventory_by_search,
     _group_key,
     _mandatory_fields_missing,
+    _normalize_enrichment_write,
+    _normalize_facing,
     _paginate_items,
     _property_code_for,
     evaluate_inventory_readiness,
@@ -396,3 +399,113 @@ class TestFilterInventoryByDealStatus:
         items = [{"inventory_id": "A", "linked_deal_id": ""}]
         assert _filter_inventory_by_deal_status(items, False) == items
         assert _filter_inventory_by_deal_status(items, True) == []
+
+
+class TestNormalizeFacing:
+    """Design doc §28 — a scraped exit_facing_id must only backfill
+    propguru_properties.facing on a strict match against the exact vocabulary
+    pre_evaluate's facing_map / propguru-vastu-scorer actually key off.
+    Anything ambiguous stays unmapped rather than guessed."""
+
+    def test_exact_lowercase_matches(self):
+        for token in ("east", "north", "south", "west", "north_east", "northeast"):
+            assert _normalize_facing(token) == token
+
+    def test_case_and_whitespace_normalized(self):
+        assert _normalize_facing("  East  ") == "east"
+        assert _normalize_facing("NORTH") == "north"
+
+    def test_hyphen_and_space_variants(self):
+        assert _normalize_facing("North-East") == "north_east"
+        assert _normalize_facing("North East") == "north_east"
+
+    def test_facing_suffix_stripped(self):
+        assert _normalize_facing("East facing") == "east"
+        assert _normalize_facing("East Facing") == "east"
+
+    def test_ambiguous_text_returns_none_not_a_guess(self):
+        assert _normalize_facing("corner unit, faces the main road") is None
+        assert _normalize_facing("south-west") is None  # not in the known vocabulary
+
+    def test_none_and_empty_return_none(self):
+        assert _normalize_facing(None) is None
+        assert _normalize_facing("") is None
+
+
+class TestComputePropertyEnrichmentBackfill:
+    """Design doc §28 — the fix for CRIT-032 Builder Reputation showing
+    'builder unknown' despite builder already being enriched: propagate
+    enrichment onto propguru_properties, but only into empty columns."""
+
+    def test_fills_empty_builder(self):
+        current = {"builder": None, "facing": None}
+        enrichment = {"builder": "Gaursons India Ltd"}
+        assert _compute_property_enrichment_backfill(current, enrichment) == {
+            "builder": "Gaursons India Ltd"
+        }
+
+    def test_never_overwrites_existing_builder(self):
+        current = {"builder": "Existing Builder", "facing": None}
+        enrichment = {"builder": "Some Other Builder"}
+        assert _compute_property_enrichment_backfill(current, enrichment) == {}
+
+    def test_empty_string_treated_as_empty(self):
+        current = {"builder": "", "facing": None}
+        enrichment = {"builder": "Gaursons India Ltd"}
+        assert _compute_property_enrichment_backfill(current, enrichment) == {
+            "builder": "Gaursons India Ltd"
+        }
+
+    def test_fills_facing_via_exit_facing_id(self):
+        current = {"builder": None, "facing": None}
+        enrichment = {"exit_facing_id": "East facing"}
+        assert _compute_property_enrichment_backfill(current, enrichment) == {"facing": "east"}
+
+    def test_ambiguous_facing_not_applied(self):
+        current = {"builder": None, "facing": None}
+        enrichment = {"exit_facing_id": "faces a green belt"}
+        assert _compute_property_enrichment_backfill(current, enrichment) == {}
+
+    def test_both_fields_backfilled_together(self):
+        current = {"builder": None, "facing": None}
+        enrichment = {"builder": "Gaursons India Ltd", "exit_facing_id": "north"}
+        assert _compute_property_enrichment_backfill(current, enrichment) == {
+            "builder": "Gaursons India Ltd",
+            "facing": "north",
+        }
+
+    def test_no_enrichment_available_returns_empty(self):
+        current = {"builder": None, "facing": None}
+        assert _compute_property_enrichment_backfill(current, {}) == {}
+
+
+class TestNormalizeEnrichmentWrite:
+    """Design doc §30 — the code-level guardrail behind "consistent and
+    robust" enrichment. Caught live: the enrichment agent sometimes called
+    the save endpoint with found=true (the default) and value="" instead of
+    found=false when nothing was found. This must never be trusted to the
+    prompt alone."""
+
+    def test_real_value_with_found_true_passes_through(self):
+        assert _normalize_enrichment_write("East", True) == ("East", True)
+
+    def test_empty_string_with_found_true_becomes_not_found(self):
+        # The exact bug caught live: agent said found=true (default), value=""
+        assert _normalize_enrichment_write("", True) == (None, False)
+
+    def test_whitespace_only_value_becomes_not_found(self):
+        assert _normalize_enrichment_write("   ", True) == (None, False)
+
+    def test_none_value_with_found_true_becomes_not_found(self):
+        assert _normalize_enrichment_write(None, True) == (None, False)
+
+    def test_explicit_found_false_with_value_ignores_the_value(self):
+        # A caller saying found=false but still passing a value shouldn't
+        # accidentally record that value as if it were found.
+        assert _normalize_enrichment_write("some value", False) == ("some value", False)
+
+    def test_value_is_stripped(self):
+        assert _normalize_enrichment_write("  East  ", True) == ("East", True)
+
+    def test_none_value_with_found_false_stays_not_found(self):
+        assert _normalize_enrichment_write(None, False) == (None, False)

@@ -488,6 +488,21 @@ const MANUAL_SCORERS = {
   ],
 };
 
+// Unlike MANUAL_SCORERS above (which only shows a button while a criterion
+// has literally never been scored), Amenity/Property/Society criteria are
+// ALWAYS pre-scored by pre_evaluate with a conservative placeholder (0.0
+// "unknown" / 3.0 neutral) — there's no "unscored" state to detect. So these
+// buttons are always shown, framed as "research/refresh via web" rather than
+// "fill the gap" (design doc §27). Reusing the exact same trigger/poll
+// mechanism as MANUAL_SCORERS (runManualScorer/pollManualScorerRun) — both
+// agents already skip any criterion an analyst has manually corrected, so
+// re-running this is safe.
+const RESEARCH_SCORERS = {
+  amenity: { agent: 'propguru-amenity-scorer', label: 'Research Amenities via Web' },
+  society: { agent: 'propguru-society-facility-scorer', label: 'Research Society Facilities via Web (also fills Parking & Power Backup on Property)' },
+  property: { agent: 'propguru-society-facility-scorer', label: 'Research Parking & Power Backup via Web (also fills Society Facilities)' },
+};
+
 // Per-agent extra_context builder — only includes fields the agent's YAML
 // actually declares as inputs, and only when present (some agent inputs are
 // typed, e.g. vastu-scorer's `bedrooms: integer` — sending an explicit null
@@ -509,6 +524,10 @@ function buildManualScorerContext(agentName, reportId, prop) {
   } else if (agentName === 'propguru-water-scorer') {
     if (prop.locality) ctx.locality = prop.locality;
     if (prop.city) ctx.city = prop.city;
+  } else if (agentName === 'propguru-amenity-scorer' || agentName === 'propguru-society-facility-scorer') {
+    if (prop.locality) ctx.locality = prop.locality;
+    if (prop.city) ctx.city = prop.city;
+    if (prop.address_line1) ctx.address_line1 = prop.address_line1;
   }
   return ctx;
 }
@@ -854,6 +873,17 @@ async function loadScores(reportId) {
       tableHtml += '</tbody></table>';
     }
 
+    let researchHtml = '';
+    const researcher = RESEARCH_SCORERS[cat];
+    if (researcher) {
+      researchHtml = `
+        <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left">
+          <span>These defaults come from a conservative guess, not real data — no source captures them for this property.</span>
+          <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
+                  onclick="runManualScorer(this, '${researcher.agent}')">🔎 ${researcher.label}</button>
+        </div>`;
+    }
+
     html += `<div class="category-block">
       <div class="cat-header">
         <span class="cat-label">${CAT_LABELS[cat]}</span>
@@ -861,6 +891,7 @@ async function loadScores(reportId) {
       </div>
       ${tableHtml}
       ${pendingHtml}
+      ${researchHtml}
     </div>`;
   });
 

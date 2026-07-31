@@ -147,6 +147,99 @@ def _apply_builder_enrichment_fallback(
         item["builder_source"] = "enrichment"
 
 
+# Facing tokens propguru_properties.facing is actually read against — see
+# pre_evaluate's facing_map and propguru-vastu-scorer's prompt in evaluation.py.
+# A scraped exit_facing_id value only gets applied if it matches one of these
+# EXACTLY after normalizing case/whitespace/hyphens — anything ambiguous
+# ("corner unit, faces road") is left unmapped rather than guessed, so this
+# can only ever move facing from unset to correct, never unset to wrong.
+_KNOWN_FACING_TOKENS = {"east", "north", "south", "west", "north_east", "northeast"}
+
+
+def _normalize_facing(raw: str | None) -> str | None:
+    """Pure — strict-match a scraped facing string to propguru_properties.facing's
+    expected vocabulary. Returns None (not a guess) for anything not an exact match."""
+    if not raw:
+        return None
+    token = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    token = token.removesuffix("_facing").removesuffix("facing").strip("_")
+    return token if token in _KNOWN_FACING_TOKENS else None
+
+
+# Which propguru_properties columns can be backfilled from which
+# propguru_inventory.enrichment field_name, and how to turn the scraped text
+# into that column's expected value. Deliberately small and explicit — see
+# design doc §28 for why builder/facing were chosen and others (e.g.
+# total_floor) were not yet added to this table.
+_PROPERTY_ENRICHMENT_BACKFILL_FIELDS: dict[str, tuple[str, Any]] = {
+    "builder": ("builder", lambda v: v.strip() if v and v.strip() else None),
+    "facing": ("exit_facing_id", _normalize_facing),
+}
+
+
+def _compute_property_enrichment_backfill(
+    current_property_values: dict[str, Any], enrichment_by_field: dict[str, str | None]
+) -> dict[str, Any]:
+    """Pure — given a property's CURRENT column values and the inventory's
+    scraped enrichment values (by field_name), returns only the columns that
+    should change: current value is empty AND a usable (non-ambiguous)
+    enrichment value exists. Never overwrites a non-empty existing value —
+    same "gap-fill only, never clobber" discipline as every other
+    enrichment-consumption path in this codebase (verified_by_analyst lock,
+    total_floor/sunlight_score's MySQL-native-first rule)."""
+    updates: dict[str, Any] = {}
+    for prop_field, (enrichment_field, normalize) in _PROPERTY_ENRICHMENT_BACKFILL_FIELDS.items():
+        if current_property_values.get(prop_field):
+            continue  # never overwrite a value that's already set
+        raw = enrichment_by_field.get(enrichment_field)
+        normalized = normalize(raw)
+        if normalized:
+            updates[prop_field] = normalized
+    return updates
+
+
+def _normalize_enrichment_write(value: str | None, found: bool) -> tuple[str | None, bool]:
+    """Pure — the code-level guardrail behind design doc §30's "consistent and
+    robust" fix. An enrichment agent (or any other caller) saying found=true
+    with an empty/whitespace-only value is treated as found=false regardless
+    — caught live 2026-07-31 when the enrichment-scraper agent, despite an
+    explicit prompt instruction to call with found=false and no value when
+    nothing was found, instead sometimes called with the default found=true
+    and value="". Relying on prompt compliance alone for something this
+    consequential (a false "found" silently defeats the whole point of
+    tracking attempts, and blocks the anti-downgrade guard from ever letting
+    a future real value in) isn't robust enough — this makes the outcome
+    correct regardless of what the caller actually passed."""
+    stripped = (value.strip() if value else "") or None
+    return (stripped, found and bool(stripped))
+
+
+async def _backfill_property_from_enrichment(
+    session: AsyncSession, inventory_id: str, field_name: str, value: str | None
+) -> None:
+    """Thin DB wrapper around _compute_property_enrichment_backfill — looks up
+    the property linked to this inventory (if any) and applies whatever
+    backfill is due for this one enrichment field. Does not commit; caller
+    owns the transaction. A no-op if field_name isn't one of the tracked
+    enrichment fields, no property is linked yet, or the property's column
+    is already set."""
+    tracked_fields = {ef for ef, _ in _PROPERTY_ENRICHMENT_BACKFILL_FIELDS.values()}
+    if field_name not in tracked_fields:
+        return
+    prop = (
+        await session.execute(
+            select(PropguruProperty).where(PropguruProperty.source_inventory_id == inventory_id)
+        )
+    ).scalar_one_or_none()
+    if not prop:
+        return
+    updates = _compute_property_enrichment_backfill(
+        {"builder": prop.builder, "facing": prop.facing}, {field_name: value}
+    )
+    for field, new_value in updates.items():
+        setattr(prop, field, new_value)
+
+
 def _row_to_values(row: Any) -> dict[str, Any]:
     price = row["initial_customer_asking_price"]
     return dict(
@@ -581,6 +674,30 @@ async def create_deal_from_inventory(
     session.add(prop)
     await session.flush()
 
+    # Backfill from any enrichment that already exists for this inventory —
+    # the mirror-native fields above only cover the "enrichment ran AFTER
+    # deal creation" case is handled separately in save_inventory_enrichment;
+    # this covers "enrichment ran BEFORE deal creation" (design doc §28).
+    existing_enrichment = (
+        (
+            await session.execute(
+                select(PropguruInventoryEnrichment).where(
+                    PropguruInventoryEnrichment.inventory_id == inventory_id,
+                    PropguruInventoryEnrichment.found == True,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if existing_enrichment:
+        enrichment_by_field = {e.field_name: e.value for e in existing_enrichment}
+        updates = _compute_property_enrichment_backfill(
+            {"builder": prop.builder, "facing": prop.facing}, enrichment_by_field
+        )
+        for field, value in updates.items():
+            setattr(prop, field, value)
+
     # Link the deal to its real sourcing channel partner, read live from
     # MySQL (inventories.sourcing_channel_partner_id) — closes the gap noted
     # but deferred in Phase 3 (design doc §9.5: "sourcing_cp_id is left None
@@ -751,13 +868,18 @@ async def list_inventory(
 
     # Enrichment progress per inventory (Phase 7) — powers the "N fields found"
     # indicator and the Phase 10 readiness badge on the Inventory list, without
-    # a separate call per row.
+    # a separate call per row. found=True only (design doc §30) — a "searched,
+    # nothing there" row is a real attempt worth showing in the detail modal,
+    # but must never count toward "N fields found," or a re-run that fails to
+    # find anything new would still misleadingly bump the completeness count.
     enrichment_stats_result = await session.execute(
         select(
             PropguruInventoryEnrichment.inventory_id,
             func.count(),
             func.max(PropguruInventoryEnrichment.scraped_at),
-        ).group_by(PropguruInventoryEnrichment.inventory_id)
+        )
+        .where(PropguruInventoryEnrichment.found == True)
+        .group_by(PropguruInventoryEnrichment.inventory_id)
     )
     enrichment_stats = {row[0]: (row[1], row[2]) for row in enrichment_stats_result.all()}
 
@@ -777,7 +899,8 @@ async def list_inventory(
     # reference.builder doesn't have to mean a blank list cell.
     builder_enrichment_result = await session.execute(
         select(PropguruInventoryEnrichment.inventory_id, PropguruInventoryEnrichment.value).where(
-            PropguruInventoryEnrichment.field_name == "builder"
+            PropguruInventoryEnrichment.field_name == "builder",
+            PropguruInventoryEnrichment.found == True,
         )
     )
     builder_enrichment = dict(builder_enrichment_result.all())
@@ -866,6 +989,7 @@ def _enrichment_out(e: PropguruInventoryEnrichment) -> dict[str, Any]:
         "confidence": e.confidence,
         "source_url": e.source_url,
         "source_type": e.source_type,
+        "found": e.found,
         "scraped_at": e.scraped_at.isoformat() if e.scraped_at else None,
         "verified_by_analyst": e.verified_by_analyst,
         "verified_at": e.verified_at.isoformat() if e.verified_at else None,
@@ -878,6 +1002,9 @@ class SaveEnrichmentRequest(BaseModel):
     confidence: float | None = None
     source_url: str | None = None
     source_type: str = "web_search"
+    # False = "searched this field, found nothing" — a real, persisted
+    # attempt, not a skip. Design doc §30.
+    found: bool = True
 
 
 class VerifyEnrichmentRequest(BaseModel):
@@ -955,6 +1082,14 @@ async def save_inventory_enrichment(
     value (§5.2). An analyst-verified field is protected from being silently
     overwritten by a later scrape — same discipline as source='analyst' scores
     elsewhere in this app."""
+    # Guardrail, not just a prompt instruction (design doc §30) — caught live:
+    # the enrichment agent, told to call this with found=false and value
+    # omitted when nothing was found, instead sometimes called it with
+    # found=true (the default) and value="" for the same case. Trusting the
+    # agent to always pass `found` correctly isn't robust enough on its own —
+    # see _normalize_enrichment_write.
+    effective_value, effective_found = _normalize_enrichment_write(req.value, req.found)
+
     ref = (
         await session.execute(
             select(PropguruInventoryReference).where(
@@ -977,27 +1112,63 @@ async def save_inventory_enrichment(
     ).scalar_one_or_none()
 
     if existing and existing.verified_by_analyst:
-        return _enrichment_out(existing)  # protected — no-op
+        # Protected — the enrichment ROW itself is a no-op (never overwrite a
+        # verified value). That protection is unrelated to whether the
+        # property has already picked up this value, though — an
+        # already-verified builder/facing is exactly as safe to propagate as
+        # a freshly-scraped one, so still run the backfill using the
+        # existing (unchanged) value. Caught live 2026-07-31: without this,
+        # re-triggering enrichment for an already-verified field silently
+        # never backfilled the property, which is how CRIT-032 kept showing
+        # "builder unknown" even after the fix below was first written.
+        await _backfill_property_from_enrichment(
+            session, inventory_id, req.field_name, existing.value
+        )
+        await session.commit()
+        return _enrichment_out(existing)
+
+    if not effective_found and existing and existing.found:
+        # Never let a "not found this time" attempt downgrade a field that
+        # was already genuinely found — a flaky search on a re-run must not
+        # erase real data. This is the "robust" half of design doc §30: a
+        # re-run can only add/confirm information, never regress it.
+        await session.commit()  # no-op, but keeps behavior consistent with the branch above
+        return _enrichment_out(existing)
 
     now = datetime.now(UTC)
+    # Confidence/source only mean anything for a genuinely found value — a
+    # "not found" row should never carry a stale/misleading confidence score
+    # or source pointing at a search that didn't actually answer the question.
+    effective_confidence = req.confidence if effective_found else None
+    effective_source_url = req.source_url if effective_found else None
     if existing:
-        existing.value = req.value
-        existing.confidence = req.confidence
-        existing.source_url = req.source_url
+        existing.value = effective_value
+        existing.confidence = effective_confidence
+        existing.source_url = effective_source_url
         existing.source_type = req.source_type
+        existing.found = effective_found
         existing.scraped_at = now
         row = existing
     else:
         row = PropguruInventoryEnrichment(
             inventory_id=inventory_id,
             field_name=req.field_name,
-            value=req.value,
-            confidence=req.confidence,
-            source_url=req.source_url,
+            value=effective_value,
+            confidence=effective_confidence,
+            source_url=effective_source_url,
             source_type=req.source_type,
+            found=effective_found,
             scraped_at=now,
         )
         session.add(row)
+
+    # Backfill onto the linked property, if one already exists and its own
+    # column is still empty (design doc §28) — closes the "enrichment ran
+    # AFTER the deal was already created" half of the propagation gap. The
+    # other half (enrichment ran BEFORE deal creation) is handled in
+    # create_deal_from_inventory.
+    await _backfill_property_from_enrichment(session, inventory_id, req.field_name, effective_value)
+
     await session.commit()
     await session.refresh(row)
     return _enrichment_out(row)
@@ -1011,8 +1182,10 @@ async def verify_inventory_enrichment(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    """Analyst confirms (or corrects) a scraped field. Once verified, the
-    field is protected from being overwritten by a future scrape."""
+    """Analyst confirms (or corrects) a scraped field, or manually adds a
+    value for a field that was never found (found=false, or no row at all —
+    design doc §30). Once verified, the field is protected from being
+    overwritten by a future scrape."""
     row = (
         await session.execute(
             select(PropguruInventoryEnrichment).where(
@@ -1022,12 +1195,24 @@ async def verify_inventory_enrichment(
         )
     ).scalar_one_or_none()
     if not row:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No enrichment field '{field_name}' found for inventory '{inventory_id}'",
+        if req.value is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"No enrichment field '{field_name}' found for inventory '{inventory_id}' "
+                f"— nothing to verify. Provide a value to add one manually.",
+            )
+        row = PropguruInventoryEnrichment(
+            inventory_id=inventory_id,
+            field_name=field_name,
+            value=req.value,
+            confidence=1.0,
+            source_type="analyst",
+            found=True,
         )
-    if req.value is not None:
+        session.add(row)
+    elif req.value is not None:
         row.value = req.value
+        row.found = True  # a manually-corrected/added value is now genuinely known
     row.verified_by_analyst = True
     row.verified_at = datetime.now(UTC)
     await session.commit()

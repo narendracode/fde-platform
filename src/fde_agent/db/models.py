@@ -970,8 +970,11 @@ class PropguruInventoryEnrichment(Base):
     value: Mapped[str | None] = mapped_column(Text)
     confidence: Mapped[float | None] = mapped_column(Float)
     source_url: Mapped[str | None] = mapped_column(String(500))
-    # 99acres | housing | web_search | mysql_native
+    # 99acres | housing | web_search | mysql_native | analyst
     source_type: Mapped[str] = mapped_column(String(20), default="web_search")
+    # False = a real, persisted "searched, nothing there" attempt — distinct
+    # from no row existing at all (never attempted). See design doc §30.
+    found: Mapped[bool] = mapped_column(Boolean, default=True)
     scraped_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     # Analyst-verified fields are protected from being silently overwritten by
     # a later scrape — same HITL discipline as source="analyst" scores elsewhere.
