@@ -93,8 +93,17 @@
   <!-- Evaluation Criteria -->
   <div class="panel active" id="panel-criteria">
     <div class="panel-header">
-      <span class="panel-title">Evaluation Criteria (30 Data Points)</span>
+      <span class="panel-title">Evaluation Criteria</span>
       <span class="panel-count" id="criteria-count"></span>
+    </div>
+    <p style="font-size:12px;color:#6b7280;margin:-8px 0 12px">
+      The scoring rubric that feeds every evaluation's weighted price factor. Add a criterion as
+      the business identifies a new signal worth scoring; deactivate one that's no longer relevant
+      instead of deleting it, so past reports keep their history. Delete is only allowed for a
+      criterion that's never actually been scored on any report.
+    </p>
+    <div class="panel-toolbar">
+      <button class="btn btn-primary btn-sm" onclick="openCriterionModal()">+ Add Criterion</button>
     </div>
     <div id="criteria-table"><div class="empty"><span class="spinner"></span></div></div>
   </div>
@@ -123,7 +132,8 @@
     <input type="hidden" id="bre-f-original-code">
     <div class="field">
       <label>Rule Code</label>
-      <input id="bre-f-code" placeholder="BRE-004">
+      <input id="bre-f-code">
+      <div class="field-hint" id="bre-f-code-hint"></div>
     </div>
     <div class="field">
       <label>Name</label>
@@ -219,23 +229,44 @@
   </div>
 </div>
 
-<!-- Criterion Edit Modal -->
+<!-- Criterion Create/Edit Modal -->
 <div class="modal-backdrop" id="criterion-modal">
   <div class="modal">
-    <h3>Edit Criterion</h3>
-    <input type="hidden" id="crit-f-code">
+    <h3 id="crit-modal-title">Add Criterion</h3>
+    <input type="hidden" id="crit-f-original-code">
     <div class="field">
-      <label id="crit-f-title" style="font-weight:700;color:#1a1a2e"></label>
+      <label>Criterion Code</label>
+      <input id="crit-f-code">
+      <div class="field-hint" id="crit-f-code-hint"></div>
     </div>
     <div class="field">
-      <label>Weight (importance, 0–10)</label>
-      <input id="crit-f-weight" type="number" step="0.5" min="0" max="10">
+      <label>Name</label>
+      <input id="crit-f-name" placeholder="EV Charging Point">
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>Category</label>
+        <select id="crit-f-category"></select>
+      </div>
+      <div class="field">
+        <label>Scoring Type</label>
+        <select id="crit-f-scoring-type">
+          <option value="boolean">Yes / No</option>
+          <option value="scale_1_5">Scale 1–5</option>
+          <option value="proximity_km">Proximity (km)</option>
+        </select>
+        <div class="field-hint" id="crit-f-scoring-type-hint"></div>
+      </div>
+    </div>
+    <div class="field">
+      <label>Weight (importance, &gt; 0)</label>
+      <input id="crit-f-weight" type="number" step="0.5" min="0.5" max="10">
     </div>
     <div class="field">
       <label>Description</label>
       <textarea id="crit-f-description" rows="3"></textarea>
     </div>
-    <div class="field field-checkbox">
+    <div class="field field-checkbox" id="crit-f-active-wrap" style="display:none">
       <input type="checkbox" id="crit-f-active">
       <label style="margin:0">Active</label>
     </div>
@@ -252,6 +283,21 @@
 const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
 const TABS = ['criteria', 'bre'];
 let _loaded = { criteria: false, bre: false };
+
+// Client-side mirror of master.py's _next_sequential_code, used only to show
+// a reassuring preview in the disabled Code field — the actual value that
+// gets saved always comes from the server (never sent in the create
+// payload), so a stale/racy preview here can never cause a wrong save.
+function previewNextCode(existingCodes, prefix) {
+  let maxN = 0;
+  const lead = `${prefix}-`;
+  existingCodes.forEach(code => {
+    if (!code.startsWith(lead)) return;
+    const m = code.slice(lead.length).match(/^(\d+)$/);
+    if (m) maxN = Math.max(maxN, parseInt(m[1], 10));
+  });
+  return `${prefix}-${String(maxN + 1).padStart(3, '0')}`;
+}
 
 function toast(msg, ok = true) {
   const t = document.getElementById('toast');
@@ -297,6 +343,17 @@ function scoringTypeLabel(t) {
   return { boolean: 'Yes / No', scale_1_5: 'Scale 1–5', proximity_km: 'Proximity (km)' }[t] || t;
 }
 
+// Shared with the Add/Edit Criterion modal's Category dropdown — must match
+// master.py's VALID_CRITERIA_CATEGORIES exactly. vastu (CRIT-031) and
+// reputation (CRIT-032..034) are manually-triggered, optional categories
+// (design doc §5.1.1/§11 Phase 0/9) — shown here too so Ops can see/adjust
+// their weights, even though they're scored on demand.
+const CRITERIA_CATEGORIES = ['amenity', 'location', 'property', 'society', 'vastu', 'reputation'];
+const CRITERIA_CAT_LABELS = {
+  amenity: 'Amenities', location: 'Location Connectivity', property: 'Property Attributes',
+  society: 'Building / Society', vastu: 'Vastu Compliance', reputation: 'Reputation & Market Signals',
+};
+
 let _criteriaByCode = {};
 
 async function loadCriteria() {
@@ -306,33 +363,37 @@ async function loadCriteria() {
   _criteriaByCode = {};
   data.forEach(c => _criteriaByCode[c.criterion_code] = c);
   document.getElementById('criteria-count').textContent = `${data.length} criteria`;
-  if (!data.length) { document.getElementById('criteria-table').innerHTML = '<div class="empty">No data — run seed first</div>'; return; }
+  if (!data.length) { document.getElementById('criteria-table').innerHTML = '<div class="empty">No criteria yet — click "+ Add Criterion" above</div>'; return; }
 
-  // vastu (CRIT-031) and reputation (CRIT-032..034) are manually-triggered,
-  // optional categories (design doc §5.1.1/§11 Phase 0/9) — shown here too so
-  // Ops can see/adjust their weights, even though they're scored on demand.
-  const categories = ['amenity', 'location', 'property', 'society', 'vastu', 'reputation'];
-  const catLabels = {
-    amenity: 'Amenities', location: 'Location Connectivity', property: 'Property Attributes',
-    society: 'Building / Society', vastu: 'Vastu Compliance', reputation: 'Reputation & Market Signals',
-  };
-  let rows = '';
-  categories.forEach(cat => {
-    const items = data.filter(d => d.category === cat);
-    if (!items.length) return;
-    rows += `<tr class="category-header"><td colspan="7">${catLabels[cat]} (${items.length})</td></tr>`;
-    items.forEach(c => {
-      rows += `<tr>
+  const rowHtml = c => `<tr>
         <td style="color:#6b7280;font-size:12px">${c.criterion_code}</td>
         <td><strong>${c.name}</strong></td>
         <td>${categoryBadge(c.category)}</td>
         <td>${weightBar(c.weight)}</td>
         <td>${scoringTypeLabel(c.scoring_type)}</td>
         <td><span class="badge ${c.is_active ? 'badge-active' : 'badge-inactive'}">${c.is_active ? 'active' : 'inactive'}</span></td>
-        <td><button class="link-btn" onclick="openCriterionModal('${c.criterion_code}')">Edit</button></td>
+        <td>
+          <button class="link-btn" onclick="openCriterionModal('${c.criterion_code}')">Edit</button>
+          <button class="link-btn" style="color:#dc2626;margin-left:8px" onclick="deleteCriterion('${c.criterion_code}')">Delete</button>
+        </td>
       </tr>`;
-    });
+
+  let rows = '';
+  CRITERIA_CATEGORIES.forEach(cat => {
+    const items = data.filter(d => d.category === cat);
+    if (!items.length) return;
+    rows += `<tr class="category-header"><td colspan="7">${CRITERIA_CAT_LABELS[cat]} (${items.length})</td></tr>`;
+    items.forEach(c => rows += rowHtml(c));
   });
+  // Defense in depth: a criterion whose category isn't one of the known ones
+  // (shouldn't happen — POST/PUT both validate against VALID_CRITERIA_CATEGORIES
+  // — but could exist from data seeded before that validation existed) still
+  // gets shown rather than silently vanishing from the table.
+  const other = data.filter(d => !CRITERIA_CATEGORIES.includes(d.category));
+  if (other.length) {
+    rows += `<tr class="category-header"><td colspan="7">Other (${other.length})</td></tr>`;
+    other.forEach(c => rows += rowHtml(c));
+  }
 
   document.getElementById('criteria-table').innerHTML = `
     <table>
@@ -344,43 +405,108 @@ async function loadCriteria() {
 }
 
 function openCriterionModal(code) {
-  const c = _criteriaByCode[code];
-  if (!c) return;
-  document.getElementById('crit-f-code').value = code;
-  document.getElementById('crit-f-title').textContent = `${c.criterion_code} — ${c.name}`;
-  document.getElementById('crit-f-weight').value = c.weight;
-  document.getElementById('crit-f-description').value = c.description || '';
-  document.getElementById('crit-f-active').checked = !!c.is_active;
+  const isEdit = !!code;
+  const c = isEdit ? _criteriaByCode[code] : null;
+  if (isEdit && !c) return;
+
+  document.getElementById('crit-modal-title').textContent = isEdit ? `Edit ${code}` : 'Add Criterion';
+  document.getElementById('crit-f-original-code').value = isEdit ? code : '';
+
+  const categorySelect = document.getElementById('crit-f-category');
+  categorySelect.innerHTML = CRITERIA_CATEGORIES.map(cat =>
+    `<option value="${cat}">${CRITERIA_CAT_LABELS[cat]}</option>`).join('');
+
+  // Code is auto-assigned by the server on create (next "CRIT-NNN") — the
+  // field is shown disabled with a live preview purely for reassurance; the
+  // create payload never sends criterion_code, so the server's own count
+  // (not this possibly-stale client-side preview) is what's authoritative.
+  document.getElementById('crit-f-code').value = isEdit
+    ? c.criterion_code : previewNextCode(Object.keys(_criteriaByCode), 'CRIT');
+  document.getElementById('crit-f-code').disabled = true; // always disabled — auto-assigned or immutable
+  document.getElementById('crit-f-code-hint').textContent = isEdit
+    ? '' : 'Auto-assigned on save.';
+
+  document.getElementById('crit-f-name').value = isEdit ? c.name : '';
+  categorySelect.value = isEdit ? c.category : CRITERIA_CATEGORIES[0];
+
+  const scoringSelect = document.getElementById('crit-f-scoring-type');
+  scoringSelect.value = isEdit ? c.scoring_type : 'scale_1_5';
+  scoringSelect.disabled = isEdit; // immutable — see UpdateCriterion's docstring
+  document.getElementById('crit-f-scoring-type-hint').textContent = isEdit
+    ? 'Scoring type can\'t be changed after creation — delete and recreate instead.' : '';
+
+  document.getElementById('crit-f-weight').value = isEdit ? c.weight : 3;
+  document.getElementById('crit-f-description').value = isEdit ? (c.description || '') : '';
+
+  document.getElementById('crit-f-active-wrap').style.display = isEdit ? 'flex' : 'none';
+  document.getElementById('crit-f-active').checked = isEdit ? !!c.is_active : true;
+
   document.getElementById('criterion-modal').classList.add('open');
+}
+
+async function deleteCriterion(code) {
+  if (!confirm(`Delete ${code}? This only works if it's never been scored on any report — otherwise deactivate it instead from the Edit dialog.`)) return;
+  const r = await fetch(`/api/v1/propguru/evaluation-criteria/${code}`, {
+    method: 'DELETE', headers: H,
+  });
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) {
+    toast(d.warning ? `${code} deleted — ${d.warning}` : `${code} deleted`);
+    _loaded.criteria = false;
+    await loadCriteria();
+  } else {
+    toast(d.detail || 'Failed to delete criterion', false);
+  }
 }
 
 function closeCriterionModal() {
   document.getElementById('criterion-modal').classList.remove('open');
+  document.getElementById('crit-f-scoring-type').disabled = false;
 }
 
 async function submitCriterion() {
-  const code = document.getElementById('crit-f-code').value;
+  const originalCode = document.getElementById('crit-f-original-code').value;
+  const isEdit = !!originalCode;
   const btn = document.getElementById('crit-submit-btn');
   btn.disabled = true;
   btn.textContent = 'Saving…';
-  const r = await fetch(`/api/v1/propguru/evaluation-criteria/${code}`, {
-    method: 'PUT', headers: H,
-    body: JSON.stringify({
-      weight: parseFloat(document.getElementById('crit-f-weight').value),
-      description: document.getElementById('crit-f-description').value || null,
-      is_active: document.getElementById('crit-f-active').checked,
-    }),
-  });
-  const d = await r.json();
+
+  let resp;
+  if (isEdit) {
+    resp = await fetch(`/api/v1/propguru/evaluation-criteria/${originalCode}`, {
+      method: 'PUT', headers: H,
+      body: JSON.stringify({
+        name: document.getElementById('crit-f-name').value,
+        category: document.getElementById('crit-f-category').value,
+        weight: parseFloat(document.getElementById('crit-f-weight').value),
+        description: document.getElementById('crit-f-description').value || null,
+        is_active: document.getElementById('crit-f-active').checked,
+      }),
+    });
+  } else {
+    resp = await fetch('/api/v1/propguru/evaluation-criteria', {
+      method: 'POST', headers: H,
+      body: JSON.stringify({
+        // criterion_code intentionally omitted — server auto-assigns the next CRIT-NNN.
+        name: document.getElementById('crit-f-name').value,
+        category: document.getElementById('crit-f-category').value,
+        scoring_type: document.getElementById('crit-f-scoring-type').value,
+        weight: parseFloat(document.getElementById('crit-f-weight').value),
+        description: document.getElementById('crit-f-description').value || null,
+      }),
+    });
+  }
+
+  const d = await resp.json().catch(() => ({}));
   btn.disabled = false;
   btn.textContent = 'Save';
-  if (r.ok) {
+  if (resp.ok) {
     closeCriterionModal();
-    toast(`${code} updated`);
+    toast(isEdit ? `${d.criterion_code} updated` : `${d.criterion_code} added`);
     _loaded.criteria = false;
     await loadCriteria();
   } else {
-    toast(d.detail || 'Failed to update criterion', false);
+    toast(d.detail || `Failed to ${isEdit ? 'update' : 'add'} criterion`, false);
   }
 }
 
@@ -477,8 +603,13 @@ function openBreModal(ruleCode) {
   document.getElementById('bre-modal-title').textContent = isEdit ? `Edit ${ruleCode}` : 'Add BRE Rule';
   document.getElementById('bre-f-original-code').value = isEdit ? ruleCode : '';
 
-  document.getElementById('bre-f-code').value = isEdit ? rule.rule_code : '';
-  document.getElementById('bre-f-code').disabled = isEdit; // rule_code is immutable after creation
+  // Code is auto-assigned by the server on create (next "BRE-NNN") — shown
+  // disabled with a live preview, same reassurance-only pattern as the
+  // Criterion modal's Code field (the create payload never sends rule_code).
+  document.getElementById('bre-f-code').value = isEdit
+    ? rule.rule_code : previewNextCode(Object.keys(_breRulesByCode), 'BRE');
+  document.getElementById('bre-f-code').disabled = true; // always disabled — auto-assigned or immutable
+  document.getElementById('bre-f-code-hint').textContent = isEdit ? '' : 'Auto-assigned on save.';
   document.getElementById('bre-f-name').value = isEdit ? rule.name : '';
   document.getElementById('bre-f-description').value = isEdit ? (rule.description || '') : '';
 
@@ -524,7 +655,6 @@ function openBreModal(ruleCode) {
 
 function closeBreModal() {
   document.getElementById('bre-modal').classList.remove('open');
-  document.getElementById('bre-f-code').disabled = false;
   document.getElementById('bre-f-scope').disabled = false;
 }
 
@@ -569,7 +699,7 @@ async function submitBreRule() {
     resp = await fetch('/api/v1/propguru/bre-rules', {
       method: 'POST', headers: H,
       body: JSON.stringify({
-        rule_code: document.getElementById('bre-f-code').value,
+        // rule_code intentionally omitted — server auto-assigns the next BRE-NNN.
         name: document.getElementById('bre-f-name').value,
         description: document.getElementById('bre-f-description').value || null,
         scope,

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
@@ -16,6 +17,7 @@ from fde_agent.db.models import (
     PropguruChannelPartner,
     PropguruCityScore,
     PropguruEvaluationCriteria,
+    PropguruEvaluationScore,
     PropguruLocalityScore,
     PropguruMarketComp,
     PropguruProperty,
@@ -24,6 +26,69 @@ from fde_agent.db.mysql_session import get_mysql_session
 from fde_agent.db.session import get_session
 
 router = APIRouter(prefix="/api/v1/propguru", tags=["propguru"])
+
+# Evaluation criteria are business-owned rubric rows, expected to grow/shrink
+# over time as new scoring dimensions are added (design doc §26). New
+# categories/scoring types are deliberately NOT free-text: several other
+# modules key off these exact strings (propguru_verifier.OPTIONAL_CATEGORIES,
+# evaluation.py's category-grouping list, rules.html's category badges/labels,
+# calculate_price's normalize() switch) and silently mis-render or
+# mis-normalize on an unrecognized value rather than erroring — see the
+# "reputation" category-grouping bug fixed 2026-07-31 for a concrete example
+# of what happens when one of those lists drifts. Adding a genuinely new
+# category/scoring type requires updating those call sites too, not just
+# inserting a row here.
+VALID_CRITERIA_CATEGORIES = {"amenity", "location", "property", "society", "vastu", "reputation"}
+VALID_SCORING_TYPES = {"boolean", "scale_1_5", "proximity_km"}
+
+
+def _validate_criterion_category(category: str) -> None:
+    if category not in VALID_CRITERIA_CATEGORIES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown category '{category}'. Must be one of: "
+            f"{sorted(VALID_CRITERIA_CATEGORIES)}. A genuinely new category needs code changes "
+            f"beyond this row (grouping/verifier/frontend all key off the known set) — see "
+            f"CLAUDE.md.",
+        )
+
+
+def _validate_criterion_scoring_type(scoring_type: str) -> None:
+    if scoring_type not in VALID_SCORING_TYPES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unknown scoring_type '{scoring_type}'. Must be one of: "
+            f"{sorted(VALID_SCORING_TYPES)}.",
+        )
+
+
+def _normalize_criterion_code(code: str) -> str:
+    return code.strip().upper()
+
+
+def _next_sort_order(existing_sort_orders: list[int | None]) -> int:
+    """Pure — picks the next sort_order so a new criterion lands at the end of the table."""
+    present = [o for o in existing_sort_orders if o is not None]
+    return (max(present) + 1) if present else 0
+
+
+_CODE_SUFFIX_RE = re.compile(r"^(\d+)$")
+
+
+def _next_sequential_code(existing_codes: list[str], prefix: str, width: int = 3) -> str:
+    """Pure — auto-assigns the next "<PREFIX>-NNN" code (criteria/BRE rules both use this
+    convention). Only codes matching "<prefix>-<digits>" exactly count toward the max; a
+    hand-entered non-standard code (e.g. an old test row) is ignored rather than breaking
+    the sequence or crashing on a non-numeric suffix."""
+    max_n = 0
+    lead = f"{prefix}-"
+    for code in existing_codes:
+        if not code.startswith(lead):
+            continue
+        m = _CODE_SUFFIX_RE.match(code[len(lead) :])
+        if m:
+            max_n = max(max_n, int(m.group(1)))
+    return f"{prefix}-{max_n + 1:0{width}d}"
 
 
 # ── Serializers ────────────────────────────────────────────────────────────────
@@ -359,14 +424,38 @@ class UpdateProperty(BaseModel):
     builder: str | None = None
 
 
+class CreateCriterion(BaseModel):
+    # Auto-assigned server-side (next "CRIT-NNN") when omitted — the UI never
+    # sends this; kept optional (not removed) so a scripted/API caller can
+    # still request a specific code if it genuinely needs one.
+    criterion_code: str | None = None
+    name: str
+    category: str
+    scoring_type: str
+    weight: float
+    description: str | None = None
+    is_active: bool = True
+    sort_order: int | None = None
+
+
 class UpdateCriterion(BaseModel):
+    # criterion_code and scoring_type are deliberately not editable here — same
+    # immutable-after-creation discipline as BreRule.scope (see UpdateBreRule).
+    # Changing scoring_type on a criterion with existing historical scores would
+    # silently invalidate those scores' meaning (e.g. a boolean 0/1 re-read as a
+    # scale_1_5 value) without any code path noticing. Delete and recreate
+    # instead if a criterion's scoring type was genuinely wrong.
+    name: str | None = None
+    category: str | None = None
     weight: float | None = None
     description: str | None = None
     is_active: bool | None = None
 
 
 class CreateBreRule(BaseModel):
-    rule_code: str
+    # Auto-assigned server-side (next "BRE-NNN") when omitted — same pattern
+    # as CreateCriterion.criterion_code above.
+    rule_code: str | None = None
     name: str
     description: str | None = None
     scope: str  # price_x | price_y | price_z | confidence | score:<CRITERION_CODE>
@@ -526,6 +615,91 @@ async def list_evaluation_criteria(
     return [_criteria_out(c) for c in rows]
 
 
+async def _resolve_criterion(
+    session: AsyncSession, criterion_id: str
+) -> PropguruEvaluationCriteria | None:
+    try:
+        uid = uuid.UUID(criterion_id)
+        return (
+            await session.execute(
+                select(PropguruEvaluationCriteria).where(PropguruEvaluationCriteria.id == uid)
+            )
+        ).scalar_one_or_none()
+    except ValueError:
+        return (
+            await session.execute(
+                select(PropguruEvaluationCriteria).where(
+                    PropguruEvaluationCriteria.criterion_code == criterion_id
+                )
+            )
+        ).scalar_one_or_none()
+
+
+@router.post("/evaluation-criteria", status_code=201)
+async def create_criterion(
+    req: CreateCriterion,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Add a new evaluation criterion (design doc §26 — the rubric is expected to
+    grow as the business evolves). Flows into calculate_price's weighted score_factor
+    and pre_evaluate/propguru-scorer's coverage exactly like every seeded criterion —
+    no other code change is needed to have a new criterion actually count."""
+    if req.criterion_code:
+        code = _normalize_criterion_code(req.criterion_code)
+    else:
+        existing_codes = (
+            (await session.execute(select(PropguruEvaluationCriteria.criterion_code)))
+            .scalars()
+            .all()
+        )
+        code = _next_sequential_code(list(existing_codes), "CRIT")
+    _validate_criterion_category(req.category)
+    _validate_criterion_scoring_type(req.scoring_type)
+    if req.weight <= 0:
+        raise HTTPException(status_code=422, detail="weight must be greater than 0")
+
+    existing = (
+        await session.execute(
+            select(PropguruEvaluationCriteria).where(
+                PropguruEvaluationCriteria.criterion_code == code
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Criterion '{code}' already exists")
+
+    sort_order = req.sort_order
+    if sort_order is None:
+        existing_orders = (
+            (
+                await session.execute(
+                    select(PropguruEvaluationCriteria.sort_order).where(
+                        PropguruEvaluationCriteria.category == req.category
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        sort_order = _next_sort_order(list(existing_orders))
+
+    crit = PropguruEvaluationCriteria(
+        criterion_code=code,
+        name=req.name,
+        category=req.category,
+        scoring_type=req.scoring_type,
+        weight=req.weight,
+        description=req.description,
+        is_active=req.is_active,
+        sort_order=sort_order,
+    )
+    session.add(crit)
+    await session.commit()
+    await session.refresh(crit)
+    return _criteria_out(crit)
+
+
 @router.put("/evaluation-criteria/{criterion_id}")
 async def update_criterion(
     criterion_id: str,
@@ -533,28 +707,84 @@ async def update_criterion(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    try:
-        uid = uuid.UUID(criterion_id)
-        crit = (
-            await session.execute(
-                select(PropguruEvaluationCriteria).where(PropguruEvaluationCriteria.id == uid)
-            )
-        ).scalar_one_or_none()
-    except ValueError:
-        crit = (
-            await session.execute(
-                select(PropguruEvaluationCriteria).where(
-                    PropguruEvaluationCriteria.criterion_code == criterion_id
-                )
-            )
-        ).scalar_one_or_none()
+    crit = await _resolve_criterion(session, criterion_id)
     if not crit:
         raise HTTPException(status_code=404, detail=f"Criterion '{criterion_id}' not found")
-    for field, value in req.model_dump(exclude_none=True).items():
+    updates = req.model_dump(exclude_none=True)
+    if "category" in updates:
+        _validate_criterion_category(updates["category"])
+    if "weight" in updates and updates["weight"] <= 0:
+        raise HTTPException(status_code=422, detail="weight must be greater than 0")
+    for field, value in updates.items():
         setattr(crit, field, value)
     await session.commit()
     await session.refresh(crit)
     return _criteria_out(crit)
+
+
+@router.delete("/evaluation-criteria/{criterion_id}")
+async def delete_criterion(
+    criterion_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Hard-delete a criterion — only when nothing references it.
+
+    Guarded, not open-ended: any historical `propguru_evaluation_scores` row
+    still pointing at this criterion blocks the delete (409), pointing the
+    caller at deactivating instead (`is_active=false`, already fully respected
+    by pre_evaluate/calculate_price/the code grader/propguru_get_criteria —
+    the safe, non-destructive way to "remove" a criterion from future
+    evaluations while preserving every past report's audit trail). This
+    mirrors the project's existing restraint elsewhere (BRE rule audit rows,
+    immutable AgentActions) rather than introducing a new cascade-delete.
+    """
+    crit = await _resolve_criterion(session, criterion_id)
+    if not crit:
+        raise HTTPException(status_code=404, detail=f"Criterion '{criterion_id}' not found")
+
+    score_count = (
+        await session.execute(
+            select(func.count(PropguruEvaluationScore.id)).where(
+                PropguruEvaluationScore.criterion_id == crit.id
+            )
+        )
+    ).scalar_one()
+    if score_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot delete '{crit.criterion_code}' — {score_count} historical score(s) "
+                f"still reference it across one or more evaluation reports. Deactivate it "
+                f"instead (is_active=false) to remove it from future evaluations without "
+                f"losing that history."
+            ),
+        )
+
+    referencing_rules = (
+        (
+            await session.execute(
+                select(PropguruBreRule.rule_code).where(
+                    PropguruBreRule.scope == f"score:{crit.criterion_code}"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    code = crit.criterion_code
+    await session.delete(crit)
+    await session.commit()
+
+    warning = None
+    if referencing_rules:
+        warning = (
+            f"BRE rule(s) {', '.join(referencing_rules)} were scoped to this criterion's score "
+            f"and will no longer fire — review/remove them on the BRE Rules tab if they're no "
+            f"longer meaningful."
+        )
+    return {"deleted": True, "criterion_code": code, "warning": warning}
 
 
 # ── BRE Rules endpoints (Phase 6, design doc §6) ───────────────────────────────
@@ -584,14 +814,18 @@ async def create_bre_rule(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    existing = (
-        await session.execute(
-            select(PropguruBreRule).where(PropguruBreRule.rule_code == req.rule_code)
-        )
-    ).scalar_one_or_none()
-    if existing:
-        raise HTTPException(status_code=409, detail=f"Rule code '{req.rule_code}' already exists")
-    rule = PropguruBreRule(**req.model_dump())
+    if req.rule_code:
+        code = req.rule_code.strip().upper()
+        existing = (
+            await session.execute(select(PropguruBreRule).where(PropguruBreRule.rule_code == code))
+        ).scalar_one_or_none()
+        if existing:
+            raise HTTPException(status_code=409, detail=f"Rule code '{code}' already exists")
+    else:
+        existing_codes = (await session.execute(select(PropguruBreRule.rule_code))).scalars().all()
+        code = _next_sequential_code(list(existing_codes), "BRE")
+
+    rule = PropguruBreRule(**{**req.model_dump(exclude={"rule_code"}), "rule_code": code})
     session.add(rule)
     await session.commit()
     await session.refresh(rule)
