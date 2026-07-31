@@ -26,6 +26,10 @@ def _ref(inventory_id: str, **overrides) -> PropguruInventoryReference:
         city_name="Bengaluru",
         locality_name="Whitefield",
         society_age_years=5,
+        # Only "Submitted" inventories are seedable as a fresh lead (design
+        # doc §21) — default the fixture to that so every other test's own
+        # overrides keep testing what they intend, not this filter.
+        inventory_status_name="Submitted",
     )
     defaults.update(overrides)
     return PropguruInventoryReference(**defaults)
@@ -74,6 +78,33 @@ class TestSelectSeedSample:
         refs = [_ref("INV-1", city_name=None)]
         sample = _select_seed_sample(refs)
         assert len(sample) == 1
+
+    def test_excludes_lost_status(self):
+        refs = [_ref("INV-1", inventory_status_name="Lost"), _ref("INV-2")]
+        sample = _select_seed_sample(refs)
+        assert [r.inventory_id for r in sample] == ["INV-2"]
+
+    def test_excludes_rejected_status(self):
+        # Real bug this guards against: DEAL-10000075 was seeded from a
+        # "Rejected" CRM inventory before this filter existed.
+        refs = [_ref("INV-1", inventory_status_name="Rejected"), _ref("INV-2")]
+        sample = _select_seed_sample(refs)
+        assert [r.inventory_id for r in sample] == ["INV-2"]
+
+    def test_excludes_negotiations_ongoing_status(self):
+        refs = [_ref("INV-1", inventory_status_name="Negotiations Ongoing"), _ref("INV-2")]
+        sample = _select_seed_sample(refs)
+        assert [r.inventory_id for r in sample] == ["INV-2"]
+
+    def test_excludes_none_status(self):
+        refs = [_ref("INV-1", inventory_status_name=None), _ref("INV-2")]
+        sample = _select_seed_sample(refs)
+        assert [r.inventory_id for r in sample] == ["INV-2"]
+
+    def test_includes_submitted_status(self):
+        refs = [_ref("INV-1", inventory_status_name="Submitted")]
+        sample = _select_seed_sample(refs)
+        assert [r.inventory_id for r in sample] == ["INV-1"]
 
 
 class TestMarketCompsForSample:

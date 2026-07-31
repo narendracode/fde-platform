@@ -64,11 +64,14 @@
     <div class="section-title">Data Management</div>
     <div class="card">
       <div class="info-box">
-        Seed inserts 34 evaluation criteria (Propguru's own scoring rubric — no CRM equivalent) and a
-        handful of demo rules, then syncs and promotes a real sample of properties/deals from MySQL
-        inventories (up to 12, capped at 3/city for variety), with market comps derived from that
-        same sample. Channel partners aren't seeded at all — each deal's real sourcing CP is read
-        live from MySQL and linked automatically. Seed is idempotent — safe to run multiple times.
+        Seed inserts 34 evaluation criteria (Propguru's own scoring rubric — no CRM equivalent), a
+        handful of demo BRE rules, and syncs the read-only inventory mirror from MySQL — market
+        comps and area scores are derived from a representative sample of that real inventory data
+        (up to 12, capped at 3/city, only "Submitted"-status). <strong>No properties or deals are
+        created by seed</strong> — promote whichever real inventories you want into deals yourself
+        via "+ Create Deal" on the <a href="/propguru/inventory">Inventory page</a>. Channel partners
+        aren't seeded either — every deal's real sourcing CP is read live from MySQL when you create
+        it. Seed is idempotent — safe to run multiple times.
       </div>
       <div class="control-row">
         <button class="btn btn-primary" id="seed-btn" onclick="runSeed()">
@@ -90,8 +93,10 @@
   <div class="section">
     <div class="section-title">Demo Scenarios</div>
     <div class="warning-box">
-      Run <strong>Seed Data</strong> before launching a scenario. Scenarios create evaluation-pending deals
-      that can be used to demonstrate the agent pipeline in Phase 2.
+      Scenarios pick among your <strong>existing</strong> inventory-sourced deals (by price/age) and
+      advance one to <em>evaluation_pending</em> — they don't create deals themselves. Run
+      <strong>Seed Data</strong> first, then create at least one deal via "+ Create Deal" on the
+      <a href="/propguru/inventory">Inventory page</a> before launching a scenario.
     </div>
     <div class="scenario-grid" id="scenario-grid">
       <div class="empty" style="grid-column:1/-1"><span class="spinner"></span></div>

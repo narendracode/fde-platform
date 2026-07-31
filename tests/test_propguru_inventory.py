@@ -13,10 +13,15 @@ from datetime import UTC, datetime, timedelta
 from fde_agent.api.routes.propguru.inventory import (
     ENRICHMENT_STALENESS_DAYS,
     _address_line1_for,
+    _apply_builder_enrichment_fallback,
     _compute_canonical_assignments,
     _deal_code_for,
+    _filter_inventory_by_deal_status,
+    _filter_inventory_by_readiness,
+    _filter_inventory_by_search,
     _group_key,
     _mandatory_fields_missing,
+    _paginate_items,
     _property_code_for,
     evaluate_inventory_readiness,
 )
@@ -221,3 +226,173 @@ class TestInventoryReadiness:
         # just confirm it doesn't raise and returns a sane, fresh-looking result.
         result = evaluate_inventory_readiness(2, datetime.now(UTC))
         assert result["ready"] is True
+
+
+def _item(**overrides) -> dict:
+    defaults = dict(
+        inventory_id="INV-1", inventory_name="Prestige Tech Vista", society_name="Prestige Tech Vista",
+        locality_name="Whitefield", builder="Prestige", readiness={"status": "ready", "ready": True},
+    )
+    defaults.update(overrides)
+    return defaults
+
+
+class TestFilterInventoryBySearch:
+    def test_no_search_returns_all(self):
+        items = [_item(inventory_id="A"), _item(inventory_id="B")]
+        assert _filter_inventory_by_search(items, None) == items
+        assert _filter_inventory_by_search(items, "") == items
+        assert _filter_inventory_by_search(items, "   ") == items
+
+    def test_matches_inventory_id(self):
+        items = [_item(inventory_id="KHFN0376"), _item(inventory_id="OTHER1")]
+        result = _filter_inventory_by_search(items, "khfn")
+        assert [i["inventory_id"] for i in result] == ["KHFN0376"]
+
+    def test_matches_society_name_case_insensitive(self):
+        items = [_item(inventory_id="A", society_name="Green Meadows"), _item(inventory_id="B", society_name="Blue Hills")]
+        result = _filter_inventory_by_search(items, "GREEN")
+        assert [i["inventory_id"] for i in result] == ["A"]
+
+    def test_matches_locality_name(self):
+        items = [_item(inventory_id="A", locality_name="Koramangala"), _item(inventory_id="B", locality_name="Indiranagar")]
+        result = _filter_inventory_by_search(items, "kora")
+        assert [i["inventory_id"] for i in result] == ["A"]
+
+    def test_matches_builder(self):
+        items = [_item(inventory_id="A", builder="Sobha"), _item(inventory_id="B", builder="Brigade")]
+        result = _filter_inventory_by_search(items, "sobha")
+        assert [i["inventory_id"] for i in result] == ["A"]
+
+    def test_no_match_returns_empty(self):
+        items = [_item(inventory_id="A")]
+        assert _filter_inventory_by_search(items, "nonexistent") == []
+
+    def test_handles_missing_or_none_fields_without_crashing(self):
+        items = [_item(inventory_id="A", builder=None, locality_name=None)]
+        result = _filter_inventory_by_search(items, "a")
+        assert len(result) == 1
+
+
+class TestFilterInventoryByReadiness:
+    def test_no_readiness_returns_all(self):
+        items = [_item(readiness={"status": "ready"}), _item(readiness={"status": "stale"})]
+        assert _filter_inventory_by_readiness(items, None) == items
+
+    def test_filters_to_matching_status(self):
+        items = [
+            _item(inventory_id="A", readiness={"status": "ready"}),
+            _item(inventory_id="B", readiness={"status": "stale"}),
+            _item(inventory_id="C", readiness={"status": "synced"}),
+        ]
+        result = _filter_inventory_by_readiness(items, "stale")
+        assert [i["inventory_id"] for i in result] == ["B"]
+
+    def test_handles_missing_readiness_without_crashing(self):
+        items = [_item(inventory_id="A", readiness=None)]
+        assert _filter_inventory_by_readiness(items, "ready") == []
+
+
+class TestPaginateItems:
+    def test_first_page(self):
+        items = list(range(10))
+        page_items, total_pages = _paginate_items(items, page=1, page_size=4)
+        assert page_items == [0, 1, 2, 3]
+        assert total_pages == 3
+
+    def test_middle_page(self):
+        items = list(range(10))
+        page_items, total_pages = _paginate_items(items, page=2, page_size=4)
+        assert page_items == [4, 5, 6, 7]
+
+    def test_last_partial_page(self):
+        items = list(range(10))
+        page_items, total_pages = _paginate_items(items, page=3, page_size=4)
+        assert page_items == [8, 9]
+
+    def test_out_of_range_page_clamps_to_last(self):
+        items = list(range(10))
+        page_items, total_pages = _paginate_items(items, page=99, page_size=4)
+        assert page_items == [8, 9]
+        assert total_pages == 3
+
+    def test_page_zero_clamps_to_first(self):
+        items = list(range(10))
+        page_items, total_pages = _paginate_items(items, page=0, page_size=4)
+        assert page_items == [0, 1, 2, 3]
+
+    def test_empty_items(self):
+        page_items, total_pages = _paginate_items([], page=1, page_size=4)
+        assert page_items == []
+        assert total_pages == 1
+
+    def test_exact_multiple_of_page_size(self):
+        items = list(range(8))
+        page_items, total_pages = _paginate_items(items, page=2, page_size=4)
+        assert page_items == [4, 5, 6, 7]
+        assert total_pages == 2
+
+
+class TestApplyBuilderEnrichmentFallback:
+    def test_keeps_mirror_value_when_present(self):
+        item = {"builder": "Prestige"}
+        _apply_builder_enrichment_fallback(item, "Some Scraped Builder")
+        assert item["builder"] == "Prestige"
+        assert item["builder_source"] == "mirror"
+
+    def test_falls_back_when_mirror_is_empty_string(self):
+        # real data: inventory_societies.builder can be "" not just None
+        item = {"builder": ""}
+        _apply_builder_enrichment_fallback(item, "Gaurs Group")
+        assert item["builder"] == "Gaurs Group"
+        assert item["builder_source"] == "enrichment"
+
+    def test_falls_back_when_mirror_is_none(self):
+        item = {"builder": None}
+        _apply_builder_enrichment_fallback(item, "Gaurs Group")
+        assert item["builder"] == "Gaurs Group"
+        assert item["builder_source"] == "enrichment"
+
+    def test_no_enrichment_value_leaves_blank_as_mirror(self):
+        item = {"builder": ""}
+        _apply_builder_enrichment_fallback(item, None)
+        assert item["builder"] == ""
+        assert item["builder_source"] == "mirror"
+
+    def test_missing_builder_key_treated_as_empty(self):
+        item = {}
+        _apply_builder_enrichment_fallback(item, "Gaurs Group")
+        assert item["builder"] == "Gaurs Group"
+        assert item["builder_source"] == "enrichment"
+
+
+class TestFilterInventoryByDealStatus:
+    def test_none_returns_all(self):
+        items = [{"linked_deal_id": "x"}, {"linked_deal_id": None}]
+        assert _filter_inventory_by_deal_status(items, None) == items
+
+    def test_true_keeps_only_linked(self):
+        items = [
+            {"inventory_id": "A", "linked_deal_id": "deal-1"},
+            {"inventory_id": "B", "linked_deal_id": None},
+        ]
+        result = _filter_inventory_by_deal_status(items, True)
+        assert [i["inventory_id"] for i in result] == ["A"]
+
+    def test_false_keeps_only_unlinked(self):
+        items = [
+            {"inventory_id": "A", "linked_deal_id": "deal-1"},
+            {"inventory_id": "B", "linked_deal_id": None},
+        ]
+        result = _filter_inventory_by_deal_status(items, False)
+        assert [i["inventory_id"] for i in result] == ["B"]
+
+    def test_missing_key_treated_as_no_deal(self):
+        items = [{"inventory_id": "A"}]
+        assert _filter_inventory_by_deal_status(items, False) == items
+        assert _filter_inventory_by_deal_status(items, True) == []
+
+    def test_empty_string_treated_as_no_deal(self):
+        items = [{"inventory_id": "A", "linked_deal_id": ""}]
+        assert _filter_inventory_by_deal_status(items, False) == items
+        assert _filter_inventory_by_deal_status(items, True) == []

@@ -16,7 +16,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -123,6 +123,28 @@ def _reference_out(r: PropguruInventoryReference) -> dict[str, Any]:
         "synced_at": r.synced_at.isoformat() if r.synced_at else None,
         "sync_status": r.sync_status,
     }
+
+
+def _apply_builder_enrichment_fallback(
+    item: dict[str, Any], enrichment_builder_value: str | None
+) -> None:
+    """If the mirror's own `builder` (inventory_societies.builder in MySQL) is
+    empty — common, not just theoretical, see design doc §16 — fall back to a
+    scraped enrichment value so the Inventory list/detail views show
+    *something* useful instead of a blank. This is a read-time display
+    fallback only: `reference.builder` itself is never written to by
+    enrichment (§5.2's "never writes to the mirror" rule is unchanged), so
+    storage stays exactly as separated as before — only what's *displayed*
+    for the compact `builder` field now prefers a known value over a blank
+    one, the same "MySQL-native, enrichment fills the gap when missing"
+    convention already documented for total_floor/sunlight_score.
+    `item["builder_source"]` lets the UI mark a fallback value as scraped
+    rather than implying it's a confirmed CRM fact.
+    """
+    item["builder_source"] = "mirror"
+    if not item.get("builder") and enrichment_builder_value:
+        item["builder"] = enrichment_builder_value
+        item["builder_source"] = "enrichment"
 
 
 def _row_to_values(row: Any) -> dict[str, Any]:
@@ -606,15 +628,110 @@ async def create_deal_from_inventory(
     }
 
 
+# ── List: pagination, filtering, sorting ────────────────────────────────────
+# Added after the initial ship — the endpoint used to return every synced row
+# unpaginated (fine at Phase 1's ~700-row scale per the design doc, but a
+# real page shouldn't render hundreds of rows in one table). Sort/filter
+# fields are an explicit allowlist (never a raw column name from the client)
+# to keep this from becoming an arbitrary-order-by injection surface.
+
+_INVENTORY_SORT_FIELDS: dict[str, Any] = {
+    "synced_at": PropguruInventoryReference.synced_at,
+    "inventory_id": PropguruInventoryReference.inventory_id,
+    "asking_price": PropguruInventoryReference.initial_customer_asking_price,
+    "city": PropguruInventoryReference.city_name,
+    "status": PropguruInventoryReference.inventory_status_name,
+    "society_age_years": PropguruInventoryReference.society_age_years,
+}
+
+
+def _filter_inventory_by_search(
+    items: list[dict[str, Any]], search: str | None
+) -> list[dict[str, Any]]:
+    """Pure: case-insensitive substring match across the fields an Ops user
+    would actually search by. Operates on the already-serialized list (post
+    DB fetch), not a DB query — no DB access, unit-testable directly."""
+    needle = (search or "").strip().lower()
+    if not needle:
+        return items
+    fields = ("inventory_id", "inventory_name", "society_name", "locality_name", "builder")
+    return [item for item in items if any(needle in str(item.get(f) or "").lower() for f in fields)]
+
+
+def _filter_inventory_by_readiness(
+    items: list[dict[str, Any]], readiness: str | None
+) -> list[dict[str, Any]]:
+    """Pure: filter by the readiness.status already computed on each item
+    (synced|stale|ready — see evaluate_inventory_readiness)."""
+    if not readiness:
+        return items
+    return [item for item in items if (item.get("readiness") or {}).get("status") == readiness]
+
+
+def _filter_inventory_by_deal_status(
+    items: list[dict[str, Any]], has_deal: bool | None
+) -> list[dict[str, Any]]:
+    """Pure: filter by whether a deal has already been promoted from this
+    inventory (item["linked_deal_id"] is set by list_inventory before this
+    runs — see create_deal_from_inventory, §11 Phase 3)."""
+    if has_deal is None:
+        return items
+    return [item for item in items if bool(item.get("linked_deal_id")) == has_deal]
+
+
+def _paginate_items(
+    items: list[dict[str, Any]], page: int, page_size: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Pure: 1-indexed slice. Clamps an out-of-range page to the last valid
+    page rather than erroring or returning empty (a stale page number, e.g.
+    from a filter that shrank the result set, degrades gracefully)."""
+    total_pages = max(1, -(-len(items) // page_size))  # ceil division
+    page = min(max(1, page), total_pages)
+    start = (page - 1) * page_size
+    return items[start : start + page_size], total_pages
+
+
 @router.get("")
 async def list_inventory(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(25, ge=1, le=200),
+    city: str | None = Query(None),
+    status: str | None = Query(None),
+    readiness: str | None = Query(None),
+    search: str | None = Query(None),
+    has_deal: bool | None = Query(None),
+    sort_by: str = Query("synced_at"),
+    sort_dir: str = Query("desc"),
+    include_duplicates: bool = Query(False),
+    duplicate_group_key: str | None = Query(None),
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    result = await session.execute(
-        select(PropguruInventoryReference).order_by(PropguruInventoryReference.synced_at.desc())
-    )
-    refs = result.scalars().all()
+    """Paginated, filterable, sortable list of synced inventory.
+
+    Default view is canonical rows only — one per real unit (§3.5) — since
+    that's the meaningful unit to page/sort/filter over. Pass
+    duplicate_group_key to fetch every submission for one specific unit
+    instead (used by the "N duplicates — show" expand action on the list
+    page); that mode ignores pagination and returns the whole group.
+    include_duplicates=true includes every row (canonical and not) in the
+    main paginated list instead. has_deal=true/false filters to inventories
+    that have/haven't already been promoted into a propguru_deals row.
+    """
+    q = select(PropguruInventoryReference)
+    if duplicate_group_key:
+        q = q.where(PropguruInventoryReference.duplicate_group_key == duplicate_group_key)
+    elif not include_duplicates:
+        q = q.where(PropguruInventoryReference.is_canonical == True)
+    if city:
+        q = q.where(PropguruInventoryReference.city_name == city)
+    if status:
+        q = q.where(PropguruInventoryReference.inventory_status_name == status)
+
+    sort_col = _INVENTORY_SORT_FIELDS.get(sort_by, PropguruInventoryReference.synced_at)
+    q = q.order_by(sort_col.asc().nullslast() if sort_dir == "asc" else sort_col.desc().nullslast())
+
+    refs = (await session.execute(q)).scalars().all()
 
     # Look up already-created deals so the UI can offer "View Deal" instead of
     # "Create Deal" (Phase 3) — avoids accidentally promoting the same
@@ -644,6 +761,27 @@ async def list_inventory(
     )
     enrichment_stats = {row[0]: (row[1], row[2]) for row in enrichment_stats_result.all()}
 
+    # Duplicate-group sizes (Phase 2, §3.5) — across ALL rows, not just the
+    # canonical ones fetched above, so the list page knows whether a "N
+    # duplicates — show" link is even worth rendering without a separate
+    # lookup per row. Cheap group-by at this table's scale, same as enrichment_stats.
+    group_size_result = await session.execute(
+        select(PropguruInventoryReference.duplicate_group_key, func.count()).group_by(
+            PropguruInventoryReference.duplicate_group_key
+        )
+    )
+    group_sizes = dict(group_size_result.all())
+
+    # Builder-enrichment fallback (design doc §16/§19) — one cheap query for
+    # every inventory's scraped "builder" value, if any, so a blank
+    # reference.builder doesn't have to mean a blank list cell.
+    builder_enrichment_result = await session.execute(
+        select(PropguruInventoryEnrichment.inventory_id, PropguruInventoryEnrichment.value).where(
+            PropguruInventoryEnrichment.field_name == "builder"
+        )
+    )
+    builder_enrichment = dict(builder_enrichment_result.all())
+
     out = []
     for r in refs:
         item = _reference_out(r)
@@ -654,8 +792,49 @@ async def list_inventory(
         count, most_recent_scraped_at = enrichment_stats.get(r.inventory_id, (0, None))
         item["enrichment_count"] = count
         item["readiness"] = evaluate_inventory_readiness(count, most_recent_scraped_at)
+        item["duplicate_count"] = max(0, group_sizes.get(r.duplicate_group_key, 1) - 1)
+        _apply_builder_enrichment_fallback(item, builder_enrichment.get(r.inventory_id))
         out.append(item)
-    return out
+
+    out = _filter_inventory_by_search(out, search)
+    out = _filter_inventory_by_readiness(out, readiness)
+    out = _filter_inventory_by_deal_status(out, has_deal)
+
+    if duplicate_group_key:
+        # Single-group lookup — no pagination, no filter_options (the expand
+        # action already has the canonical row's data; it just needs siblings).
+        return {
+            "items": out,
+            "total": len(out),
+            "page": 1,
+            "page_size": max(len(out), 1),
+            "total_pages": 1,
+        }
+
+    page_items, total_pages = _paginate_items(out, page, page_size)
+
+    # Filter dropdown options computed from the full canonical set (never the
+    # filtered/paginated one) so choosing a filter doesn't shrink the other
+    # dropdown's own choices out from under the user.
+    option_rows = (
+        await session.execute(
+            select(
+                PropguruInventoryReference.city_name,
+                PropguruInventoryReference.inventory_status_name,
+            ).where(PropguruInventoryReference.is_canonical == True)
+        )
+    ).all()
+    cities = sorted({c for c, _ in option_rows if c})
+    statuses = sorted({s for _, s in option_rows if s})
+
+    return {
+        "items": page_items,
+        "total": len(out),
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "filter_options": {"cities": cities, "statuses": statuses},
+    }
 
 
 @router.get("/sync-runs")
@@ -739,6 +918,8 @@ async def get_inventory_detail(
     )
     result = _reference_out(ref)
     result["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
+    builder_enrichment_value = result["enrichment"].get("builder", {}).get("value")
+    _apply_builder_enrichment_fallback(result, builder_enrichment_value)
     return result
 
 

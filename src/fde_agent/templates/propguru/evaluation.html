@@ -7,14 +7,6 @@
   h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
   .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 20px; }
 
-  /* ── Stage filter tabs ── */
-  .stage-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; }
-  .stage-tab { padding: 6px 16px; border-radius: 20px; font-size: 12px; font-weight: 600;
-               cursor: pointer; border: 1px solid #e5e7eb; background: #fff; color: #6b7280;
-               transition: background .15s, color .15s; white-space: nowrap; }
-  .stage-tab:hover { border-color: #7c3aed; color: #7c3aed; }
-  .stage-tab.active { background: #7c3aed; color: #fff; border-color: #7c3aed; }
-
   /* ── Lifecycle legend ── */
   .lifecycle { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 10px;
                padding: 16px 20px; margin-bottom: 22px; }
@@ -39,17 +31,11 @@
   .lc-label { font-size: 12px; font-weight: 700; color: #1a1a2e; margin-bottom: 3px; }
   .lc-desc { font-size: 11px; color: #6b7280; line-height: 1.4; }
 
-  /* ── Deals table ── */
-  .deals-card { background: #fff; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,.07);
-                border: 1px solid #e5e7eb; overflow: hidden; margin-bottom: 24px; }
   table { width: 100%; border-collapse: collapse; }
   th { text-align: left; padding: 10px 14px; font-size: 10px; font-weight: 700; color: #9ca3af;
        text-transform: uppercase; background: #fafafa; border-bottom: 1px solid #eee; white-space: nowrap; }
   td { padding: 11px 14px; border-bottom: 1px solid #f5f5f5; font-size: 13px; vertical-align: middle; }
   tr:last-child td { border-bottom: none; }
-  tr.deal-row { cursor: pointer; }
-  tr.deal-row:hover td { background: #faf5ff; }
-  tr.deal-row.selected td { background: #f5f3ff; }
 
   .badge { display: inline-block; padding: 2px 9px; border-radius: 10px; font-size: 11px; font-weight: 700; }
   .badge-lead         { background: #f3f4f6; color: #6b7280; }
@@ -257,17 +243,10 @@
 {% block content %}
 <div class="main">
   <h2>Property Evaluation</h2>
-  <p class="subtitle">AI-driven property scoring across 31 criteria · Analyst review &amp; refinement</p>
-
-  <!-- Stage filter tabs -->
-  <div class="stage-tabs">
-    <div class="stage-tab active" data-stage="" onclick="setStage(this, '')">All Deals</div>
-    <div class="stage-tab" data-stage="lead" onclick="setStage(this, 'lead')">Not Evaluated</div>
-    <div class="stage-tab" data-stage="evaluation_pending" onclick="setStage(this, 'evaluation_pending')">Evaluation Pending</div>
-    <div class="stage-tab" data-stage="evaluation_done" onclick="setStage(this, 'evaluation_done')">Evaluation Done</div>
-    <div class="stage-tab" data-stage="listed" onclick="setStage(this, 'listed')">Listed</div>
-    <div class="stage-tab" data-stage="sold" onclick="setStage(this, 'sold')">Sold</div>
-  </div>
+  <p class="subtitle">
+    AI-driven property scoring across 31 criteria · Analyst review &amp; refinement ·
+    <a href="/propguru/deals" style="color:#7c3aed;font-weight:600;text-decoration:none">← Back to Deals</a>
+  </p>
 
   <!-- Evaluation lifecycle legend -->
   <div class="lifecycle">
@@ -332,18 +311,13 @@
     </div>
   </div>
 
-  <!-- Deals table -->
-  <div class="deals-card">
-    <div id="deals-table"><div class="empty"><span class="spinner"></span></div></div>
-  </div>
-
   <!-- Run status bar (shown while pipeline runs) -->
   <div class="run-status" id="run-status">
     <span class="spinner"></span>
     <span id="run-status-text">AI evaluation pipeline running…</span>
   </div>
 
-  <!-- Evaluation report panel (shown when a deal row is clicked) -->
+  <!-- Evaluation report panel (shown when ?deal_id= resolves to a report) -->
   <div class="report-area" id="report-area">
 
     <div class="report-header">
@@ -351,6 +325,7 @@
         <div>
           <div style="font-size:12px;color:#9ca3af;font-weight:500;margin-bottom:4px">
             <span id="rpt-deal-code" style="color:#374151;font-weight:600"></span>
+            <span id="rpt-stage-badge" style="margin-left:6px"></span>
           </div>
           <div id="rpt-status-badge"></div>
         </div>
@@ -429,7 +404,7 @@
   <!-- Empty / no-deal-selected state -->
   <div id="empty-state" class="empty"
        style="background:#fff;border-radius:10px;border:1px solid #e5e7eb;display:none">
-    Click a deal row above to view its evaluation report
+    No deal selected — go to <a href="/propguru/deals" style="color:#7c3aed;font-weight:600">the Deals page</a> to pick one.
   </div>
 </div>
 
@@ -467,8 +442,6 @@
 
 <script>
 const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
-let _allDeals = [];
-let _activeStage = '';
 let _currentDeal = null;
 let _currentReport = null;
 let _pollTimer = null;
@@ -547,75 +520,29 @@ function toast(msg, ok = true) {
 }
 function fmt(n) { return n != null ? '₹' + (n/100000).toFixed(1) + 'L' : '—'; }
 
-// ── Stage filter ───────────────────────────────────────────────────────────────
+// ── Page init — deal comes only from ?deal_id=, never from a local list ────────
+// (design doc note: evaluation.html used to render its own full deals table
+// with its own stage filter and its own Evaluate trigger, entirely duplicating
+// /propguru/deals. Slimmed down to a pure single-deal detail view — the
+// canonical pipeline list/filter/create/trigger lives on /deals now.)
 
-function setStage(el, stage) {
-  _activeStage = stage;
-  document.querySelectorAll('.stage-tab').forEach(t => t.classList.remove('active'));
-  el.classList.add('active');
-  renderDealsTable();
-}
-
-function renderDealsTable() {
-  const deals = _activeStage
-    ? _allDeals.filter(d => d.stage === _activeStage)
-    : _allDeals;
-
-  if (!deals.length) {
-    document.getElementById('deals-table').innerHTML =
-      '<div class="empty">No deals match this filter</div>';
-    return;
-  }
-
-  document.getElementById('deals-table').innerHTML = `
-    <table>
-      <thead><tr>
-        <th>Deal</th><th>Address</th><th>Size</th>
-        <th>Channel Partner</th><th>Stage</th><th>Action</th>
-      </tr></thead>
-      <tbody>${deals.map(d => {
-        const prop = d.property || {};
-        const cp   = d.sourcing_cp || {};
-        const addr = prop.address_line1 || prop.property_code || '—';
-        const cityLine = [prop.locality, prop.city].filter(Boolean).join(', ');
-        const size = [prop.bedrooms ? prop.bedrooms + ' BHK' : '', prop.carpet_area_sqft ? prop.carpet_area_sqft + ' sqft' : ''].filter(Boolean).join(' · ');
-        const hasReport = ['evaluation_pending','evaluation_done','listed','sold'].includes(d.stage);
-        const actionHtml = d.stage === 'lead'
-          ? `<button class="btn btn-success" style="font-size:11px;padding:5px 12px"
-               onclick="event.stopPropagation();triggerEval('${d.id}','${d.deal_code}',this)">▶ Evaluate</button>`
-          : hasReport
-            ? `<span style="font-size:11px;color:#6b7280">click row to view</span>`
-            : '—';
-        return `<tr class="deal-row" id="row-${d.id}" onclick="selectDeal('${d.id}',{scroll:true})">
-          <td><strong>${d.deal_code}</strong></td>
-          <td>
-            <div style="font-size:13px;font-weight:500;color:#1a1a2e">${addr}</div>
-            <div style="font-size:11px;color:#9ca3af;margin-top:2px">${cityLine}</div>
-          </td>
-          <td style="font-size:12px;color:#374151;white-space:nowrap">${size || '—'}</td>
-          <td style="font-size:12px;color:#6b7280">${cp.name || '—'}</td>
-          <td>${STAGE_BADGE[d.stage] || d.stage}</td>
-          <td>${actionHtml}</td>
-        </tr>`;
-      }).join('')}
-      </tbody>
-    </table>`;
-}
-
-async function loadDeals() {
-  document.getElementById('deals-table').innerHTML = '<div class="empty"><span class="spinner"></span></div>';
-  const r = await fetch('/api/v1/propguru/deals', { headers: H });
-  if (!r.ok) { document.getElementById('deals-table').innerHTML = '<div class="empty">Failed to load deals</div>'; return; }
-  _allDeals = await r.json();
-  renderDealsTable();
-
-  // Auto-select from URL param — await so the report is fully rendered before returning
+async function initPage() {
   const params = new URLSearchParams(window.location.search);
   const dealParam = params.get('deal_id');
   const refineParam = params.get('refine');
-  if (dealParam) await selectDeal(dealParam, { scroll: !refineParam });
-  // Auto-open refine canvas if URL says so (skipUrlUpdate — URL already has ?refine=1)
-  if (refineParam === '1' && _currentReport) await openRefineCanvas({ skipUrlUpdate: true });
+  if (dealParam) {
+    await selectDeal(dealParam, { scroll: !refineParam });
+    if (refineParam === '1' && _currentReport) await openRefineCanvas({ skipUrlUpdate: true });
+  } else {
+    document.getElementById('empty-state').style.display = 'block';
+  }
+}
+
+// Re-fetch just the current deal (e.g. after its stage changes) — no bulk list.
+async function refreshCurrentDeal() {
+  if (!_currentDeal) return;
+  const r = await fetch(`/api/v1/propguru/deals/${_currentDeal.id}`, { headers: H });
+  if (r.ok) _currentDeal = await r.json();
 }
 
 // ── Deal selection → load evaluation ──────────────────────────────────────────
@@ -625,22 +552,9 @@ async function selectDeal(dealId, { scroll = false } = {}) {
   const cur = new URLSearchParams(window.location.search).get('deal_id');
   if (cur !== dealId) history.pushState({ deal_id: dealId }, '', `?deal_id=${dealId}`);
 
-  // Highlight selected row (and bring it into view when deep-linking)
-  document.querySelectorAll('.deal-row').forEach(r => r.classList.remove('selected'));
-  const row = document.getElementById(`row-${dealId}`);
-  if (row) {
-    row.classList.add('selected');
-    if (scroll) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  }
-
   clearInterval(_pollTimer);
-  _currentDeal = _allDeals.find(d => d.id === dealId) || null;
-
-  // If we only have the id (e.g. from URL param), fetch deal
-  if (!_currentDeal) {
-    const dr = await fetch(`/api/v1/propguru/deals/${dealId}`, { headers: H });
-    if (dr.ok) _currentDeal = await dr.json();
-  }
+  const dr = await fetch(`/api/v1/propguru/deals/${dealId}`, { headers: H });
+  _currentDeal = dr.ok ? await dr.json() : null;
 
   document.getElementById('report-area').classList.remove('show');
   document.getElementById('run-status').classList.remove('show');
@@ -661,7 +575,9 @@ async function selectDeal(dealId, { scroll = false } = {}) {
     emptyEl.style.display = 'block';
     const code = _currentDeal?.deal_code || dealId;
     if (stage === 'lead') {
-      emptyEl.textContent = `No evaluation report yet for ${code}. Click "▶ Evaluate" in the table above to start the AI pipeline.`;
+      emptyEl.innerHTML = `No evaluation report yet for <strong>${code}</strong>.
+        <button class="btn btn-success" style="font-size:12px;padding:6px 14px;margin-left:8px"
+                onclick="triggerEval('${dealId}','${code}',this)">▶ Evaluate</button>`;
     } else if (['evaluation_done', 'listed', 'sold'].includes(stage)) {
       emptyEl.innerHTML = `<strong>${code}</strong> is in <em>${stage}</em> stage but has no evaluation report on record — it was likely advanced to this stage manually or via seed data, bypassing the AI pipeline. To generate a report, the deal stage would need to be reset to <em>lead</em> first.`;
     } else {
@@ -689,9 +605,7 @@ async function triggerEval(dealId, dealCode, btn) {
       toast(`Pipeline started — Run ${d.run_id.slice(0,8)}`);
     }
     showRunStatus('AI evaluation pipeline running… (typically 2–5 minutes)');
-    // Reload deals so stage updates, then start polling for report
-    await loadDeals();
-    _currentDeal = _allDeals.find(dd => dd.id === dealId) || _currentDeal;
+    await refreshCurrentDeal();
     _pollTimer = setInterval(() => pollForReport(dealId), 5000);
   } else {
     toast(d.detail || 'Failed to start evaluation', false);
@@ -713,13 +627,20 @@ async function pollForReport(dealId) {
     if (_currentReport.status !== 'draft') {
       clearInterval(_pollTimer);
       document.getElementById('run-status').classList.remove('show');
-      loadDeals(); // refresh stage badges in table
+      await refreshCurrentDeal(); // refresh the stage badge in the header
     }
     renderReport(_currentReport);
   }
 }
 
 // ── Render report ──────────────────────────────────────────────────────────────
+
+// Deal-stage badge in the report header — the only thing left on this page
+// that used to require the (now-removed) deals table to see at a glance.
+function renderStageBadge() {
+  const el = document.getElementById('rpt-stage-badge');
+  el.innerHTML = _currentDeal?.stage ? (STAGE_BADGE[_currentDeal.stage] || _currentDeal.stage) : '';
+}
 
 async function renderReport(report) {
   document.getElementById('empty-state').style.display = 'none';
@@ -730,6 +651,7 @@ async function renderReport(report) {
   const cityLine = [prop.locality, prop.city, prop.pincode].filter(Boolean).join(', ');
   const propSummary = addr ? `${addr}, ${cityLine}` : (_currentDeal?.deal_code || '—');
   document.getElementById('rpt-deal-code').textContent = propSummary;
+  renderStageBadge();
   document.getElementById('rpt-status-badge').innerHTML = RPT_STATUS[report.status] || `<span class="rpt-status-badge">${report.status}</span>`;
   document.getElementById('rpt-date').textContent = report.created_at
     ? new Date(report.created_at).toLocaleDateString('en-IN', { day:'2-digit', month:'short', year:'numeric' })
@@ -969,7 +891,8 @@ async function approveReport() {
     _currentReport.status = 'approved';
     document.getElementById('rpt-status-badge').innerHTML = RPT_STATUS['approved'];
     document.getElementById('action-row').style.display = 'none';
-    loadDeals();
+    await refreshCurrentDeal();
+    renderStageBadge();
   } else {
     toast(resultDetail, false);
   }
@@ -1278,7 +1201,7 @@ async function approveFromCanvas() {
       _currentReport && (_currentReport.status = 'approved');
       setTimeout(async () => {
         _rcCloseUI();
-        await loadDeals();
+        await refreshCurrentDeal();
         if (_currentReport) renderReport(_currentReport);
       }, 2000);
     } else {
@@ -1354,13 +1277,14 @@ window.addEventListener('popstate', e => {
   } else {
     // Nothing selected
     if (canvasOpen) _rcCloseUI({ updateUrl: false });
-    document.querySelectorAll('.deal-row').forEach(r => r.classList.remove('selected'));
     document.getElementById('report-area').classList.remove('show');
-    document.getElementById('empty-state').style.display = 'none';
+    document.getElementById('empty-state').innerHTML =
+      'No deal selected — go to <a href="/propguru/deals" style="color:#7c3aed;font-weight:600">the Deals page</a> to pick one.';
+    document.getElementById('empty-state').style.display = 'block';
     _currentDeal = null; _currentReport = null;
   }
 });
 
-loadDeals();
+initPage();
 </script>
 {% endblock %}

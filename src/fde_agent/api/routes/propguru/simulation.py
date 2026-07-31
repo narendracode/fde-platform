@@ -10,7 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
-from fde_agent.api.routes.propguru.inventory import _run_sync, create_deal_from_inventory
+from fde_agent.api.routes.propguru.inventory import _run_sync
 from fde_agent.db.models import (
     PropguruBreRule,
     PropguruCityScore,
@@ -422,6 +422,16 @@ SEED_PER_CITY_CAP = 3
 _ASSUMED_AVG_AREA_SQFT = 1000.0
 
 
+# Only inventories still in this CRM status are eligible to seed as a fresh
+# Propguru "lead" (design doc §21) — every other status (Lost, Rejected,
+# Negotiations Ongoing, any Executed/closed stage, etc.) represents a
+# real-world submission that's already dead or already well past "just
+# arrived," and re-surfacing it as a brand-new lead in the demo pipeline
+# would misrepresent it. Confirmed via AskUserQuestion — user chose the
+# conservative "only Submitted" option over broader alternatives.
+_SEEDABLE_INVENTORY_STATUSES = {"Submitted"}
+
+
 def _select_seed_sample(refs: list[PropguruInventoryReference]) -> list[PropguruInventoryReference]:
     """Pick a small, city-varied, price-varied sample of canonical, valid
     inventories to promote into demo deals (design doc §8.1 point 1) — not the
@@ -429,7 +439,10 @@ def _select_seed_sample(refs: list[PropguruInventoryReference]) -> list[Propguru
     valid = [
         r
         for r in refs
-        if r.is_canonical and r.initial_customer_asking_price and not r.valuation_blocked_reason
+        if r.is_canonical
+        and r.initial_customer_asking_price
+        and not r.valuation_blocked_reason
+        and r.inventory_status_name in _SEEDABLE_INVENTORY_STATUSES
     ]
     by_city: dict[str, list[PropguruInventoryReference]] = {}
     for r in valid:
@@ -527,10 +540,15 @@ async def _seed_master_data(
 ) -> dict[str, Any]:
     """Seed all Propguru master data. Idempotent — skips if already seeded.
 
-    Properties/deals are no longer hand-authored (design doc §11 Phase 4 / §8.1)
-    — they're generated from a real, synced, canonicalized sample of MySQL
-    inventories via the exact same sync (Phase 1) + canonicalization (Phase 2)
-    + intake (Phase 3) code paths used in production, not a seed-only special case.
+    Deliberately does NOT create any properties/deals (design doc §22, changed
+    2026-07-31 — this used to auto-promote a sample into deals, but that meant
+    every fresh `make up` silently created deals nobody asked for). Seeding
+    now only syncs the read-only inventory mirror (Phase 1) — deal creation is
+    always a manual "+ Create Deal" action on the Inventory page from here on,
+    the same production `create_deal_from_inventory` path, just never called
+    automatically. `_select_seed_sample` is still used, but only to pick a
+    representative locality/price sample for market comps and area-grain
+    scores (§8.1 point 4) — it no longer feeds deal creation.
     """
     # Idempotency check — CRIT-001 is unconditionally seeded below regardless
     # of MySQL/channel-partner availability, so it's a reliable "already
@@ -548,11 +566,11 @@ async def _seed_master_data(
 
     counts: dict[str, Any] = {}
 
-    # 1. Channel partners are NOT bulk-seeded here anymore — they're read live
-    # from MySQL and anchored into propguru_channel_partners lazily, one at a
-    # time, as each sampled deal below is created via create_deal_from_inventory
-    # (which resolves and anchors its real sourcing CP). counts["channel_partners"]
-    # reports how many got anchored as a side effect of seeding the deal sample.
+    # 1. Channel partners are NOT bulk-seeded here — they're read live from
+    # MySQL and only ever anchored into propguru_channel_partners lazily, one
+    # at a time, when a deal is actually (manually) created from an inventory
+    # (see create_deal_from_inventory / master.get_or_create_cp_anchor). Seed
+    # itself never anchors any — there's no deal creation to trigger it.
 
     # 2. Evaluation criteria (hand-authored master data — not inventory-derived)
     for c in _CRITERIA:
@@ -589,33 +607,25 @@ async def _seed_master_data(
     all_refs = (await session.execute(select(PropguruInventoryReference))).scalars().all()
     sample = _select_seed_sample(list(all_refs))
 
-    # 4. Properties + deals — generated via the same create_deal_from_inventory
-    # path used in production (Phase 3), not hand-authored JSON. This also
-    # resolves + anchors each deal's real sourcing channel partner live from
-    # MySQL (see inventory.py) — cps_linked below counts how many of the
-    # sampled deals actually got a real CP linked.
-    deals_created = 0
-    cps_linked = 0
-    for ref in sample:
-        try:
-            result = await create_deal_from_inventory(
-                ref.inventory_id, session=session, mysql_session=mysql_session, _="seed"
-            )
-            deals_created += 1
-            if result.get("sourcing_cp_id"):
-                cps_linked += 1
-        except HTTPException:
-            continue  # defensive — shouldn't happen given the sample is pre-filtered to canonical, valid rows
-    counts["properties"] = deals_created
-    counts["deals"] = deals_created
-    counts["channel_partners"] = cps_linked
+    # 4. NO properties/deals are created here (design doc §22) — `sample` is
+    # used below only to derive market comps / area scores for a
+    # representative set of localities. Promoting an inventory into a deal is
+    # always a manual "+ Create Deal" click on the Inventory page.
+    counts["properties"] = 0
+    counts["deals"] = 0
+    counts["deals_note"] = (
+        "Seed no longer auto-creates deals — use '+ Create Deal' on the Inventory page "
+        "(or POST /api/v1/propguru/inventory/{inventory_id}/create-deal) for whichever "
+        "real, synced inventories you want to promote."
+    )
     if sync_note:
         counts["inventory_sync_note"] = sync_note
     if not sample:
         counts["warning"] = (
-            "0 properties/deals seeded — propguru_inventory.reference has no canonical, valid "
-            "inventories yet. Run POST /api/v1/propguru/inventory/sync (or click 'Sync from CRM' "
-            "on the Inventory page) once MySQL is reachable, then re-run /simulation/seed."
+            "No inventories available yet for market comps/area scores — "
+            "propguru_inventory.reference has no canonical, valid inventories. Run "
+            "POST /api/v1/propguru/inventory/sync (or click 'Sync from CRM' on the "
+            "Inventory page) once MySQL is reachable, then re-run /simulation/seed."
         )
 
     # 5. Market comps — cross-referenced to the localities actually present in
@@ -695,20 +705,22 @@ async def reset_data(
 # Demo scenarios used to point at hardcoded PROP-001/PROP-003/PROP-010 codes.
 # Those no longer exist (design doc §11 Phase 4) — properties are now
 # inventory-derived with codes like PROP-KHFN0376, which vary by environment
-# and sync timing. Scenarios now dynamically pick from the already-seeded
-# sample by relative characteristics (price, building age) instead.
+# and sync timing. Scenarios dynamically pick from whatever inventory-sourced
+# deals currently exist, by relative characteristics (price, building age) —
+# since deal creation is manual (design doc §22), that means "whatever's been
+# manually created so far," not a fixed seeded sample.
 _SCENARIOS = {
     "s1-normal": {
         "name": "Normal Evaluation",
-        "description": "Selects the median-priced deal from the seeded inventory sample — a standard property, good connectivity, high-confidence evaluation expected.",
+        "description": "Selects the median-priced deal among existing inventory-sourced deals — a standard property, good connectivity, high-confidence evaluation expected.",
     },
     "s2-luxury": {
         "name": "Luxury Property",
-        "description": "Selects the highest-priced deal from the seeded inventory sample — premium pricing expected.",
+        "description": "Selects the highest-priced deal among existing inventory-sourced deals — premium pricing expected.",
     },
     "s3-missing-data": {
         "name": "Aging / Incomplete Data",
-        "description": "Selects the oldest-building deal from the seeded sample. Note: bedrooms, area, and facing are unpopulated on ALL inventory-sourced properties until Phase 7 enrichment runs — this scenario is now representative of the norm, not an edge case.",
+        "description": "Selects the oldest-building deal among existing inventory-sourced deals. Note: bedrooms, area, and facing are unpopulated on ALL inventory-sourced properties until Phase 7 enrichment runs — this scenario is now representative of the norm, not an edge case.",
     },
 }
 
@@ -741,12 +753,11 @@ async def run_scenario(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    """Highlight one of the already-seeded, inventory-sourced deals matching a
-    named scenario's characteristics. Unlike the old hardcoded-property
-    version, this does NOT create a second deal for the same property — one
-    inventory is always exactly one deal (design doc §3.4) — it just picks
-    which existing seeded deal best fits the scenario and advances it to
-    `evaluation_pending` so it's ready to demo."""
+    """Highlight one of the existing, inventory-sourced deals matching a named
+    scenario's characteristics. Does NOT create a deal itself — deal creation
+    is always manual (design doc §22) — it just picks which existing deal
+    best fits the scenario and advances it to `evaluation_pending` so it's
+    ready to demo. One inventory is always exactly one deal (design doc §3.4)."""
     if scenario_id not in _SCENARIOS:
         raise HTTPException(status_code=404, detail=f"Unknown scenario '{scenario_id}'")
 
@@ -754,7 +765,11 @@ async def run_scenario(
     if not triples:
         raise HTTPException(
             status_code=404,
-            detail="No inventory-sourced deals found — run /simulation/seed first",
+            detail=(
+                "No inventory-sourced deals found yet — deal creation is manual now "
+                "(design doc §22). Sync inventory and click '+ Create Deal' on a few "
+                "records from the Inventory page first, then re-run this scenario."
+            ),
         )
 
     if scenario_id == "s1-normal":

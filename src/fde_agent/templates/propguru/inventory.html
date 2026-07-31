@@ -16,6 +16,10 @@
          border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
   .btn-primary { background: #7c3aed; color: #fff; }
   .btn-primary:disabled { opacity: .6; cursor: not-allowed; }
+  .btn-outline { background: #fff; color: #374151; border: 1px solid #d1d5db; }
+  .btn-outline:disabled { opacity: .4; cursor: not-allowed; }
+  .link-btn { background: none; border: none; color: #7c3aed; font-weight: 600; cursor: pointer; padding: 0; }
+  .link-btn:hover { text-decoration: underline; }
   .panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 20px; }
   .panel-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
   .panel-title { font-size: 15px; font-weight: 600; }
@@ -23,6 +27,9 @@
   table { width: 100%; border-collapse: collapse; }
   th { text-align: left; padding: 8px 12px; font-size: 11px; font-weight: 700; color: #9ca3af;
        text-transform: uppercase; background: #fafafa; border-bottom: 1px solid #eee; white-space: nowrap; }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: #7c3aed; }
+  th.sortable .sort-arrow { margin-left: 3px; color: #7c3aed; }
   td { padding: 10px 12px; border-bottom: 1px solid #f5f5f5; font-size: 13px; vertical-align: top; }
   tr:last-child td { border-bottom: none; }
   .badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; white-space: nowrap; }
@@ -35,6 +42,52 @@
   #toast { position: fixed; bottom: 24px; right: 24px; background: #1a1a2e; color: white;
            padding: 10px 18px; border-radius: 8px; font-size: 13px; display: none;
            box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 999; }
+
+  /* Filters + pagination */
+  .filter-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+  .filter-bar input, .filter-bar select {
+    padding: 7px 10px; border: 1px solid #d1d5db; border-radius: 7px; font-size: 13px;
+    outline: none; background: #fff; }
+  .filter-bar input:focus, .filter-bar select:focus { border-color: #7c3aed; }
+  .filter-search { flex: 1 1 220px; min-width: 180px; }
+  .filter-clear { font-size: 12px; color: #7c3aed; font-weight: 600; cursor: pointer;
+                  background: none; border: none; padding: 4px 0; }
+  .filter-clear:hover { text-decoration: underline; }
+  .pagination { display: flex; align-items: center; justify-content: space-between;
+                margin-top: 14px; flex-wrap: wrap; gap: 10px; }
+  .pagination-info { font-size: 12px; color: #6b7280; }
+  .pagination-controls { display: flex; align-items: center; gap: 8px; }
+  .pagination-controls select { padding: 5px 8px; border: 1px solid #d1d5db; border-radius: 6px;
+                                 font-size: 12px; }
+
+  /* Inventory detail modal */
+  .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.45);
+                    z-index: 300; align-items: flex-start; justify-content: center;
+                    overflow-y: auto; padding: 40px 20px; }
+  .modal-backdrop.open { display: flex; }
+  .detail-modal { background: #fff; border-radius: 12px; width: 100%; max-width: 780px;
+                  box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+  .detail-modal-header { display: flex; justify-content: space-between; align-items: flex-start;
+                          padding: 22px 26px 16px; border-bottom: 1px solid #eee; }
+  .detail-modal-title { font-size: 17px; font-weight: 800; color: #1a1a2e; }
+  .detail-modal-sub { font-size: 12px; color: #9ca3af; margin-top: 3px; }
+  .detail-modal-close { background: none; border: none; font-size: 20px; color: #9ca3af;
+                         cursor: pointer; line-height: 1; padding: 4px; }
+  .detail-modal-close:hover { color: #1a1a2e; }
+  .detail-modal-body { padding: 20px 26px 26px; }
+  .detail-section { margin-bottom: 22px; }
+  .detail-section-title { font-size: 11px; font-weight: 800; color: #6b7280; text-transform: uppercase;
+                           letter-spacing: .5px; margin-bottom: 10px; }
+  .detail-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 16px; }
+  .detail-field-label { font-size: 10px; color: #9ca3af; font-weight: 700; text-transform: uppercase;
+                         letter-spacing: .3px; margin-bottom: 2px; }
+  .detail-field-value { font-size: 13px; color: #1a1a2e; font-weight: 500; word-break: break-word; }
+  .detail-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+  .enrich-table td { font-size: 12px; }
+  .enrich-value { font-weight: 600; }
+  .enrich-meta { font-size: 10px; color: #9ca3af; margin-top: 2px; }
+  .verified-badge { background: #dcfce7; color: #14532d; font-size: 10px; font-weight: 700;
+                     padding: 1px 6px; border-radius: 8px; white-space: nowrap; }
 </style>
 {% endblock %}
 
@@ -60,7 +113,57 @@
       <span class="panel-title">Synced Inventory</span>
       <span class="panel-count" id="inv-count"></span>
     </div>
+
+    <div class="filter-bar">
+      <input type="text" class="filter-search" id="f-search" placeholder="Search ID, name, society, locality, builder…"
+             oninput="onSearchInput()">
+      <select id="f-city" onchange="onFilterChange()"><option value="">All Cities</option></select>
+      <select id="f-status" onchange="onFilterChange()"><option value="">All Statuses</option></select>
+      <select id="f-readiness" onchange="onFilterChange()">
+        <option value="">All Readiness</option>
+        <option value="synced">⚪ Not enriched</option>
+        <option value="stale">🟡 Stale</option>
+        <option value="ready">🟢 Ready</option>
+      </select>
+      <select id="f-has-deal" onchange="onFilterChange()">
+        <option value="">All Deal Status</option>
+        <option value="true">Deal created</option>
+        <option value="false">No deal yet</option>
+      </select>
+      <button class="filter-clear" onclick="clearFilters()">Clear filters</button>
+    </div>
+
     <div id="inv-table"><div class="empty"><span class="spinner"></span></div></div>
+
+    <div class="pagination" id="inv-pagination" style="display:none">
+      <div class="pagination-info" id="inv-pagination-info"></div>
+      <div class="pagination-controls">
+        <select id="f-page-size" onchange="onPageSizeChange()">
+          <option value="25">25 / page</option>
+          <option value="50">50 / page</option>
+          <option value="100">100 / page</option>
+        </select>
+        <button class="btn btn-outline" id="prev-page-btn" onclick="prevPage()">‹ Prev</button>
+        <span class="pagination-info" id="inv-page-indicator"></span>
+        <button class="btn btn-outline" id="next-page-btn" onclick="nextPage()">Next ›</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Inventory item detail modal -->
+<div class="modal-backdrop" id="detail-modal-backdrop">
+  <div class="detail-modal">
+    <div class="detail-modal-header">
+      <div>
+        <div class="detail-modal-title" id="detail-title">—</div>
+        <div class="detail-modal-sub" id="detail-subtitle"></div>
+      </div>
+      <button class="detail-modal-close" onclick="closeInventoryDetail()">✕</button>
+    </div>
+    <div class="detail-modal-body" id="detail-body">
+      <div class="empty"><span class="spinner"></span></div>
+    </div>
   </div>
 </div>
 
@@ -68,6 +171,15 @@
 
 <script>
 const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
+
+// Pagination/filter/sort state — mirrors the allowlisted params GET
+// /inventory accepts (see inventory.py's _INVENTORY_SORT_FIELDS).
+const SORT_COLUMNS = {
+  'Inventory ID': 'inventory_id', 'Asking Price': 'asking_price',
+  'Status': 'status', 'Synced': 'synced_at',
+};
+let _invState = { page: 1, page_size: 25, city: '', status: '', readiness: '', search: '', has_deal: '', sort_by: 'synced_at', sort_dir: 'desc' };
+let _searchDebounce = null;
 
 function toast(msg, ok = true) {
   const t = document.getElementById('toast');
@@ -123,116 +235,243 @@ async function syncNow() {
   await Promise.all([loadLastSync(), loadInventory()]);
 }
 
+function invQueryParams() {
+  const p = new URLSearchParams();
+  p.set('page', _invState.page);
+  p.set('page_size', _invState.page_size);
+  p.set('sort_by', _invState.sort_by);
+  p.set('sort_dir', _invState.sort_dir);
+  if (_invState.city) p.set('city', _invState.city);
+  if (_invState.status) p.set('status', _invState.status);
+  if (_invState.readiness) p.set('readiness', _invState.readiness);
+  if (_invState.search) p.set('search', _invState.search);
+  if (_invState.has_deal !== '') p.set('has_deal', _invState.has_deal);
+  return p.toString();
+}
+
+function populateFilterOptions(options) {
+  const fill = (selectId, values, current) => {
+    const sel = document.getElementById(selectId);
+    const placeholder = sel.options[0]; // "All Cities" / "All Statuses"
+    sel.innerHTML = '';
+    sel.appendChild(placeholder);
+    values.forEach(v => {
+      const opt = document.createElement('option');
+      opt.value = v; opt.textContent = v;
+      if (v === current) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  };
+  fill('f-city', options.cities || [], _invState.city);
+  fill('f-status', options.statuses || [], _invState.status);
+}
+
+function sortIndicator(label) {
+  if (SORT_COLUMNS[label] !== _invState.sort_by) return '';
+  return `<span class="sort-arrow">${_invState.sort_dir === 'asc' ? '▲' : '▼'}</span>`;
+}
+
+function tableHeaderHtml() {
+  const th = (label, sortable) => sortable
+    ? `<th class="sortable" onclick="setSort('${SORT_COLUMNS[label]}')">${label}${sortIndicator(label)}</th>`
+    : `<th>${label}</th>`;
+  return `<tr>
+    ${th('Inventory ID', true)}<th>Name / Unit</th><th>Society</th><th>Locality / City</th>
+    <th>Builder</th>${th('Asking Price', true)}${th('Status', true)}<th>Flags</th><th>Enrichment</th>
+    <th>Deal</th>${th('Synced', true)}
+  </tr>`;
+}
+
+function rowHtml(i, isCanonical) {
+  const unit = [i.flat_number, i.floor_number != null ? `Floor ${i.floor_number}` : null]
+    .filter(Boolean).join(' · ');
+  const localityLine = [i.locality_name, i.city_name].filter(Boolean).join(', ');
+  const price = i.initial_customer_asking_price != null
+    ? `₹${(i.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
+  const flags = [
+    !isCanonical ? '<span class="badge badge-dup">duplicate</span>' : '',
+    i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
+  ].filter(Boolean).join(' ') || '—';
+  // Only canonical rows may be promoted to a deal (design doc §3.5) — non-
+  // canonical duplicates get no action at all, not even a disabled button.
+  const dealCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
+    : i.linked_deal_code
+      ? `<a href="/propguru/evaluation?deal_id=${i.linked_deal_id}" style="font-size:12px;color:#7c3aed;font-weight:600;text-decoration:none">${i.linked_deal_code} →</a>`
+      : `<button class="btn btn-primary" style="font-size:11px;padding:5px 10px"
+           onclick="createDeal('${i.inventory_id}', this)">+ Create Deal</button>`;
+  // Enrichment (Phase 7) trigger + Phase 10 readiness badge (design doc
+  // §5.1.1/§11/§12.1 — ⚪ Synced -> 🟡 Enriching/stale -> 🟢 Ready to
+  // evaluate). The badge reflects only what's checkable pre-deal
+  // (enrichment presence + staleness) — it does NOT reflect qualitative
+  // derived scores (vastu/builder/society/water), which are scored per
+  // evaluation report and can't be verified before a deal exists.
+  const readinessBadge = {
+    synced: '<span title="No enrichment run yet">⚪</span>',
+    stale:  '<span title="Enrichment is stale — consider re-running">🟡</span>',
+    ready:  '<span title="Enrichment ready">🟢</span>',
+  }[(i.readiness && i.readiness.status) || 'synced'];
+  const enrichmentCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
+    : `<div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
+         ${readinessBadge}
+         <span style="font-size:11px;color:#6b7280">${i.enrichment_count || 0} field${i.enrichment_count === 1 ? '' : 's'}</span>
+         <button class="btn btn-outline" style="font-size:10px;padding:3px 8px"
+                 onclick="runEnrichment('${i.inventory_id}', this)">▶ Enrich</button>
+       </div>`;
+  return `<tr${isCanonical ? '' : ' style="background:#fafafa"'}>
+    <td><a href="#" onclick="openInventoryDetail('${i.inventory_id}');return false;"
+           style="color:#7c3aed;font-weight:700;text-decoration:none">${i.inventory_id}</a></td>
+    <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
+    <td>${i.society_name || '—'}</td>
+    <td>${localityLine || '—'}</td>
+    <td>${i.builder
+      ? i.builder + (i.builder_source === 'enrichment' ? ' <span title="From enrichment — not a confirmed CRM field" style="color:#9ca3af;font-size:10px">(scraped)</span>' : '')
+      : '—'}</td>
+    <td>${price}</td>
+    <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
+    <td>${flags}</td>
+    <td>${enrichmentCell}</td>
+    <td>${dealCell}</td>
+    <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
+  </tr>`;
+}
+
 async function loadInventory() {
-  const r = await fetch('/api/v1/propguru/inventory', { headers: H });
+  document.getElementById('inv-table').innerHTML = '<div class="empty"><span class="spinner"></span></div>';
+  const r = await fetch(`/api/v1/propguru/inventory?${invQueryParams()}`, { headers: H });
   if (!r.ok) { document.getElementById('inv-table').innerHTML = '<div class="empty">Failed to load</div>'; return; }
-  const data = await r.json();
-  document.getElementById('inv-count').textContent = `${data.length} records`;
-  if (!data.length) {
-    document.getElementById('inv-table').innerHTML = '<div class="empty">No data yet — click "Sync from CRM" above</div>';
+  const resp = await r.json();
+  const data = resp.items;
+  populateFilterOptions(resp.filter_options || {});
+  document.getElementById('inv-count').textContent =
+    `${resp.total} record${resp.total === 1 ? '' : 's'}${_invState.city || _invState.status || _invState.readiness || _invState.search || _invState.has_deal !== '' ? ' (filtered)' : ''}`;
+
+  if (!resp.total) {
+    document.getElementById('inv-table').innerHTML = data === undefined
+      ? '<div class="empty">Failed to load</div>'
+      : '<div class="empty">No data yet — click "Sync from CRM" above, or clear your filters</div>';
+    document.getElementById('inv-pagination').style.display = 'none';
     return;
   }
 
-  // Group by duplicate_group_key (Phase 2, design doc §3.5) so only the
-  // canonical submission for each unit shows by default — duplicates collapse
-  // behind an expandable link, per §12.1.
-  const groups = {};
-  data.forEach(i => {
-    const key = i.duplicate_group_key || i.inventory_id;
-    (groups[key] = groups[key] || []).push(i);
-  });
-
-  const rowHtml = (i, isCanonical) => {
-    const unit = [i.flat_number, i.floor_number != null ? `Floor ${i.floor_number}` : null]
-      .filter(Boolean).join(' · ');
-    const localityLine = [i.locality_name, i.city_name].filter(Boolean).join(', ');
-    const price = i.initial_customer_asking_price != null
-      ? `₹${(i.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
-    const flags = [
-      !isCanonical ? '<span class="badge badge-dup">duplicate</span>' : '',
-      i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
-    ].filter(Boolean).join(' ') || '—';
-    // Only canonical rows may be promoted to a deal (design doc §3.5) — non-
-    // canonical duplicates get no action at all, not even a disabled button.
-    const dealCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
-      : i.linked_deal_code
-        ? `<a href="/propguru/evaluation?deal_id=${i.linked_deal_id}" style="font-size:12px;color:#7c3aed;font-weight:600;text-decoration:none">${i.linked_deal_code} →</a>`
-        : `<button class="btn btn-primary" style="font-size:11px;padding:5px 10px"
-             onclick="createDeal('${i.inventory_id}', this)">+ Create Deal</button>`;
-    // Enrichment (Phase 7) trigger + Phase 10 readiness badge (design doc
-    // §5.1.1/§11/§12.1 — ⚪ Synced -> 🟡 Enriching/stale -> 🟢 Ready to
-    // evaluate). The badge reflects only what's checkable pre-deal
-    // (enrichment presence + staleness) — it does NOT reflect qualitative
-    // derived scores (vastu/builder/society/water), which are scored per
-    // evaluation report and can't be verified before a deal exists.
-    const readinessBadge = {
-      synced: '<span title="No enrichment run yet">⚪</span>',
-      stale:  '<span title="Enrichment is stale — consider re-running">🟡</span>',
-      ready:  '<span title="Enrichment ready">🟢</span>',
-    }[(i.readiness && i.readiness.status) || 'synced'];
-    const enrichmentCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
-      : `<div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
-           ${readinessBadge}
-           <span style="font-size:11px;color:#6b7280">${i.enrichment_count || 0} field${i.enrichment_count === 1 ? '' : 's'}</span>
-           <button class="btn btn-outline" style="font-size:10px;padding:3px 8px"
-                   onclick="runEnrichment('${i.inventory_id}', this)">▶ Enrich</button>
-         </div>`;
-    return `<tr${isCanonical ? '' : ' style="background:#fafafa"'}>
-      <td><strong>${i.inventory_id}</strong></td>
-      <td>${i.inventory_name || '—'}${unit ? `<br><span style="color:#9ca3af;font-size:11px">${unit}</span>` : ''}</td>
-      <td>${i.society_name || '—'}</td>
-      <td>${localityLine || '—'}</td>
-      <td>${i.builder || '—'}</td>
-      <td>${price}</td>
-      <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
-      <td>${flags}</td>
-      <td>${enrichmentCell}</td>
-      <td>${dealCell}</td>
-      <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
-    </tr>`;
-  };
-
-  let html = `<table>
-    <thead><tr>
-      <th>Inventory ID</th><th>Name / Unit</th><th>Society</th><th>Locality / City</th>
-      <th>Builder</th><th>Asking Price</th><th>Status</th><th>Flags</th><th>Enrichment</th><th>Deal</th><th>Synced</th>
-    </tr></thead>
-    <tbody>`;
-
-  Object.values(groups).forEach((members, idx) => {
-    const canonical = members.find(m => m.is_canonical) || members[0];
-    const others = members.filter(m => m !== canonical);
+  let html = `<table><thead>${tableHeaderHtml()}</thead><tbody>`;
+  data.forEach(canonical => {
     html += rowHtml(canonical, true);
-    if (others.length) {
-      const gid = `dupgrp-${idx}`;
+    if (canonical.duplicate_count > 0) {
+      const gid = `dupgrp-${canonical.inventory_id}`;
       html += `<tr>
         <td colspan="11" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
-          <a href="#" onclick="toggleDupGroup('${gid}');return false;"
+          <a href="#" onclick="toggleDupGroup('${gid}', '${canonical.duplicate_group_key}');return false;"
              style="font-size:11px;color:#7c3aed;font-weight:600;text-decoration:none">
-            ▸ ${others.length} duplicate${others.length > 1 ? 's' : ''} for this unit — <span id="${gid}-label">show</span>
+            ▸ ${canonical.duplicate_count} duplicate${canonical.duplicate_count > 1 ? 's' : ''} for this unit — <span id="${gid}-label">show</span>
           </a>
-          <div id="${gid}" style="display:none;margin-top:8px">
-            <div style="font-size:11px;color:#6b7280;margin-bottom:6px">${canonical.canonical_selection_reason || ''}</div>
-            <table style="width:100%">${others.map(o => rowHtml(o, false)).join('')}</table>
-          </div>
+          <div id="${gid}" style="display:none;margin-top:8px"></div>
         </td>
       </tr>`;
     }
   });
-
   html += '</tbody></table>';
   document.getElementById('inv-table').innerHTML = html;
+
+  renderPagination(resp);
 }
 
-function toggleDupGroup(gid) {
+function renderPagination(resp) {
+  const el = document.getElementById('inv-pagination');
+  el.style.display = 'flex';
+  const start = (resp.page - 1) * resp.page_size + 1;
+  const end = Math.min(resp.page * resp.page_size, resp.total);
+  document.getElementById('inv-pagination-info').textContent = `Showing ${start}–${end} of ${resp.total}`;
+  document.getElementById('inv-page-indicator').textContent = `Page ${resp.page} of ${resp.total_pages}`;
+  document.getElementById('prev-page-btn').disabled = resp.page <= 1;
+  document.getElementById('next-page-btn').disabled = resp.page >= resp.total_pages;
+  _invState.page = resp.page; // server clamps an out-of-range page — stay in sync
+}
+
+// Duplicate submissions (Phase 2, design doc §3.5) are fetched on demand,
+// not preloaded — the main list is now paginated over canonical rows only,
+// so there's no full duplicate set sitting in memory to filter client-side.
+async function toggleDupGroup(gid, groupKey) {
   const el = document.getElementById(gid);
   const label = document.getElementById(`${gid}-label`);
   const showing = el.style.display !== 'none';
-  el.style.display = showing ? 'none' : 'block';
-  label.textContent = showing ? 'show' : 'hide';
+  if (showing) {
+    el.style.display = 'none';
+    label.textContent = 'show';
+    return;
+  }
+  if (!el.dataset.loaded) {
+    el.innerHTML = '<span class="spinner"></span>';
+    el.style.display = 'block';
+    const r = await fetch(`/api/v1/propguru/inventory?duplicate_group_key=${encodeURIComponent(groupKey)}`, { headers: H });
+    const resp = await r.json();
+    const others = (resp.items || []).filter(m => !m.is_canonical);
+    const reason = (resp.items || []).find(m => m.is_canonical)?.canonical_selection_reason || '';
+    el.innerHTML = `
+      <div style="font-size:11px;color:#6b7280;margin-bottom:6px">${reason}</div>
+      <table style="width:100%">${others.map(o => rowHtml(o, false)).join('')}</table>`;
+    el.dataset.loaded = '1';
+  }
+  el.style.display = 'block';
+  label.textContent = 'hide';
 }
 
-async function createDeal(inventoryId, btn) {
+// ── Filters, sort, pagination ────────────────────────────────────────────────
+
+function onSearchInput() {
+  clearTimeout(_searchDebounce);
+  _searchDebounce = setTimeout(() => {
+    _invState.search = document.getElementById('f-search').value;
+    _invState.page = 1;
+    loadInventory();
+  }, 400);
+}
+
+function onFilterChange() {
+  _invState.city = document.getElementById('f-city').value;
+  _invState.status = document.getElementById('f-status').value;
+  _invState.readiness = document.getElementById('f-readiness').value;
+  _invState.has_deal = document.getElementById('f-has-deal').value;
+  _invState.page = 1;
+  loadInventory();
+}
+
+function clearFilters() {
+  document.getElementById('f-search').value = '';
+  document.getElementById('f-city').value = '';
+  document.getElementById('f-status').value = '';
+  document.getElementById('f-readiness').value = '';
+  document.getElementById('f-has-deal').value = '';
+  _invState = { ..._invState, city: '', status: '', readiness: '', search: '', has_deal: '', page: 1 };
+  loadInventory();
+}
+
+function setSort(field) {
+  if (_invState.sort_by === field) {
+    _invState.sort_dir = _invState.sort_dir === 'asc' ? 'desc' : 'asc';
+  } else {
+    _invState.sort_by = field;
+    _invState.sort_dir = 'desc';
+  }
+  _invState.page = 1;
+  loadInventory();
+}
+
+function onPageSizeChange() {
+  _invState.page_size = parseInt(document.getElementById('f-page-size').value, 10);
+  _invState.page = 1;
+  loadInventory();
+}
+
+function prevPage() {
+  if (_invState.page > 1) { _invState.page -= 1; loadInventory(); }
+}
+
+function nextPage() {
+  _invState.page += 1;
+  loadInventory();
+}
+
+async function createDeal(inventoryId, btn, onComplete) {
   btn.disabled = true;
   const original = btn.innerHTML;
   btn.innerHTML = '<span class="spinner"></span>';
@@ -248,13 +487,14 @@ async function createDeal(inventoryId, btn) {
   }
   toast(d.already_existed ? `Deal already exists: ${d.deal_code}` : `Deal created: ${d.deal_code}`);
   await loadInventory();
+  if (onComplete) await onComplete();
 }
 
 // ── Enrichment (Phase 7) — standalone leaf agent, manually triggered ──────────
 // propguru-enrichment-scraper is not a supervisor worker; run one-off via the
 // platform's generic agent-run endpoint, same pattern as "Score Vastu" (Phase 0).
 
-async function runEnrichment(inventoryId, btn) {
+async function runEnrichment(inventoryId, btn, onComplete) {
   btn.disabled = true;
   const original = btn.innerHTML;
   btn.innerHTML = '<span class="spinner"></span>';
@@ -273,10 +513,10 @@ async function runEnrichment(inventoryId, btn) {
     return;
   }
   toast(`Enrichment started — Run ${d.run_id.slice(0, 8)}`);
-  pollEnrichmentRun(d.run_id, btn, original);
+  pollEnrichmentRun(d.run_id, btn, original, onComplete);
 }
 
-function pollEnrichmentRun(runId, btn, originalLabel) {
+function pollEnrichmentRun(runId, btn, originalLabel, onComplete) {
   const timer = setInterval(async () => {
     const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
     if (!r.ok) return;
@@ -285,6 +525,7 @@ function pollEnrichmentRun(runId, btn, originalLabel) {
       clearInterval(timer);
       toast('Enrichment complete');
       await loadInventory();
+      if (onComplete) await onComplete();
     } else if (run.status === 'failed' || run.status === 'cancelled') {
       clearInterval(timer);
       toast(run.error || 'Enrichment failed', false);
@@ -293,6 +534,176 @@ function pollEnrichmentRun(runId, btn, originalLabel) {
     }
   }, 4000);
 }
+
+// ── Inventory item detail modal ─────────────────────────────────────────────
+// The only way to see every mandatory/mirrored field plus the full enrichment
+// state for one inventory used to be a raw API call — no UI surface existed.
+// GET /inventory/{id} already returns everything needed in one call (it's the
+// same endpoint propguru_get_inventory_details, the enrichment agent's own
+// tool, reads).
+
+const ENRICHMENT_FIELD_LABELS = {
+  toilet_id: 'Toilet Count', last_registry_year: 'Last Registry Year',
+  housing_listing_range: 'Housing.com Listing Range', acre_99_listing_range: '99acres Listing Range',
+  open_parking: 'Open Parking Slots', covered_parking: 'Covered Parking Slots',
+  unit_size_id: 'Unit Size', registry_maxima: 'Registry Maxima',
+  registry_status_id: 'Registry Status', exit_facing_id: 'Exit Facing',
+  balcony_facing_id: 'Balcony Facing', total_floor: 'Total Floors',
+  sunlight_score: 'Sunlight Score', builder: 'Builder',
+};
+
+let _detailInventoryId = null;
+
+async function openInventoryDetail(inventoryId) {
+  _detailInventoryId = inventoryId;
+  document.getElementById('detail-title').textContent = inventoryId;
+  document.getElementById('detail-subtitle').textContent = 'Loading…';
+  document.getElementById('detail-body').innerHTML = '<div class="empty"><span class="spinner"></span></div>';
+  document.getElementById('detail-modal-backdrop').classList.add('open');
+  await refreshInventoryDetail();
+}
+
+function closeInventoryDetail() {
+  document.getElementById('detail-modal-backdrop').classList.remove('open');
+  _detailInventoryId = null;
+}
+
+async function refreshInventoryDetail() {
+  if (!_detailInventoryId) return;
+  const r = await fetch(`/api/v1/propguru/inventory/${_detailInventoryId}`, { headers: H });
+  if (!r.ok) {
+    document.getElementById('detail-body').innerHTML = '<div class="empty">Failed to load details</div>';
+    return;
+  }
+  renderInventoryDetail(await r.json());
+}
+
+function renderInventoryDetail(d) {
+  document.getElementById('detail-title').textContent = d.inventory_name || d.inventory_id;
+  document.getElementById('detail-subtitle').textContent =
+    [d.inventory_id, d.society_name, [d.locality_name, d.city_name].filter(Boolean).join(', ')]
+      .filter(Boolean).join(' · ');
+
+  const price = d.initial_customer_asking_price != null
+    ? `₹${(d.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
+  const field = (label, value) => `
+    <div>
+      <div class="detail-field-label">${label}</div>
+      <div class="detail-field-value">${value ?? '—'}</div>
+    </div>`;
+
+  const flags = [
+    !d.is_canonical ? '<span class="badge badge-dup">duplicate</span>' : '',
+    d.valuation_blocked_reason ? `<span class="badge badge-blocked">blocked: ${d.valuation_blocked_reason}</span>` : '',
+  ].filter(Boolean).join(' ') || '—';
+
+  let html = `
+    <div class="detail-section">
+      <div class="detail-section-title">Mandatory / Mirrored Fields (from MySQL)</div>
+      <div class="detail-grid">
+        ${field('Flat / Unit', [d.flat_number, d.floor_number != null ? `Floor ${d.floor_number}` : null].filter(Boolean).join(' · ') || null)}
+        ${field('Total Floors', d.total_floor || null)}
+        ${field('Asking Price', price)}
+        ${field('POC Type', d.poc_type_name)}
+        ${field('Society', d.society_name)}
+        ${field('Builder', d.builder ? d.builder + (d.builder_source === 'enrichment' ? ' <span title="From enrichment, not MySQL — see the Enrichment section below" style="color:#9ca3af;font-size:10px;font-weight:400">(scraped)</span>' : '') : null)}
+        ${field('Locality', d.locality_name)}
+        ${field('Micro Market', d.micro_market_name)}
+        ${field('City', d.city_name)}
+        ${field('Status', d.inventory_status_name)}
+        ${field('Flags', flags)}
+        ${field('Synced', fmtDate(d.synced_at))}
+      </div>
+      ${d.acres_99_listing_url ? `<div style="margin-top:10px"><a href="${d.acres_99_listing_url}" target="_blank" rel="noopener" style="font-size:12px;color:#7c3aed;font-weight:600">99acres Listing ↗</a></div>` : ''}
+    </div>`;
+
+  if (!d.is_canonical) {
+    html += `
+    <div class="detail-section">
+      <div class="detail-section-title">Duplicate Resolution</div>
+      <div class="detail-field-value" style="font-size:12px;color:#6b7280">
+        This is a duplicate submission, not the canonical one for its unit.
+        ${d.canonical_inventory_id ? `Canonical: <a href="#" onclick="openInventoryDetail('${d.canonical_inventory_id}');return false;" style="color:#7c3aed;font-weight:600">${d.canonical_inventory_id}</a>.` : ''}
+        ${d.canonical_selection_reason || ''}
+      </div>
+    </div>`;
+  }
+
+  const enrichment = d.enrichment || {};
+  const fieldNames = Object.keys(enrichment).sort();
+  let enrichRows = '';
+  if (fieldNames.length) {
+    enrichRows = fieldNames.map(fn => {
+      const e = enrichment[fn];
+      const label = ENRICHMENT_FIELD_LABELS[fn] || fn;
+      const verifyBtn = e.verified_by_analyst
+        ? '<span class="verified-badge">✓ Verified</span>'
+        : `<button class="btn btn-outline" style="font-size:10px;padding:3px 8px" onclick="verifyEnrichmentField('${fn}', false)">Verify</button>
+           <button class="link-btn" style="font-size:10px;margin-left:4px" onclick="verifyEnrichmentField('${fn}', true)">Correct</button>`;
+      return `<tr>
+        <td>${label}</td>
+        <td>
+          <div class="enrich-value">${e.value ?? '—'}</div>
+          <div class="enrich-meta">
+            confidence ${e.confidence != null ? Math.round(e.confidence * 100) + '%' : '—'} ·
+            ${e.source_type || 'web_search'}${e.source_url ? ` · <a href="${e.source_url}" target="_blank" rel="noopener">source ↗</a>` : ''} ·
+            ${fmtDate(e.scraped_at)}
+          </div>
+        </td>
+        <td style="white-space:nowrap">${verifyBtn}</td>
+      </tr>`;
+    }).join('');
+  }
+  html += `
+    <div class="detail-section">
+      <div class="detail-section-title">Enrichment (${fieldNames.length} field${fieldNames.length === 1 ? '' : 's'})</div>
+      ${fieldNames.length
+        ? `<table class="enrich-table"><tbody>${enrichRows}</tbody></table>`
+        : '<div class="empty" style="padding:16px">No enrichment yet</div>'}
+      <div class="detail-actions">
+        <button class="btn btn-outline" id="detail-enrich-btn" onclick="runEnrichment('${d.inventory_id}', this, refreshInventoryDetail)">▶ Run Enrichment</button>
+      </div>
+    </div>`;
+
+  html += `
+    <div class="detail-section" style="margin-bottom:0">
+      <div class="detail-section-title">Deal</div>
+      <div class="detail-actions" id="detail-deal-actions">
+        ${!d.is_canonical
+          ? '<span style="font-size:12px;color:#9ca3af">Only the canonical submission for this unit can be promoted to a deal.</span>'
+          : d.linked_deal_code
+            ? `<a href="/propguru/evaluation?deal_id=${d.linked_deal_id}" class="btn btn-primary" style="text-decoration:none">${d.linked_deal_code} →</a>`
+            : `<button class="btn btn-primary" id="detail-create-deal-btn" onclick="createDeal('${d.inventory_id}', this, refreshInventoryDetail)">+ Create Deal</button>`}
+      </div>
+    </div>`;
+
+  document.getElementById('detail-body').innerHTML = html;
+}
+
+async function verifyEnrichmentField(fieldName, withCorrection) {
+  let value = null;
+  if (withCorrection) {
+    value = prompt(`Corrected value for ${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName}:`);
+    if (value === null) return; // cancelled
+  } else if (!confirm(`Confirm the scraped value for ${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName} is correct?`)) {
+    return;
+  }
+  const body = value !== null && value !== '' ? { value } : {};
+  const r = await fetch(`/api/v1/propguru/inventory/${_detailInventoryId}/enrichment/${fieldName}/verify`, {
+    method: 'PATCH', headers: H, body: JSON.stringify(body),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    toast(e.detail || 'Failed to verify field', false);
+    return;
+  }
+  toast(`${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName} verified — protected from future scrapes`);
+  await refreshInventoryDetail();
+}
+
+document.getElementById('detail-modal-backdrop').addEventListener('click', function(e) {
+  if (e.target === this) closeInventoryDetail();
+});
 
 loadLastSync();
 loadInventory();

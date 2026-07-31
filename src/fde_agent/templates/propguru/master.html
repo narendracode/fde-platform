@@ -32,12 +32,13 @@
   .badge-location { background: #dbeafe; color: #1e40af; }
   .badge-property { background: #fef3c7; color: #92400e; }
   .badge-society { background: #ede9fe; color: #5b21b6; }
+  .badge-vastu { background: #fee2e2; color: #991b1b; }
+  .badge-reputation { background: #e0f2fe; color: #075985; }
+  .badge-effect-pos { background: #dcfce7; color: #14532d; }
+  .badge-effect-neg { background: #fee2e2; color: #991b1b; }
   .weight-bar { display: inline-flex; align-items: center; gap: 6px; }
   .weight-pip { width: 8px; height: 8px; border-radius: 2px; background: #e5e7eb; }
   .weight-pip.on { background: #7c3aed; }
-  .trend-up { color: #16a34a; font-weight: 700; }
-  .trend-down { color: #dc2626; font-weight: 700; }
-  .trend-flat { color: #6b7280; }
   .empty { color: #9ca3af; font-size: 13px; text-align: center; padding: 32px; }
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #e5e7eb;
              border-top-color: #7c3aed; border-radius: 50%; animation: spin .6s linear infinite; }
@@ -48,19 +49,49 @@
   .category-header td { background: #f8f7ff; font-size: 11px; font-weight: 800;
                          color: #5b21b6; text-transform: uppercase; letter-spacing: .6px;
                          padding: 6px 12px; border-bottom: 1px solid #e5e7eb; }
+
+  /* Buttons + edit modals (BRE Rules tab, Criteria edit) */
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px;
+         border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+         border: none; transition: opacity .15s; }
+  .btn:hover { opacity: .85; }
+  .btn-primary { background: #7c3aed; color: #fff; }
+  .btn-outline { background: #fff; color: #374151; border: 1px solid #d1d5db; }
+  .btn-sm { padding: 4px 10px; font-size: 11px; }
+  .link-btn { background: none; border: none; color: #7c3aed; font-size: 12px;
+              font-weight: 600; cursor: pointer; padding: 2px 0; }
+  .link-btn:hover { text-decoration: underline; }
+  .modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.4);
+                    z-index: 200; align-items: center; justify-content: center; }
+  .modal-backdrop.open { display: flex; }
+  .modal { background: #fff; border-radius: 12px; padding: 28px; width: 480px;
+           max-height: 85vh; overflow-y: auto; box-shadow: 0 12px 40px rgba(0,0,0,.2); }
+  .modal h3 { font-size: 16px; font-weight: 700; margin-bottom: 18px; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: #374151; margin-bottom: 5px; }
+  .field select, .field input, .field textarea {
+    width: 100%; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 7px;
+    font-size: 13px; outline: none; box-sizing: border-box; }
+  .field select:focus, .field input:focus { border-color: #7c3aed; }
+  .field-row { display: flex; gap: 10px; }
+  .field-row .field { flex: 1; }
+  .field-hint { font-size: 11px; color: #9ca3af; margin-top: 4px; }
+  .field-checkbox { display: flex; align-items: center; gap: 8px; }
+  .field-checkbox input { width: auto; }
+  .modal-footer { display: flex; gap: 10px; justify-content: flex-end; margin-top: 18px; }
+  .panel-toolbar { display: flex; justify-content: flex-end; margin-bottom: 12px; }
 </style>
 {% endblock %}
 
 {% block content %}
 <div class="main">
   <h2>Master Data</h2>
-  <p class="subtitle">Channel Partners, Evaluation Criteria, Properties &amp; Market Comps</p>
+  <p class="subtitle">Channel Partners, Evaluation Criteria &amp; BRE Rules</p>
 
   <div class="tabs">
     <div class="tab active" onclick="switchTab('cp')">🤝 Channel Partners</div>
     <div class="tab" onclick="switchTab('criteria')">📊 Evaluation Criteria</div>
-    <div class="tab" onclick="switchTab('properties')">🏠 Properties</div>
-    <div class="tab" onclick="switchTab('comps')">📈 Market Comps</div>
+    <div class="tab" onclick="switchTab('bre')">⚖️ BRE Rules</div>
   </div>
 
   <!-- Channel Partners -->
@@ -81,22 +112,150 @@
     <div id="criteria-table"><div class="empty"><span class="spinner"></span></div></div>
   </div>
 
-  <!-- Properties -->
-  <div class="panel" id="panel-properties">
+  <!-- BRE Rules -->
+  <div class="panel" id="panel-bre">
     <div class="panel-header">
-      <span class="panel-title">Properties</span>
-      <span class="panel-count" id="properties-count"></span>
+      <span class="panel-title">Business Rule Engine — Price &amp; Score Adjustments</span>
+      <span class="panel-count" id="bre-count"></span>
     </div>
-    <div id="properties-table"><div class="empty"><span class="spinner"></span></div></div>
+    <p style="font-size:12px;color:#6b7280;margin:-8px 0 12px">
+      Conditional +/- adjustments applied automatically inside price calculation. A fired rule's
+      effect shows up on the evaluation report under "⚖️ Price Adjustments".
+    </p>
+    <div class="panel-toolbar">
+      <button class="btn btn-primary btn-sm" onclick="openBreModal()">+ Add Rule</button>
+    </div>
+    <div id="bre-table"><div class="empty"><span class="spinner"></span></div></div>
   </div>
+</div>
 
-  <!-- Market Comps -->
-  <div class="panel" id="panel-comps">
-    <div class="panel-header">
-      <span class="panel-title">Market Comps</span>
-      <span class="panel-count" id="comps-count"></span>
+<!-- BRE Rule Create/Edit Modal -->
+<div class="modal-backdrop" id="bre-modal">
+  <div class="modal">
+    <h3 id="bre-modal-title">Add BRE Rule</h3>
+    <input type="hidden" id="bre-f-original-code">
+    <div class="field">
+      <label>Rule Code</label>
+      <input id="bre-f-code" placeholder="BRE-004">
     </div>
-    <div id="comps-table"><div class="empty"><span class="spinner"></span></div></div>
+    <div class="field">
+      <label>Name</label>
+      <input id="bre-f-name" placeholder="Aging building caution">
+    </div>
+    <div class="field">
+      <label>Description (optional)</label>
+      <textarea id="bre-f-description" rows="2" placeholder="Why this rule exists…"></textarea>
+    </div>
+    <div class="field">
+      <label>Scope — what this rule adjusts</label>
+      <select id="bre-f-scope" onchange="onBreScopeChange()">
+        <option value="price_x">Price Floor (X)</option>
+        <option value="price_y">Price Ceiling (Y)</option>
+        <option value="price_z">Listing Estimate (Z)</option>
+        <option value="confidence">Confidence</option>
+        <option value="score">Score — specific criterion</option>
+      </select>
+      <div class="field-hint" id="bre-f-scope-hint"></div>
+    </div>
+    <div class="field" id="bre-f-score-code-wrap" style="display:none">
+      <label>Criterion Code</label>
+      <input id="bre-f-score-code" placeholder="CRIT-023">
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>Condition Field</label>
+        <input id="bre-f-condition-field" placeholder="society_age_years" list="bre-known-fields">
+        <datalist id="bre-known-fields">
+          <option value="society_age_years"><option value="is_duplicate">
+          <option value="valuation_blocked_reason"><option value="inventory_status_name">
+          <option value="initial_customer_asking_price"><option value="total_floor">
+          <option value="floor_number"><option value="city_score"><option value="weather_score">
+          <option value="locality_score"><option value="pet_friendly_index"><option value="base_price">
+        </datalist>
+      </div>
+      <div class="field">
+        <label>Operator</label>
+        <select id="bre-f-condition-operator" onchange="onBreOperatorChange()">
+          <option value="eq">= (equals)</option>
+          <option value="neq">≠ (not equals)</option>
+          <option value="lt">&lt; (less than)</option>
+          <option value="lte">≤ (less than or equal)</option>
+          <option value="gt">&gt; (greater than)</option>
+          <option value="gte">≥ (greater than or equal)</option>
+          <option value="is_true">is true</option>
+          <option value="is_false">is false</option>
+          <option value="is_null">is null / missing</option>
+          <option value="is_not_null">is not null</option>
+        </select>
+      </div>
+    </div>
+    <div class="field" id="bre-f-condition-value-wrap">
+      <label>Condition Value</label>
+      <input id="bre-f-condition-value" placeholder="20">
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>Effect Type</label>
+        <select id="bre-f-effect-type" onchange="onBreEffectTypeChange()">
+          <option value="pct">Percentage (%)</option>
+          <option value="absolute">Absolute (₹ or points)</option>
+          <option value="set_confidence">Set Confidence</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Priority</label>
+        <input id="bre-f-priority" type="number" value="100">
+      </div>
+    </div>
+    <div class="field" id="bre-f-effect-value-wrap">
+      <label>Effect Value</label>
+      <input id="bre-f-effect-value" type="number" step="0.1" placeholder="-5 for -5%">
+      <div class="field-hint">Negative values reduce, positive values increase. e.g. -5 = "-5%".</div>
+    </div>
+    <div class="field" id="bre-f-effect-confidence-wrap" style="display:none">
+      <label>Confidence to Force</label>
+      <select id="bre-f-effect-confidence">
+        <option value="low">Low</option>
+        <option value="medium">Medium</option>
+        <option value="high">High</option>
+      </select>
+      <div class="field-hint">Can only lower confidence, never raise it (platform rule).</div>
+    </div>
+    <div class="field field-checkbox" id="bre-f-active-wrap" style="display:none">
+      <input type="checkbox" id="bre-f-active">
+      <label style="margin:0">Active</label>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="closeBreModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitBreRule()" id="bre-submit-btn">Save Rule</button>
+    </div>
+  </div>
+</div>
+
+<!-- Criterion Edit Modal -->
+<div class="modal-backdrop" id="criterion-modal">
+  <div class="modal">
+    <h3>Edit Criterion</h3>
+    <input type="hidden" id="crit-f-code">
+    <div class="field">
+      <label id="crit-f-title" style="font-weight:700;color:#1a1a2e"></label>
+    </div>
+    <div class="field">
+      <label>Weight (importance, 0–10)</label>
+      <input id="crit-f-weight" type="number" step="0.5" min="0" max="10">
+    </div>
+    <div class="field">
+      <label>Description</label>
+      <textarea id="crit-f-description" rows="3"></textarea>
+    </div>
+    <div class="field field-checkbox">
+      <input type="checkbox" id="crit-f-active">
+      <label style="margin:0">Active</label>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="closeCriterionModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitCriterion()" id="crit-submit-btn">Save</button>
+    </div>
   </div>
 </div>
 
@@ -104,7 +263,8 @@
 
 <script>
 const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
-let _loaded = { cp: false, criteria: false, properties: false, comps: false };
+const TABS = ['cp', 'criteria', 'bre'];
+let _loaded = { cp: false, criteria: false, bre: false };
 
 function toast(msg, ok = true) {
   const t = document.getElementById('toast');
@@ -116,10 +276,10 @@ function toast(msg, ok = true) {
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach((t, i) => {
-    t.classList.toggle('active', ['cp','criteria','properties','comps'][i] === name);
+    t.classList.toggle('active', TABS[i] === name);
   });
   document.querySelectorAll('.panel').forEach((p, i) => {
-    p.classList.toggle('active', ['cp','criteria','properties','comps'][i] === name);
+    p.classList.toggle('active', TABS[i] === name);
   });
   if (!_loaded[name]) { loadTab(name); _loaded[name] = true; }
 }
@@ -127,8 +287,7 @@ function switchTab(name) {
 async function loadTab(name) {
   if (name === 'cp') await loadCPs();
   else if (name === 'criteria') await loadCriteria();
-  else if (name === 'properties') await loadProperties();
-  else if (name === 'comps') await loadComps();
+  else if (name === 'bre') await loadBreRules();
 }
 
 function cpTypeBadge(t) {
@@ -147,7 +306,10 @@ function weightBar(w) {
 }
 
 function categoryBadge(c) {
-  const cls = { amenity: 'badge-amenity', location: 'badge-location', property: 'badge-property', society: 'badge-society' }[c] || 'badge-inactive';
+  const cls = {
+    amenity: 'badge-amenity', location: 'badge-location', property: 'badge-property',
+    society: 'badge-society', vastu: 'badge-vastu', reputation: 'badge-reputation',
+  }[c] || 'badge-inactive';
   return c ? `<span class="badge ${cls}">${c}</span>` : '—';
 }
 
@@ -181,20 +343,30 @@ async function loadCPs() {
     </table>`;
 }
 
+let _criteriaByCode = {};
+
 async function loadCriteria() {
   const r = await fetch('/api/v1/propguru/evaluation-criteria', { headers: H });
   if (!r.ok) { document.getElementById('criteria-table').innerHTML = '<div class="empty">Failed to load</div>'; return; }
   const data = await r.json();
+  _criteriaByCode = {};
+  data.forEach(c => _criteriaByCode[c.criterion_code] = c);
   document.getElementById('criteria-count').textContent = `${data.length} criteria`;
   if (!data.length) { document.getElementById('criteria-table').innerHTML = '<div class="empty">No data — run seed first</div>'; return; }
 
-  const categories = ['amenity', 'location', 'property', 'society'];
-  const catLabels = { amenity: 'Amenities', location: 'Location Connectivity', property: 'Property Attributes', society: 'Building / Society' };
+  // vastu (CRIT-031) and reputation (CRIT-032..034) are manually-triggered,
+  // optional categories (design doc §5.1.1/§11 Phase 0/9) — shown here too so
+  // Ops can see/adjust their weights, even though they're scored on demand.
+  const categories = ['amenity', 'location', 'property', 'society', 'vastu', 'reputation'];
+  const catLabels = {
+    amenity: 'Amenities', location: 'Location Connectivity', property: 'Property Attributes',
+    society: 'Building / Society', vastu: 'Vastu Compliance', reputation: 'Reputation & Market Signals',
+  };
   let rows = '';
   categories.forEach(cat => {
     const items = data.filter(d => d.category === cat);
     if (!items.length) return;
-    rows += `<tr class="category-header"><td colspan="6">${catLabels[cat]} (${items.length})</td></tr>`;
+    rows += `<tr class="category-header"><td colspan="7">${catLabels[cat]} (${items.length})</td></tr>`;
     items.forEach(c => {
       rows += `<tr>
         <td style="color:#6b7280;font-size:12px">${c.criterion_code}</td>
@@ -203,6 +375,7 @@ async function loadCriteria() {
         <td>${weightBar(c.weight)}</td>
         <td>${scoringTypeLabel(c.scoring_type)}</td>
         <td><span class="badge ${c.is_active ? 'badge-active' : 'badge-inactive'}">${c.is_active ? 'active' : 'inactive'}</span></td>
+        <td><button class="link-btn" onclick="openCriterionModal('${c.criterion_code}')">Edit</button></td>
       </tr>`;
     });
   });
@@ -210,75 +383,273 @@ async function loadCriteria() {
   document.getElementById('criteria-table').innerHTML = `
     <table>
       <thead><tr>
-        <th>Code</th><th>Name</th><th>Category</th><th>Weight</th><th>Scoring Type</th><th>Status</th>
+        <th>Code</th><th>Name</th><th>Category</th><th>Weight</th><th>Scoring Type</th><th>Status</th><th></th>
       </tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
 }
 
-async function loadProperties() {
-  const r = await fetch('/api/v1/propguru/properties', { headers: H });
-  if (!r.ok) { document.getElementById('properties-table').innerHTML = '<div class="empty">Failed to load</div>'; return; }
+function openCriterionModal(code) {
+  const c = _criteriaByCode[code];
+  if (!c) return;
+  document.getElementById('crit-f-code').value = code;
+  document.getElementById('crit-f-title').textContent = `${c.criterion_code} — ${c.name}`;
+  document.getElementById('crit-f-weight').value = c.weight;
+  document.getElementById('crit-f-description').value = c.description || '';
+  document.getElementById('crit-f-active').checked = !!c.is_active;
+  document.getElementById('criterion-modal').classList.add('open');
+}
+
+function closeCriterionModal() {
+  document.getElementById('criterion-modal').classList.remove('open');
+}
+
+async function submitCriterion() {
+  const code = document.getElementById('crit-f-code').value;
+  const btn = document.getElementById('crit-submit-btn');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  const r = await fetch(`/api/v1/propguru/evaluation-criteria/${code}`, {
+    method: 'PUT', headers: H,
+    body: JSON.stringify({
+      weight: parseFloat(document.getElementById('crit-f-weight').value),
+      description: document.getElementById('crit-f-description').value || null,
+      is_active: document.getElementById('crit-f-active').checked,
+    }),
+  });
+  const d = await r.json();
+  btn.disabled = false;
+  btn.textContent = 'Save';
+  if (r.ok) {
+    closeCriterionModal();
+    toast(`${code} updated`);
+    _loaded.criteria = false;
+    await loadCriteria();
+  } else {
+    toast(d.detail || 'Failed to update criterion', false);
+  }
+}
+
+// ── BRE Rules ────────────────────────────────────────────────────────────────
+
+let _breRulesByCode = {};
+
+const BRE_OPERATOR_LABELS = {
+  eq: '=', neq: '≠', lt: '<', lte: '≤', gt: '>', gte: '≥',
+  is_true: 'is true', is_false: 'is false', is_null: 'is null', is_not_null: 'is not null',
+};
+const BRE_SCOPE_LABELS = {
+  price_x: 'Price Floor (X)', price_y: 'Price Ceiling (Y)', price_z: 'Listing Estimate (Z)',
+  confidence: 'Confidence',
+};
+// Operators that don't take a comparison value (see propguru_bre.py's rule_condition_met)
+const BRE_VALUELESS_OPERATORS = new Set(['is_true', 'is_false', 'is_null', 'is_not_null']);
+
+function breScopeLabel(scope) {
+  if (scope.startsWith('score:')) return `Score — ${scope.slice(6)}`;
+  return BRE_SCOPE_LABELS[scope] || scope;
+}
+
+function breConditionLabel(r) {
+  const op = BRE_OPERATOR_LABELS[r.condition_operator] || r.condition_operator;
+  return BRE_VALUELESS_OPERATORS.has(r.condition_operator)
+    ? `${r.condition_field} ${op}`
+    : `${r.condition_field} ${op} ${r.condition_value ?? ''}`;
+}
+
+function breEffectLabel(r) {
+  if (r.effect_type === 'set_confidence') {
+    return `<span class="badge badge-effect-neg">set confidence = ${r.effect_confidence}</span>`;
+  }
+  const v = r.effect_value;
+  const sign = v > 0 ? '+' : '';
+  const cls = v < 0 ? 'badge-effect-neg' : 'badge-effect-pos';
+  const suffix = r.effect_type === 'pct' ? '%' : '';
+  return `<span class="badge ${cls}">${sign}${v}${suffix}</span>`;
+}
+
+async function loadBreRules() {
+  const r = await fetch('/api/v1/propguru/bre-rules', { headers: H });
+  if (!r.ok) { document.getElementById('bre-table').innerHTML = '<div class="empty">Failed to load</div>'; return; }
   const data = await r.json();
-  document.getElementById('properties-count').textContent = `${data.length} properties`;
-  if (!data.length) { document.getElementById('properties-table').innerHTML = '<div class="empty">No data — run seed first</div>'; return; }
-  document.getElementById('properties-table').innerHTML = `
+  _breRulesByCode = {};
+  data.forEach(rule => _breRulesByCode[rule.rule_code] = rule);
+  document.getElementById('bre-count').textContent = `${data.length} rules`;
+  if (!data.length) {
+    document.getElementById('bre-table').innerHTML = '<div class="empty">No BRE rules yet — click "+ Add Rule" above</div>';
+    return;
+  }
+  document.getElementById('bre-table').innerHTML = `
     <table>
       <thead><tr>
-        <th>Address</th><th>City</th><th>Type</th>
-        <th>Size</th><th>Floor</th><th>Age (yrs)</th><th>Facing</th><th>Pincode</th>
+        <th>Code</th><th>Name</th><th>Scope</th><th>Condition</th><th>Effect</th>
+        <th>Priority</th><th>Status</th><th></th>
       </tr></thead>
-      <tbody>${data.map(p => `
+      <tbody>${data.map(rule => `
         <tr>
-          <td>
-            <div style="font-weight:600;font-size:13px">${p.address_line1 || p.property_code}</div>
-            <div style="font-size:11px;color:#9ca3af;margin-top:2px">${p.locality || ''}</div>
-          </td>
-          <td>${p.city || '—'}</td>
-          <td>${p.property_type === 'apartment' ? '🏢 Apartment' : p.property_type === 'independent_house' ? '🏠 Ind. House' : p.property_type || '—'}</td>
-          <td style="white-space:nowrap">${p.bedrooms != null ? p.bedrooms + ' BHK' : '—'}${p.carpet_area_sqft != null ? ' · ' + p.carpet_area_sqft.toLocaleString() + ' sqft' : ''}</td>
-          <td>${p.floor_number != null ? p.floor_number + '/' + (p.total_floors || '?') : '—'}</td>
-          <td>${p.building_age_years != null ? p.building_age_years + ' yr' : '—'}</td>
-          <td style="text-transform:capitalize">${p.facing || '—'}</td>
-          <td style="font-size:12px;color:#9ca3af">${p.pincode || '—'}</td>
+          <td style="color:#6b7280;font-size:12px">${rule.rule_code}</td>
+          <td><strong>${rule.name}</strong>${rule.description ? `<div style="font-size:11px;color:#9ca3af;margin-top:2px">${rule.description}</div>` : ''}</td>
+          <td>${breScopeLabel(rule.scope)}</td>
+          <td style="font-family:monospace;font-size:12px">${breConditionLabel(rule)}</td>
+          <td>${breEffectLabel(rule)}</td>
+          <td>${rule.priority}</td>
+          <td><span class="badge ${rule.is_active ? 'badge-active' : 'badge-inactive'}">${rule.is_active ? 'active' : 'inactive'}</span></td>
+          <td><button class="link-btn" onclick="openBreModal('${rule.rule_code}')">Edit</button></td>
         </tr>`).join('')}
       </tbody>
     </table>`;
 }
 
-async function loadComps() {
-  const r = await fetch('/api/v1/propguru/market-comps', { headers: H });
-  if (!r.ok) { document.getElementById('comps-table').innerHTML = '<div class="empty">Failed to load</div>'; return; }
-  const data = await r.json();
-  document.getElementById('comps-count').textContent = `${data.length} localities`;
-  if (!data.length) { document.getElementById('comps-table').innerHTML = '<div class="empty">No data — run seed first</div>'; return; }
-  document.getElementById('comps-table').innerHTML = `
-    <table>
-      <thead><tr>
-        <th>Locality</th><th>Type</th><th>Avg ₹/sqft</th><th>Min</th><th>Max</th>
-        <th>6M Trend</th><th>Transactions (6M)</th><th>Source</th><th>As Of</th>
-      </tr></thead>
-      <tbody>${data.map(c => {
-        const trend = c.price_trend_6m_pct;
-        const trendHtml = trend == null ? '—'
-          : trend > 0 ? `<span class="trend-up">▲ ${trend}%</span>`
-          : trend < 0 ? `<span class="trend-down">▼ ${Math.abs(trend)}%</span>`
-          : `<span class="trend-flat">→ 0%</span>`;
-        return `<tr>
-          <td><strong>${c.locality}</strong></td>
-          <td style="text-transform:capitalize">${(c.property_type || '').replace('_', ' ')}</td>
-          <td>₹${c.avg_price_per_sqft != null ? c.avg_price_per_sqft.toLocaleString() : '—'}</td>
-          <td>₹${c.min_price_per_sqft != null ? c.min_price_per_sqft.toLocaleString() : '—'}</td>
-          <td>₹${c.max_price_per_sqft != null ? c.max_price_per_sqft.toLocaleString() : '—'}</td>
-          <td>${trendHtml}</td>
-          <td>${c.transaction_count_6m != null ? c.transaction_count_6m : '—'}</td>
-          <td style="color:#6b7280">${c.data_source || '—'}</td>
-          <td style="color:#6b7280">${c.as_of_date || '—'}</td>
-        </tr>`;
-      }).join('')}
-      </tbody>
-    </table>`;
+function onBreScopeChange() {
+  const scope = document.getElementById('bre-f-scope').value;
+  document.getElementById('bre-f-score-code-wrap').style.display = scope === 'score' ? 'block' : 'none';
 }
+
+function onBreOperatorChange() {
+  const op = document.getElementById('bre-f-condition-operator').value;
+  document.getElementById('bre-f-condition-value-wrap').style.display =
+    BRE_VALUELESS_OPERATORS.has(op) ? 'none' : 'block';
+}
+
+function onBreEffectTypeChange() {
+  const t = document.getElementById('bre-f-effect-type').value;
+  document.getElementById('bre-f-effect-value-wrap').style.display = t === 'set_confidence' ? 'none' : 'block';
+  document.getElementById('bre-f-effect-confidence-wrap').style.display = t === 'set_confidence' ? 'block' : 'none';
+}
+
+function openBreModal(ruleCode) {
+  const isEdit = !!ruleCode;
+  const rule = isEdit ? _breRulesByCode[ruleCode] : null;
+  document.getElementById('bre-modal-title').textContent = isEdit ? `Edit ${ruleCode}` : 'Add BRE Rule';
+  document.getElementById('bre-f-original-code').value = isEdit ? ruleCode : '';
+
+  document.getElementById('bre-f-code').value = isEdit ? rule.rule_code : '';
+  document.getElementById('bre-f-code').disabled = isEdit; // rule_code is immutable after creation
+  document.getElementById('bre-f-name').value = isEdit ? rule.name : '';
+  document.getElementById('bre-f-description').value = isEdit ? (rule.description || '') : '';
+
+  const scopeSelect = document.getElementById('bre-f-scope');
+  if (isEdit) {
+    // Scope can't be changed via PUT (see UpdateBreRule) — lock it, and show
+    // the criterion code read-only if it's a score-scoped rule.
+    scopeSelect.disabled = true;
+    if (rule.scope.startsWith('score:')) {
+      scopeSelect.value = 'score';
+      document.getElementById('bre-f-score-code').value = rule.scope.slice(6);
+      document.getElementById('bre-f-score-code-wrap').style.display = 'block';
+    } else {
+      scopeSelect.value = rule.scope;
+      document.getElementById('bre-f-score-code-wrap').style.display = 'none';
+    }
+    document.getElementById('bre-f-scope-hint').textContent = 'Scope can\'t be changed after a rule is created — create a new rule instead.';
+  } else {
+    scopeSelect.disabled = false;
+    scopeSelect.value = 'price_y';
+    document.getElementById('bre-f-score-code').value = '';
+    document.getElementById('bre-f-score-code-wrap').style.display = 'none';
+    document.getElementById('bre-f-scope-hint').textContent = '';
+  }
+
+  document.getElementById('bre-f-condition-field').value = isEdit ? rule.condition_field : '';
+  document.getElementById('bre-f-condition-operator').value = isEdit ? rule.condition_operator : 'gt';
+  document.getElementById('bre-f-condition-value').value = isEdit ? (rule.condition_value ?? '') : '';
+  onBreOperatorChange();
+
+  document.getElementById('bre-f-effect-type').value = isEdit ? rule.effect_type : 'pct';
+  document.getElementById('bre-f-effect-value').value = isEdit ? (rule.effect_value ?? '') : '';
+  document.getElementById('bre-f-effect-confidence').value = isEdit ? (rule.effect_confidence || 'low') : 'low';
+  onBreEffectTypeChange();
+
+  document.getElementById('bre-f-priority').value = isEdit ? rule.priority : 100;
+
+  document.getElementById('bre-f-active-wrap').style.display = isEdit ? 'flex' : 'none';
+  document.getElementById('bre-f-active').checked = isEdit ? !!rule.is_active : true;
+
+  document.getElementById('bre-modal').classList.add('open');
+}
+
+function closeBreModal() {
+  document.getElementById('bre-modal').classList.remove('open');
+  document.getElementById('bre-f-code').disabled = false;
+  document.getElementById('bre-f-scope').disabled = false;
+}
+
+async function submitBreRule() {
+  const originalCode = document.getElementById('bre-f-original-code').value;
+  const isEdit = !!originalCode;
+
+  let scope = document.getElementById('bre-f-scope').value;
+  if (!isEdit && scope === 'score') {
+    const critCode = document.getElementById('bre-f-score-code').value.trim();
+    if (!critCode) { toast('Enter a criterion code for a score-scoped rule', false); return; }
+    scope = `score:${critCode}`;
+  } else if (isEdit) {
+    scope = _breRulesByCode[originalCode].scope; // immutable — always resend the original
+  }
+
+  const op = document.getElementById('bre-f-condition-operator').value;
+  const effectType = document.getElementById('bre-f-effect-type').value;
+
+  const btn = document.getElementById('bre-submit-btn');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+
+  let resp;
+  if (isEdit) {
+    resp = await fetch(`/api/v1/propguru/bre-rules/${originalCode}`, {
+      method: 'PUT', headers: H,
+      body: JSON.stringify({
+        name: document.getElementById('bre-f-name').value,
+        description: document.getElementById('bre-f-description').value || null,
+        condition_field: document.getElementById('bre-f-condition-field').value,
+        condition_operator: op,
+        condition_value: BRE_VALUELESS_OPERATORS.has(op) ? null : document.getElementById('bre-f-condition-value').value,
+        effect_type: effectType,
+        effect_value: effectType === 'set_confidence' ? null : parseFloat(document.getElementById('bre-f-effect-value').value),
+        effect_confidence: effectType === 'set_confidence' ? document.getElementById('bre-f-effect-confidence').value : null,
+        priority: parseInt(document.getElementById('bre-f-priority').value, 10),
+        is_active: document.getElementById('bre-f-active').checked,
+      }),
+    });
+  } else {
+    resp = await fetch('/api/v1/propguru/bre-rules', {
+      method: 'POST', headers: H,
+      body: JSON.stringify({
+        rule_code: document.getElementById('bre-f-code').value,
+        name: document.getElementById('bre-f-name').value,
+        description: document.getElementById('bre-f-description').value || null,
+        scope,
+        condition_field: document.getElementById('bre-f-condition-field').value,
+        condition_operator: op,
+        condition_value: BRE_VALUELESS_OPERATORS.has(op) ? null : document.getElementById('bre-f-condition-value').value,
+        effect_type: effectType,
+        effect_value: effectType === 'set_confidence' ? null : parseFloat(document.getElementById('bre-f-effect-value').value),
+        effect_confidence: effectType === 'set_confidence' ? document.getElementById('bre-f-effect-confidence').value : null,
+        priority: parseInt(document.getElementById('bre-f-priority').value, 10),
+      }),
+    });
+  }
+
+  const d = await resp.json();
+  btn.disabled = false;
+  btn.textContent = 'Save Rule';
+  if (resp.ok) {
+    closeBreModal();
+    toast(`${d.rule_code} saved`);
+    _loaded.bre = false;
+    await loadBreRules();
+  } else {
+    toast(d.detail || 'Failed to save rule', false);
+  }
+}
+
+// Close modals on backdrop click
+document.getElementById('bre-modal').addEventListener('click', function(e) {
+  if (e.target === this) closeBreModal();
+});
+document.getElementById('criterion-modal').addEventListener('click', function(e) {
+  if (e.target === this) closeCriterionModal();
+});
 
 // Load the first tab on page load
 loadCPs();
