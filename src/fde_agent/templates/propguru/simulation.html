@@ -64,8 +64,11 @@
     <div class="section-title">Data Management</div>
     <div class="card">
       <div class="info-box">
-        Seed inserts 8 channel partners, 30 evaluation criteria, 10 properties, 5 market comps, and 5 sample deals.
-        Seed is idempotent — safe to run multiple times.
+        Seed inserts 34 evaluation criteria (Propguru's own scoring rubric — no CRM equivalent) and a
+        handful of demo rules, then syncs and promotes a real sample of properties/deals from MySQL
+        inventories (up to 12, capped at 3/city for variety), with market comps derived from that
+        same sample. Channel partners aren't seeded at all — each deal's real sourcing CP is read
+        live from MySQL and linked automatically. Seed is idempotent — safe to run multiple times.
       </div>
       <div class="control-row">
         <button class="btn btn-primary" id="seed-btn" onclick="runSeed()">

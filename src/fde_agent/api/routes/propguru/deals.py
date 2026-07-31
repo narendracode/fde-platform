@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.api.routes.propguru.inventory import evaluate_inventory_readiness
+from fde_agent.api.routes.propguru.master import _parse_cp_id, get_or_create_cp_anchor
 from fde_agent.config.settings import settings
 from fde_agent.db.models import (
     Agent,
@@ -23,6 +24,7 @@ from fde_agent.db.models import (
     PropguruInventoryEnrichment,
     PropguruProperty,
 )
+from fde_agent.db.mysql_session import get_mysql_session
 from fde_agent.db.session import get_session
 
 router = APIRouter(prefix="/api/v1/propguru", tags=["propguru"])
@@ -180,6 +182,7 @@ async def get_deal(
 async def create_deal(
     req: CreateDeal,
     session: AsyncSession = Depends(get_session),
+    mysql_session: AsyncSession | None = Depends(get_mysql_session),
     _: str = Depends(verify_api_key),
 ):
     # Resolve property
@@ -197,7 +200,11 @@ async def create_deal(
     if not prop:
         raise HTTPException(status_code=404, detail=f"Property '{req.property_id}' not found")
 
-    # Resolve CP
+    # Resolve CP — first check for an existing local anchor (by Postgres UUID
+    # or cp_code), then fall back to anchoring it live from MySQL (see
+    # master.py's get_or_create_cp_anchor / the "live MySQL reads, no local
+    # mirror" note there). This is the same anchor-on-first-reference pattern
+    # create_deal_from_inventory uses for inventory-sourced deals.
     try:
         cpid = uuid.UUID(req.sourcing_cp_id)
         cp = (
@@ -213,6 +220,10 @@ async def create_deal(
                 )
             )
         ).scalar_one_or_none()
+        if not cp and mysql_session is not None:
+            numeric_id = _parse_cp_id(req.sourcing_cp_id)
+            if numeric_id is not None:
+                cp = await get_or_create_cp_anchor(session, mysql_session, numeric_id)
     if not cp:
         raise HTTPException(
             status_code=404, detail=f"Channel Partner '{req.sourcing_cp_id}' not found"

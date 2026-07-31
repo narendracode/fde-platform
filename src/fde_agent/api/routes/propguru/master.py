@@ -7,7 +7,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
@@ -20,6 +20,7 @@ from fde_agent.db.models import (
     PropguruMarketComp,
     PropguruProperty,
 )
+from fde_agent.db.mysql_session import get_mysql_session
 from fde_agent.db.session import get_session
 
 router = APIRouter(prefix="/api/v1/propguru", tags=["propguru"])
@@ -42,6 +43,189 @@ def _cp_out(c: PropguruChannelPartner) -> dict[str, Any]:
         "created_at": c.created_at.isoformat(),
         "updated_at": c.updated_at.isoformat(),
     }
+
+
+# ── Channel partners: live MySQL reads, no local mirror ─────────────────────────
+# Unlike inventories, channel_partners is pure read-only reference data — no
+# Propguru-side write ever accumulates "about" a specific CP (no enrichment,
+# no derived scores, nothing with a lifecycle tied to a CP). So there's no
+# sync/mirror table for it (contrast propguru_inventory.reference): every
+# listing/lookup queries MySQL live, through a strict column whitelist.
+#
+# Whitelisted: business_name, first/last name (individual CPs have no
+# business_name — see sample data), mobile_number, email_id, and city (via a
+# join to the non-PII `cities` lookup table). A channel partner's entire
+# purpose in this CRM is being a known, contactable business counterparty
+# Propguru's own ops team already deals with directly — different in kind
+# from the `customers` (homebuyer) PII this codebase has otherwise never
+# touched. Still NEVER selected: pan_number, bank_account_name/number,
+# bank_name, ifsc_code, upi_id, permanent/current address + pincode,
+# is_kyc_verified, business_registration_number, app_user_id, or any RM
+# linkage — the same financial/compliance-grade PII bar already applied to
+# the inventories whitelist.
+_CP_SELECT = """
+    SELECT
+        cp.basepeoplemodel_ptr_id AS cp_id, cp.structure, cp.business_name,
+        cp.first_name, cp.last_name, cp.mobile_number, cp.email_id,
+        cp.activated, city.name AS city_name
+    FROM channel_partners cp
+    LEFT JOIN cities city ON city.id = cp.current_address_city_id
+"""
+
+
+def _cp_code_for(cp_id: int) -> str:
+    return f"CP-{cp_id}"
+
+
+def _cp_name_for(row: dict[str, Any]) -> str:
+    if row.get("business_name"):
+        return row["business_name"]
+    full = " ".join(p for p in (row.get("first_name"), row.get("last_name")) if p)
+    return full or f"CP #{row['cp_id']}"
+
+
+def _cp_row_out(row: dict[str, Any], role: str | None) -> dict[str, Any]:
+    """Serialize one whitelisted MySQL channel_partners row + its derived role.
+
+    commission_pct is always None — MySQL has no equivalent field, same
+    documented gap as bedrooms/carpet_area on inventory-sourced properties.
+    """
+    return {
+        "id": None,
+        "cp_code": _cp_code_for(row["cp_id"]),
+        "name": _cp_name_for(row),
+        "cp_type": role or "sourcing",
+        "phone": str(row["mobile_number"]) if row.get("mobile_number") else None,
+        "email": row.get("email_id"),
+        "city": row.get("city_name"),
+        "status": "active" if row.get("activated") else "inactive",
+        "commission_pct": None,
+        "source": "crm",
+    }
+
+
+def _cp_roles_from_inventory_rows(sourcing_ids: set[int], selling_ids: set[int]) -> dict[int, str]:
+    """Pure: derive cp_id -> 'sourcing'|'distribution'|'both' from which side(s)
+    of inventories.{sourcing,selling}_channel_partner_id a CP appears on.
+    MySQL has no direct 'CP type' column — this is the closest real signal,
+    matching PropguruChannelPartner.cp_type's existing sourcing/distribution/
+    both vocabulary."""
+    roles: dict[int, str] = {}
+    for cid in sourcing_ids | selling_ids:
+        if cid in sourcing_ids and cid in selling_ids:
+            roles[cid] = "both"
+        elif cid in sourcing_ids:
+            roles[cid] = "sourcing"
+        else:
+            roles[cid] = "distribution"
+    return roles
+
+
+async def _cp_roles(mysql_session: AsyncSession) -> dict[int, str]:
+    sourcing_ids = set(
+        (
+            await mysql_session.execute(
+                text(
+                    "SELECT DISTINCT sourcing_channel_partner_id FROM inventories "
+                    "WHERE sourcing_channel_partner_id IS NOT NULL"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    selling_ids = set(
+        (
+            await mysql_session.execute(
+                text(
+                    "SELECT DISTINCT selling_channel_partner_id FROM inventories "
+                    "WHERE selling_channel_partner_id IS NOT NULL"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return _cp_roles_from_inventory_rows(sourcing_ids, selling_ids)
+
+
+async def list_channel_partners_live(
+    mysql_session: AsyncSession, cp_type: str | None = None, status: str | None = None
+) -> list[dict[str, Any]]:
+    rows = (await mysql_session.execute(text(_CP_SELECT))).mappings().all()
+    roles = await _cp_roles(mysql_session)
+    out = [_cp_row_out(dict(r), roles.get(r["cp_id"])) for r in rows]
+    if cp_type:
+        out = [c for c in out if c["cp_type"] == cp_type]
+    if status:
+        out = [c for c in out if c["status"] == status]
+    return sorted(out, key=lambda c: c["cp_code"])
+
+
+def _parse_cp_id(cp_code_or_id: str) -> int | None:
+    """Extract the numeric MySQL id from a 'CP-<id>' code, or a bare id string."""
+    raw = cp_code_or_id[3:] if cp_code_or_id.upper().startswith("CP-") else cp_code_or_id
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+async def get_channel_partner_live(
+    mysql_session: AsyncSession, cp_id: int
+) -> dict[str, Any] | None:
+    row = (
+        (
+            await mysql_session.execute(
+                text(_CP_SELECT + " WHERE cp.basepeoplemodel_ptr_id = :cp_id"), {"cp_id": cp_id}
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if not row:
+        return None
+    roles = await _cp_roles(mysql_session)
+    return _cp_row_out(dict(row), roles.get(cp_id))
+
+
+async def get_or_create_cp_anchor(
+    pg_session: AsyncSession, mysql_session: AsyncSession, cp_id: int
+) -> PropguruChannelPartner | None:
+    """Return the stable Postgres row propguru_deals.sourcing_cp_id can FK
+    against, creating it on first reference to this MySQL CP.
+
+    This is NOT a general-purpose CP mirror — propguru_channel_partners exists
+    only because a Postgres FK needs a local row to point at. A CP's *display*
+    data is always read live (list_channel_partners_live /
+    get_channel_partner_live); the anchor is a one-time snapshot taken at
+    first-reference time and is not refreshed on subsequent MySQL changes
+    (PUT /channel-partners/{id} remains available to correct a stale anchor
+    by hand if one drifts from the live CRM record)."""
+    code = _cp_code_for(cp_id)
+    existing = (
+        await pg_session.execute(
+            select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == code)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        return existing
+    live = await get_channel_partner_live(mysql_session, cp_id)
+    if not live:
+        return None
+    cp = PropguruChannelPartner(
+        cp_code=code,
+        name=live["name"],
+        cp_type=live["cp_type"],
+        phone=live["phone"],
+        email=live["email"],
+        city=live["city"],
+        status=live["status"],
+        commission_pct=None,
+    )
+    pg_session.add(cp)
+    await pg_session.flush()
+    return cp
 
 
 def _criteria_out(c: PropguruEvaluationCriteria) -> dict[str, Any]:
@@ -148,17 +332,6 @@ def _bre_rule_out(r: PropguruBreRule) -> dict[str, Any]:
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
 
 
-class CreateChannelPartner(BaseModel):
-    cp_code: str
-    name: str
-    cp_type: str | None = None
-    phone: str | None = None
-    email: str | None = None
-    city: str | None = None
-    status: str = "active"
-    commission_pct: float | None = None
-
-
 class UpdateChannelPartner(BaseModel):
     name: str | None = None
     cp_type: str | None = None
@@ -253,53 +426,54 @@ class UpdateLocalityScore(BaseModel):
 async def list_channel_partners(
     cp_type: str | None = Query(None),
     status: str | None = Query(None),
-    session: AsyncSession = Depends(get_session),
+    mysql_session: AsyncSession = Depends(get_mysql_session),
     _: str = Depends(verify_api_key),
 ):
-    q = select(PropguruChannelPartner).order_by(PropguruChannelPartner.cp_code)
-    if cp_type:
-        q = q.where(PropguruChannelPartner.cp_type == cp_type)
-    if status:
-        q = q.where(PropguruChannelPartner.status == status)
-    rows = (await session.execute(q)).scalars().all()
-    return [_cp_out(c) for c in rows]
+    """Live from MySQL `channel_partners` — no local mirror (see the module
+    note above list_channel_partners_live). Always reflects the current CRM
+    state; there is no 'run seed first' dependency for this list anymore.
+
+    Unlike the explicit "Sync from CRM" button (inventory.py), this is hit
+    passively on every Master Data / New Deal page load, so a MySQL outage
+    surfaces as a clear 503 here rather than an unhandled 500 — matching
+    NFR-034's "surface a clear error rather than silently producing incorrect
+    results," applied to the CP directory the same way it's already applied
+    to model-provider availability."""
+    try:
+        return await list_channel_partners_live(mysql_session, cp_type=cp_type, status=status)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Channel partner directory unavailable (MySQL): {exc}"
+        ) from exc
 
 
 @router.get("/channel-partners/{cp_id}")
 async def get_channel_partner(
     cp_id: str,
-    session: AsyncSession = Depends(get_session),
+    mysql_session: AsyncSession = Depends(get_mysql_session),
     _: str = Depends(verify_api_key),
 ):
-    try:
-        uid = uuid.UUID(cp_id)
-        row = (
-            await session.execute(
-                select(PropguruChannelPartner).where(PropguruChannelPartner.id == uid)
-            )
-        ).scalar_one_or_none()
-    except ValueError:
-        row = (
-            await session.execute(
-                select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == cp_id)
-            )
-        ).scalar_one_or_none()
-    if not row:
+    numeric_id = _parse_cp_id(cp_id)
+    if numeric_id is None:
         raise HTTPException(status_code=404, detail=f"Channel partner '{cp_id}' not found")
-    return _cp_out(row)
+    try:
+        live = await get_channel_partner_live(mysql_session, numeric_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503, detail=f"Channel partner directory unavailable (MySQL): {exc}"
+        ) from exc
+    if not live:
+        raise HTTPException(status_code=404, detail=f"Channel partner '{cp_id}' not found")
+    return live
 
 
-@router.post("/channel-partners")
-async def create_channel_partner(
-    req: CreateChannelPartner,
-    session: AsyncSession = Depends(get_session),
-    _: str = Depends(verify_api_key),
-):
-    cp = PropguruChannelPartner(**req.model_dump())
-    session.add(cp)
-    await session.commit()
-    await session.refresh(cp)
-    return _cp_out(cp)
+# POST /channel-partners (create) was removed: channel partners are now a live
+# view of MySQL's read-only channel_partners table (see the module note
+# above), so there's nothing meaningful to "create" locally with an arbitrary
+# cp_code — new anchor rows are only ever created implicitly, by
+# get_or_create_cp_anchor, when a deal actually references a real MySQL CP.
+# PUT below is kept: it edits an existing anchor row directly, which is still
+# useful for an analyst to correct a deal's snapshotted CP info by hand.
 
 
 @router.put("/channel-partners/{cp_id}")

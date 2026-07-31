@@ -13,7 +13,6 @@ from fde_agent.api.dependencies import verify_api_key
 from fde_agent.api.routes.propguru.inventory import _run_sync, create_deal_from_inventory
 from fde_agent.db.models import (
     PropguruBreRule,
-    PropguruChannelPartner,
     PropguruCityScore,
     PropguruDeal,
     PropguruEvaluationCriteria,
@@ -29,80 +28,11 @@ router = APIRouter(prefix="/api/v1/propguru", tags=["propguru"])
 
 # ── Seed constants ─────────────────────────────────────────────────────────────
 
-_CHANNEL_PARTNERS = [
-    {
-        "cp_code": "CP-001",
-        "name": "Rahul Properties",
-        "cp_type": "sourcing",
-        "phone": "+91-98201-11001",
-        "email": "rahul@rahulproperties.in",
-        "city": "Mumbai",
-        "commission_pct": 2.0,
-    },
-    {
-        "cp_code": "CP-002",
-        "name": "Sharma Realty",
-        "cp_type": "distribution",
-        "phone": "+91-98201-22002",
-        "email": "info@sharmarealty.in",
-        "city": "Mumbai",
-        "commission_pct": 1.5,
-    },
-    {
-        "cp_code": "CP-003",
-        "name": "Bangalore Home Finders",
-        "cp_type": "both",
-        "phone": "+91-98451-33003",
-        "email": "contact@bhfindia.com",
-        "city": "Bengaluru",
-        "commission_pct": 2.0,
-    },
-    {
-        "cp_code": "CP-004",
-        "name": "South Delhi Estates",
-        "cp_type": "sourcing",
-        "phone": "+91-98110-44004",
-        "email": "deals@sdestates.co.in",
-        "city": "Delhi",
-        "commission_pct": 2.5,
-    },
-    {
-        "cp_code": "CP-005",
-        "name": "NCR Properties Hub",
-        "cp_type": "distribution",
-        "phone": "+91-98110-55005",
-        "email": "ncr@propertyhub.in",
-        "city": "Delhi",
-        "commission_pct": 1.75,
-    },
-    {
-        "cp_code": "CP-006",
-        "name": "Pune Realty Group",
-        "cp_type": "sourcing",
-        "phone": "+91-98901-66006",
-        "email": "leads@punerealtygroup.com",
-        "city": "Pune",
-        "commission_pct": 2.0,
-    },
-    {
-        "cp_code": "CP-007",
-        "name": "City Square Realty",
-        "cp_type": "both",
-        "phone": "+91-98451-77007",
-        "email": "hello@citysquare.in",
-        "city": "Bengaluru",
-        "commission_pct": 2.25,
-    },
-    {
-        "cp_code": "CP-008",
-        "name": "Prime Homes India",
-        "cp_type": "distribution",
-        "phone": "+91-98201-88008",
-        "email": "sales@primehomes.in",
-        "city": "Mumbai",
-        "commission_pct": 1.5,
-    },
-]
+# Channel partners are no longer hand-authored here — they're read live from
+# MySQL's `channel_partners` table (see master.py's "live MySQL reads, no
+# local mirror" note) and anchored into propguru_channel_partners on demand,
+# the same way create_deal_from_inventory links a deal to its real sourcing
+# CP. Seeding no longer bulk-inserts CP rows at all — see _seed_master_data.
 
 _CRITERIA = [
     # Amenities (10)
@@ -474,8 +404,10 @@ _BRE_RULES = [
 # properties, 5 disconnected market comps). Design doc §11 Phase 4 / §8.1
 # replaces both with generation from a real, synced, canonicalized sample of
 # MySQL inventories — see _select_seed_sample / _market_comps_for_sample below.
-# _CHANNEL_PARTNERS and _CRITERIA stay hand-authored — they're genuinely
-# master data, not inventory-derived.
+# _CRITERIA stays hand-authored — it's genuinely master data (Propguru's own
+# scoring rubric), not inventory-derived; there's no MySQL analog for it.
+# Channel partners used to be hand-authored here too (_CHANNEL_PARTNERS, 8
+# fictional CPs) — now read live from MySQL instead (see the note above).
 
 # How many canonical inventories to promote into demo deals, and how many to
 # take per city (for geographic variety) when selecting the sample.
@@ -600,9 +532,15 @@ async def _seed_master_data(
     inventories via the exact same sync (Phase 1) + canonicalization (Phase 2)
     + intake (Phase 3) code paths used in production, not a seed-only special case.
     """
+    # Idempotency check — CRIT-001 is unconditionally seeded below regardless
+    # of MySQL/channel-partner availability, so it's a reliable "already
+    # seeded" signal (unlike checking for a channel partner, which is no
+    # longer hand-inserted here — see the note above _CRITERIA).
     existing = (
         await session.execute(
-            select(PropguruChannelPartner).where(PropguruChannelPartner.cp_code == "CP-001")
+            select(PropguruEvaluationCriteria).where(
+                PropguruEvaluationCriteria.criterion_code == "CRIT-001"
+            )
         )
     ).scalar_one_or_none()
     if existing:
@@ -610,11 +548,11 @@ async def _seed_master_data(
 
     counts: dict[str, Any] = {}
 
-    # 1. Channel partners (hand-authored master data — not inventory-derived)
-    for c in _CHANNEL_PARTNERS:
-        session.add(PropguruChannelPartner(**c, status="active"))
-    await session.flush()
-    counts["channel_partners"] = len(_CHANNEL_PARTNERS)
+    # 1. Channel partners are NOT bulk-seeded here anymore — they're read live
+    # from MySQL and anchored into propguru_channel_partners lazily, one at a
+    # time, as each sampled deal below is created via create_deal_from_inventory
+    # (which resolves and anchors its real sourcing CP). counts["channel_partners"]
+    # reports how many got anchored as a side effect of seeding the deal sample.
 
     # 2. Evaluation criteria (hand-authored master data — not inventory-derived)
     for c in _CRITERIA:
@@ -652,16 +590,25 @@ async def _seed_master_data(
     sample = _select_seed_sample(list(all_refs))
 
     # 4. Properties + deals — generated via the same create_deal_from_inventory
-    # path used in production (Phase 3), not hand-authored JSON.
+    # path used in production (Phase 3), not hand-authored JSON. This also
+    # resolves + anchors each deal's real sourcing channel partner live from
+    # MySQL (see inventory.py) — cps_linked below counts how many of the
+    # sampled deals actually got a real CP linked.
     deals_created = 0
+    cps_linked = 0
     for ref in sample:
         try:
-            await create_deal_from_inventory(ref.inventory_id, session=session, _="seed")
+            result = await create_deal_from_inventory(
+                ref.inventory_id, session=session, mysql_session=mysql_session, _="seed"
+            )
             deals_created += 1
+            if result.get("sourcing_cp_id"):
+                cps_linked += 1
         except HTTPException:
             continue  # defensive — shouldn't happen given the sample is pre-filtered to canonical, valid rows
     counts["properties"] = deals_created
     counts["deals"] = deals_created
+    counts["channel_partners"] = cps_linked
     if sync_note:
         counts["inventory_sync_note"] = sync_note
     if not sample:

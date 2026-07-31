@@ -12,6 +12,7 @@ non-negotiable.
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.agent.propguru_geo import geocode_address
 from fde_agent.api.dependencies import verify_api_key
+from fde_agent.api.routes.propguru.master import get_or_create_cp_anchor
 from fde_agent.db.models import (
     Agent,
     AgentRun,
@@ -475,6 +477,7 @@ def _address_line1_for(ref: PropguruInventoryReference) -> str:
 async def create_deal_from_inventory(
     inventory_id: str,
     session: AsyncSession = Depends(get_session),
+    mysql_session: AsyncSession | None = Depends(get_mysql_session),
     _: str = Depends(verify_api_key),
 ):
     """Promote a canonical inventory record into a propguru_properties +
@@ -556,9 +559,35 @@ async def create_deal_from_inventory(
     session.add(prop)
     await session.flush()
 
+    # Link the deal to its real sourcing channel partner, read live from
+    # MySQL (inventories.sourcing_channel_partner_id) — closes the gap noted
+    # but deferred in Phase 3 (design doc §9.5: "sourcing_cp_id is left None
+    # on inventory-created deals for now"). Fail-open, same discipline as
+    # geocoding above: never let a missing MySQL session, a missing CP link
+    # on this inventory, or an anchor-creation error block deal creation.
+    sourcing_cp_id: uuid.UUID | None = None
+    if mysql_session is not None:
+        try:
+            cp_row = (
+                await mysql_session.execute(
+                    text(
+                        "SELECT sourcing_channel_partner_id FROM inventories WHERE inventory_id = :iid"
+                    ),
+                    {"iid": inventory_id},
+                )
+            ).first()
+            mysql_cp_id = cp_row[0] if cp_row else None
+            if mysql_cp_id is not None:
+                cp_anchor = await get_or_create_cp_anchor(session, mysql_session, mysql_cp_id)
+                if cp_anchor:
+                    sourcing_cp_id = cp_anchor.id
+        except Exception:
+            pass  # never let a CP lookup failure block deal creation
+
     deal = PropguruDeal(
         deal_code=_deal_code_for(inventory_id),
         property_id=prop.id,
+        sourcing_cp_id=sourcing_cp_id,
         stage="lead",
         lead_source="propguru_inventory_sync",
         notes=f"Auto-created from canonical inventory {inventory_id} ({ref.inventory_name or 'unnamed'}).",
@@ -573,6 +602,7 @@ async def create_deal_from_inventory(
         "property_id": str(prop.id),
         "deal_id": str(deal.id),
         "deal_code": deal.deal_code,
+        "sourcing_cp_id": str(sourcing_cp_id) if sourcing_cp_id else None,
     }
 
 

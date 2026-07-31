@@ -245,15 +245,25 @@ async function openCreateModal() {
     fetch('/api/v1/propguru/channel-partners?status=active', { headers: H }),
   ]);
   const props = await propsResp.json();
-  const cps = await cpsResp.json();
+  // Channel partners are read live from MySQL (master.py) — if MySQL is
+  // briefly unreachable this 503s; degrade to an empty dropdown rather than
+  // crashing the modal (the CP field is still required, so submission will
+  // just correctly fail with nothing selected).
+  const cps = cpsResp.ok ? await cpsResp.json() : [];
+  if (!cpsResp.ok) toast('Could not load channel partners (MySQL unavailable)', false);
 
   document.getElementById('f-property').innerHTML = props.map(p => {
     const addr = p.address_line1 || p.property_code;
     const label = `${addr}, ${p.locality}, ${p.city}${p.bedrooms ? ' · ' + p.bedrooms + 'BHK' : ''}`;
     return `<option value="${p.id}">${label}</option>`;
   }).join('');
+  // Channel partners are read live from MySQL (no local id) — use cp_code as
+  // the option value; POST /deals resolves it by anchoring the CP on demand
+  // (see master.py's get_or_create_cp_anchor). commission_pct has no MySQL
+  // equivalent and is always null for CRM-sourced CPs, so it's omitted here
+  // rather than rendering "(null%)".
   document.getElementById('f-cp').innerHTML = cps.map(c =>
-    `<option value="${c.id}">${c.cp_code} — ${c.name} (${c.commission_pct}%)</option>`
+    `<option value="${c.cp_code}">${c.cp_code} — ${c.name}${c.commission_pct != null ? ' (' + c.commission_pct + '%)' : ''}</option>`
   ).join('');
   document.getElementById('create-modal').classList.add('open');
 }
