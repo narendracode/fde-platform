@@ -36,7 +36,19 @@ make seed        # Seed agent configs into DB (also runs automatically on every 
 # deals; promote inventories into deals manually via "+ Create Deal" on
 # /propguru/inventory (or POST .../inventory/{id}/create-deal). Reset leaves
 # propguru_inventory.* untouched by default; pass ?resync=true to also wipe
-# and re-pull the mirror.
+# and re-pull the mirror. IMPORTANT (design doc §38): this is true of the
+# /simulation/reset ENDPOINT's own DELETE list — but a full environment
+# restart (docker volume wipe, `docker compose down -v`, or any fresh `make
+# up` against a recreated Postgres volume) wipes the ENTIRE database
+# including propguru_inventory.enrichment, since it's the same Postgres
+# instance, not something the endpoint controls. Don't mistake "enrichment
+# history is gone after I reset/restarted my environment" for an agent
+# consistency bug — that's expected, and every agent run genuinely starts
+# from zero in that case (a fresh "not found" for a search-only field like
+# toilet_id after a full reset is not a regression, it's the field never
+# having been attempted since the reset). To check whether the enrichment
+# pipeline is ACTUALLY inconsistent, always re-run twice with NO reset in
+# between and compare — that's the only fair test of the guarantee.
 curl -s -X POST http://localhost:8000/api/v1/propguru/simulation/reset \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 curl -s -X POST http://localhost:8000/api/v1/propguru/simulation/seed \

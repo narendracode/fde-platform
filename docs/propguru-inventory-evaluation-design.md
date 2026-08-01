@@ -1467,3 +1467,43 @@ Ran enrichment on a fresh, never-enriched inventory (YNLQ0582) after restarting 
 - The `PATCH .../verify` correction only updates `value` — `source_url`/`source_type` on ITRA4537's corrected rows still point at the original (wrong-context) search result, a pre-existing endpoint limitation not introduced by or fixed as part of this change. The displayed price values are now correct; the audit trail's source metadata is stale for these two specific rows.
 - No systematic re-scrape/audit of every other already-enriched inventory's `housing_listing_range`/`acre_99_listing_range` for the same wrong-type-value bug — only ITRA4537 (the one named in the report) was corrected. Any other inventory enriched before this fix could have the same issue; there's no bulk "detect and re-verify" job. A structural, low-cost detection heuristic (e.g. flag any `housing_listing_range`/`acre_99_listing_range` value that doesn't contain a currency symbol/"Cr"/"Lac"/"L" as suspicious) was considered but not built — out of scope for this fix, worth a follow-up if more of these turn up.
 - `ENRICHMENT_FIELD_DESCRIPTIONS` is a second, hand-maintained copy of field semantics alongside `ENRICHMENT_FIELD_LABELS` (`inventory.html`, short display labels) and the field list itself (`ALL_ENRICHMENT_FIELDS`) — same "no single source of truth across languages/files" limitation already noted for `ALL_ENRICHMENT_FIELDS` itself; a future 15th field needs updating in all of these places, not just one.
+
+---
+
+## 38. "toilet_id found, then not found again" — traced to an environment reset, not a residual agent bug — ✅ Diagnosed 2026-08-01
+
+**User report**: "toilet count not found" on a run, despite having been found as "2" on a previous run — reported as the same inconsistency §33/§34/§36 already targeted, asking for it to be fixed "once and for all."
+
+### 38.1 The evidence didn't match a code-level cause this time
+
+Checked ITRA4537's live enrichment state before assuming another agent-prompt bug: `toilet_id` was indeed back to `found=false`. But two other things were true at the same time that no agent-prompt change could produce:
+- **`housing_listing_range`/`acre_99_listing_range`, manually corrected and locked (`verified_by_analyst=true`) via `PATCH .../verify` earlier the same session (§37), had reverted to `verified_by_analyst=false` with different values.** The anti-regression guardrail (§30) makes a `found=true` row un-downgradable through the normal agent save path — an agent run cannot produce this result no matter what it does.
+- **`propguru_deals` had gone from 1 (the deal created earlier this session) to 0**, and `GET /inventory/sync-runs` showed a fresh 684-row sync logged with `triggered_by: "seed"` timestamped minutes before the run that reported `toilet_id` as not-found.
+
+Read `/simulation/reset`'s actual code (not assumed): its `DELETE FROM` table list never includes `propguru_inventory.enrichment` — confirmed correct, matches the documented behavior. But a **full environment restart** (a Docker volume wipe, `docker compose down -v`, or any fresh `make up` against a recreated Postgres volume) recreates the entire database, including that table — something no application-level endpoint code controls or can prevent, since it's the same Postgres instance being destroyed and rebuilt.
+
+Asked the user directly rather than guessing further: confirmed they had reset/reseeded the environment between the two enrichment attempts being compared. That's the actual explanation — not a 4th instance of the query/batching/labeling bugs already fixed.
+
+### 38.2 The correct test, run without a reset in between
+
+Ran `POST /inventory/ITRA4537/enrichment/run` twice, back to back, on the current (freshly-seeded, but stable-from-this-point) database, with no reset between the two calls:
+
+- **Run 1**: 5 fields still genuinely unresolved (`toilet_id`, `last_registry_year`, `open_parking`, `balcony_facing_id` not found; `registry_maxima` found `"₹1.65 Cr"` — correctly a money value, confirming §37's fix holds), 9 fields already known and skipped.
+- **Run 2, immediately after**: correctly skipped all 10 now-known fields, re-attempted only the still-genuinely-unknown `toilet_id`/`last_registry_year`/`open_parking`/`balcony_facing_id`, and got the exact same `found=false` result for all 4 — and, critically, **every one of the 10 already-found fields carried forward with byte-identical values** across both runs.
+
+This is the actual guarantee the system provides, and it held perfectly: given a stable database, a value once found stays found with the same value, forever, and a field genuinely unresolvable stays consistently unresolvable rather than flip-flopping. This is the same property §36 verified for query-text consistency and §37 verified for value-type correctness — now re-confirmed end-to-end after ruling out the reset confound.
+
+### 38.3 What "predictable" can and cannot mean here
+
+- **Can guarantee, and does**: identical query text for a given inventory+field, every time (§36); correct value TYPE for a given field, every time (§37); no field ever regresses from found to not-found through a normal re-run (§30, re-verified above); a field with a real MySQL source is never even sent to search at all (§35).
+- **Cannot guarantee, and this isn't new**: that a field with no MySQL source (like `toilet_id`, whose lookup table has zero rows in this dataset — §35.1) will be found on the very first attempt after a reset, or that a live, uncached web search API returns identical results for an identical query indefinitely into the future (§36.4 already stated this explicitly). Retrying a genuinely-not-yet-found field is expected and safe, not a symptom of anything broken.
+- **Not an application concern at all**: whether `propguru_inventory.enrichment` (or any other table) survives across a full environment reset is a deployment/infrastructure question, not something `/simulation/reset` or the enrichment pipeline's own logic can address — a full reset is supposed to start over.
+
+### 38.4 Verification
+
+Live only — nothing to unit test here (no code changed; this section is a diagnostic finding plus a documentation fix). `CLAUDE.md`'s reset documentation was updated in the same pass to explicitly warn that a full environment restart wipes `propguru_inventory.enrichment` even though the `/simulation/reset` endpoint's own code doesn't, and to state the correct test for "is the pipeline actually inconsistent" (re-run twice with no reset in between).
+
+### 38.5 Not yet done
+
+- No UI-visible warning on the Simulation page's "Reset" button clarifying that a full container/volume restart (as opposed to clicking Reset itself) also wipes enrichment history — the confusion this section resolves came from conflating the two, and a one-line UI note could preempt the same question recurring. Not built here, flagged as a low-cost follow-up.
+- No automated regression test asserting the two-runs-no-reset-in-between invariant end-to-end (would require a live DB + live LLM, which this environment doesn't have for automated test runs — this was verified manually, live, the same way every other live-only claim in this document has been).
