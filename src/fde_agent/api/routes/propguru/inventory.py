@@ -541,6 +541,40 @@ def _validate_enrichment_society_match(
     return value, found
 
 
+def _build_location_query_prefix(
+    society_name: str | None,
+    micro_market_name: str | None,
+    locality_name: str | None,
+    city_name: str | None,
+) -> str:
+    """Pure — builds the deterministic search-query location prefix (design
+    doc §36) with a word-level dedup pass, since two of these four fields
+    describing genuinely overlapping ground (e.g. locality_name="Sector 63A
+    - 122102" alongside micro_market_name="Sector 63A") otherwise produces a
+    degraded, redundant query. Confirmed live (design doc §44): a real
+    locality name folding in a pincode this way produced "...Sector 63A
+    Sector 63A - 122102..." in every search query for that property, and a
+    cleaner, de-duplicated query surfaced a source the original one missed.
+    Dedup is WORD-level (case-insensitive), not whole-string, and preserves
+    first-seen order — "Sector 63A - 122102" contributes only "122102" after
+    "Sector"/"63A" are already covered by micro_market_name (a standalone
+    punctuation word like "-" is dropped outright, not treated as new)."""
+    seen: set[str] = set()
+    words: list[str] = []
+    for part in (society_name, micro_market_name, locality_name, city_name):
+        if not part:
+            continue
+        for word in part.split():
+            if not any(c.isalnum() for c in word):
+                continue  # pure punctuation (e.g. a stray "-"), never worth keeping
+            key = word.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            words.append(word)
+    return " ".join(words)
+
+
 async def _backfill_property_from_enrichment(
     session: AsyncSession, inventory_id: str, field_name: str, value: str | None
 ) -> None:

@@ -20,6 +20,7 @@ from fde_agent.api.routes.propguru.inventory import (
     _apply_builder_enrichment_fallback,
     _apply_mirror_fallback_to_enrichment_display,
     _bedrooms_from_bhk_name,
+    _build_location_query_prefix,
     _compute_canonical_assignments,
     _compute_enrichment_todo,
     _compute_property_enrichment_backfill,
@@ -752,6 +753,50 @@ class TestValidateEnrichmentSocietyMatch:
             "https://www.99acres.com/gaur-11th-avenue-sector-16c-greater-noida-npxid-r112719",
         )
         assert result == ("20", True)
+
+
+class TestBuildLocationQueryPrefix:
+    """Design doc §44 — a real, live-observed bug: locality_name and
+    micro_market_name can describe genuinely overlapping ground (e.g. a
+    locality name that folds in a pincode alongside a micro-market name
+    that's already "Sector 63A"), producing a redundant, search-quality-
+    degrading query string. Caught live: the resulting duplicated query
+    missed a source a cleaner query found immediately."""
+
+    def test_no_overlap_keeps_everything_in_order(self):
+        result = _build_location_query_prefix(
+            "Gaur 11th Avenue", "Gaur City", "Sector 16C Greater Noida West", "Ghaziabad"
+        )
+        # "Gaur" recurs (society vs. micro-market) and is correctly kept only
+        # once — this is real, already-present overlap in the live dataset's
+        # own naming (not the reported bug), so it's included deliberately,
+        # not an oversight in this test's input.
+        assert result == "Gaur 11th Avenue City Sector 16C Greater Noida West Ghaziabad"
+
+    def test_the_exact_reported_duplication_is_removed(self):
+        # The real case: micro_market_name="Sector 63A" and
+        # locality_name="Sector 63A - 122102" — before the fix this produced
+        # "...Sector 63A Sector 63A - 122102..." verbatim in every query.
+        result = _build_location_query_prefix(
+            "Birla Navya Amoda 2", "Sector 63A", "Sector 63A - 122102", "Gurugram"
+        )
+        assert result == "Birla Navya Amoda 2 Sector 63A 122102 Gurugram"
+        assert result.count("Sector 63A") == 1
+
+    def test_standalone_punctuation_word_is_dropped_not_kept(self):
+        result = _build_location_query_prefix("Society", "Area", "Area - 999999", "City")
+        assert "-" not in result.split()
+
+    def test_dedup_is_case_insensitive(self):
+        result = _build_location_query_prefix("Gaur City", "gaur city", None, "Noida")
+        assert result == "Gaur City Noida"
+
+    def test_missing_fields_skipped_cleanly(self):
+        result = _build_location_query_prefix(None, "Sector 63A", None, "Gurugram")
+        assert result == "Sector 63A Gurugram"
+
+    def test_all_none_returns_empty_string(self):
+        assert _build_location_query_prefix(None, None, None, None) == ""
 
 
 class TestComputeEnrichmentTodo:

@@ -156,6 +156,7 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
             ALL_ENRICHMENT_FIELDS,
             ENRICHMENT_FIELD_DESCRIPTIONS,
             _apply_builder_enrichment_fallback,
+            _build_location_query_prefix,
             _compute_enrichment_todo,
             _enrichment_out,
             _reference_out,
@@ -199,10 +200,12 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
             # fields to vary against, but free-text recomposition of the same
             # inputs is still a second source of run-to-run variance — this
             # removes it by handing over one exact, ready-to-use string.
-            location_query_prefix = " ".join(
-                p
-                for p in (ref.society_name, ref.micro_market_name, ref.locality_name, ref.city_name)
-                if p
+            # Word-deduplicated (design doc §44) — two of these four fields
+            # can describe genuinely overlapping ground (e.g. a locality
+            # name that repeats the micro-market name), which otherwise
+            # produces a redundant, search-quality-degrading query.
+            location_query_prefix = _build_location_query_prefix(
+                ref.society_name, ref.micro_market_name, ref.locality_name, ref.city_name
             )
             base_field_context = {
                 "location_query_prefix": location_query_prefix,

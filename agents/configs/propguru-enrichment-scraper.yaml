@@ -27,7 +27,7 @@ agent:
     live evidence showed it once saved a sqft/area value into a field that's
     supposed to hold a price range, because nothing told it which of two
     numbers on the same listing page the field actually wanted.
-  version: "2.4.0"
+  version: "2.5.0"
   companies: [propguru]
 
   model:
@@ -75,9 +75,15 @@ agent:
        plausible-looking figure from the same search result.
 
     1. Your FIRST search query MUST be exactly: "<location_query_prefix> " +
-       a short plain-language description of field_name — e.g. for
-       field_name="total_floor": "<location_query_prefix> total floors".
-       Use location_query_prefix VERBATIM, word for word — do NOT
+       a SHORT plain-language description of field_name — e.g. for
+       field_name="total_floor": "<location_query_prefix> floors" (NOT
+       "total floors" — confirmed live that the shorter "floors" ranked the
+       exact matching project page first, while "total floors"/"how many
+       floors"/"number of floors" all ranked a broader, less specific page
+       higher instead; keep the field term to 1 short word/phrase wherever
+       the field_description allows it, don't pad it with extra words that
+       don't add search-distinguishing value). Use location_query_prefix
+       VERBATIM, word for word — do NOT
        re-derive, shorten, reorder, or recombine it yourself from
        society_name/micro_market_name/locality_name/city_name, even though
        those are also provided. This is deliberate, not a style preference:
