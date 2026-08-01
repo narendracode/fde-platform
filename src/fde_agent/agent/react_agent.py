@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import time
 import uuid
 from typing import Any
 
+from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
-from langchain.agents import create_agent
 
 from fde_agent.agent.tools import get_tools_for_config
 from fde_agent.config.loader import AgentConfig
@@ -34,6 +33,7 @@ def _get_ls_client() -> Any:
     if _ls_client is None and settings.langchain_api_key:
         try:
             from langsmith import Client
+
             _ls_client = Client(api_key=settings.langchain_api_key)
         except Exception as exc:
             _log.error("LangSmith Client init failed: %s", exc)
@@ -42,6 +42,7 @@ def _get_ls_client() -> Any:
 
 class _RunRef:
     """Duck-type shim — Client.get_run_url() only accesses .id."""
+
     def __init__(self, run_id: str) -> None:
         self.id = uuid.UUID(run_id)
 
@@ -50,12 +51,14 @@ def _wait_traces() -> None:
     """Flush LangSmith's background upload queue before reading run data."""
     try:
         from langsmith import wait_for_all_tracers
+
         wait_for_all_tracers()
         return
     except (ImportError, AttributeError):
         pass
     try:
         from langchain.callbacks.tracers.langchain import wait_for_all_tracers
+
         wait_for_all_tracers()
         return
     except (ImportError, AttributeError):
@@ -75,8 +78,7 @@ def _langsmith_url(run_id: str) -> str | None:
     if _ls_url_template is None:
         _DUMMY = "00000000-0000-0000-0000-000000000000"
         try:
-            url = client.get_run_url(run=_RunRef(_DUMMY),
-                                     project_name=settings.langchain_project)
+            url = client.get_run_url(run=_RunRef(_DUMMY), project_name=settings.langchain_project)
             _ls_url_template = url.replace(_DUMMY, "{run_id}")
         except Exception as exc:
             _log.error("LangSmith URL setup failed: %s", exc)
@@ -128,14 +130,43 @@ def _metrics_from_langsmith(run_id: str) -> dict[str, Any]:
 
 # ── Model factory ─────────────────────────────────────────────────────────────
 
+
 def _build_model(model_cfg):
-    """Instantiate an LLM from a ModelConfig."""
+    """Instantiate an LLM from a ModelConfig.
+
+    Platform-wide: parallel tool calling is disabled for OpenAI models
+    (model_kwargs={"parallel_tool_calls": False}) — root-caused live against
+    propguru-enrichment-scraper (2026-08-01): a 14-independent-field workflow
+    whose prompt explicitly says "search, then save immediately, one field at
+    a time" was instead observed issuing all 13 web_search calls in a single
+    parallel batch, then all 13 saves in a second batch — with 9 of those 10
+    "not found" saves turning out to be trivially findable on an identical
+    re-run. Parallel tool calling is a model-level capability that overrides
+    prompt-level sequencing instructions; per this project's own established
+    lesson (a prompt fix alone is never durable enough for this failure
+    class — see the enrichment `found`/`_normalize_enrichment_write` guardrail
+    and the evaluation `_normalize_score_write` guardrail), this belongs in
+    the shared model factory, not a per-agent prompt patch. `create_agent`
+    binds tools via `request.model.bind_tools(tools, tool_choice=...,
+    **request.model_settings)` with `model_settings` empty by default, so
+    `parallel_tool_calls` is never explicitly set there — `model_kwargs` here
+    is what actually reaches every API call. Every `type: react` agent (and
+    the supervisor's `with_structured_output` routing call, which only ever
+    needs one decision per turn anyway) shares this one factory, so this is a
+    genuine platform-core fix, not scoped to one agent's YAML.
+    Anthropic's equivalent (`disable_parallel_tool_use` nested inside
+    `tool_choice`, not a flat model_kwargs passthrough) is NOT applied here —
+    no agent config in this repo currently uses `provider: anthropic`; if one
+    ever does with a multi-step-sequencing prompt, this same class of bug
+    should be expected there too and needs its own fix.
+    """
     params = {
         "temperature": model_cfg.temperature,
         "max_tokens": model_cfg.max_tokens,
     }
     if model_cfg.provider == "anthropic":
         from langchain_anthropic import ChatAnthropic
+
         return ChatAnthropic(
             model=model_cfg.name,
             anthropic_api_key=settings.anthropic_api_key,
@@ -143,15 +174,18 @@ def _build_model(model_cfg):
         )
     if model_cfg.provider == "openai":
         from langchain_openai import ChatOpenAI
+
         return ChatOpenAI(
             model=model_cfg.name,
             openai_api_key=settings.openai_api_key,
+            model_kwargs={"parallel_tool_calls": False},
             **params,
         )
     raise ValueError(f"Unknown provider: {model_cfg.provider!r}")
 
 
 # ── Guardrail helpers ─────────────────────────────────────────────────────────
+
 
 def _check_blocked_patterns(text: str, patterns: list[str]) -> str | None:
     """Return the first matched blocked pattern, or None."""
@@ -162,6 +196,7 @@ def _check_blocked_patterns(text: str, patterns: list[str]) -> str | None:
 
 
 # ── Agent builder ─────────────────────────────────────────────────────────────
+
 
 def build_agent(config: AgentConfig):
     """Build a compiled LangGraph ReAct agent from an AgentConfig.
@@ -176,6 +211,7 @@ def build_agent(config: AgentConfig):
     # LangSmith tracing config
     if settings.langchain_tracing_v2 and config.observability.langsmith_tracing:
         import os
+
         os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
         os.environ.setdefault("LANGCHAIN_API_KEY", settings.langchain_api_key)
         os.environ.setdefault("LANGCHAIN_PROJECT", settings.langchain_project)
@@ -189,6 +225,7 @@ def build_agent(config: AgentConfig):
 
 
 # ── High-level runner ─────────────────────────────────────────────────────────
+
 
 def run_agent(
     config: AgentConfig,
@@ -222,9 +259,7 @@ def run_agent(
         span.set_attribute("message.length", len(user_message))
 
         # ── Guardrail: blocked patterns ───────────────────────────────────────
-        matched = _check_blocked_patterns(
-            user_message, config.guardrails.blocked_patterns
-        )
+        matched = _check_blocked_patterns(user_message, config.guardrails.blocked_patterns)
         if matched:
             span.set_attribute("agent.blocked", True)
             span.set_attribute("agent.blocked_pattern", matched)
@@ -245,6 +280,7 @@ def run_agent(
         # ── Supervisor agents: dispatch inside this span so OTel trace is live ─
         if config.type == "supervisor":
             from fde_agent.agent.supervisor_agent import run_supervisor
+
             result = run_supervisor(config, user_message, extra_context)
             span.set_attribute("tokens.input", result.get("input_tokens", 0))
             span.set_attribute("tokens.output", result.get("output_tokens", 0))
@@ -292,7 +328,11 @@ def run_agent(
         elapsed = round(time.perf_counter() - start, 3)
 
         # Extract final AI message
-        ai_messages = [m for m in result["messages"] if hasattr(m, "content") and m.__class__.__name__ == "AIMessage"]
+        ai_messages = [
+            m
+            for m in result["messages"]
+            if hasattr(m, "content") and m.__class__.__name__ == "AIMessage"
+        ]
         output_text = ai_messages[-1].content if ai_messages else ""
 
         # Collect tool calls from all messages
@@ -332,13 +372,15 @@ def run_agent(
         return {
             "output": output_text,
             "messages": [
-                {"role": m.__class__.__name__.replace("Message", "").lower(), "content": str(m.content)}
+                {
+                    "role": m.__class__.__name__.replace("Message", "").lower(),
+                    "content": str(m.content),
+                }
                 for m in result["messages"]
             ],
             "thread_id": runnable_config["configurable"]["thread_id"],
             "tool_calls": [
-                {"name": tc.get("name", ""), "args": tc.get("args", {})}
-                for tc in tool_calls
+                {"name": tc.get("name", ""), "args": tc.get("args", {})} for tc in tool_calls
             ],
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,

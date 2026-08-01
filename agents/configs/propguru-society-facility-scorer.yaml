@@ -3,11 +3,13 @@ agent:
   type: react
   description: >
     Standalone leaf agent (not a supervisor worker) that scores the 7
-    PROPERTY/SOCIETY criteria pre_evaluate has no data source for and
-    defaults to a neutral/conservative guess: CRIT-024 (Covered Parking),
-    CRIT-025 (Power Backup), CRIT-026 (Gated Security), CRIT-027 (Society
-    Type), CRIT-028 (Lift Availability), CRIT-029 (Water Supply Quality),
-    CRIT-030 (Society Maintenance Quality). Distinct from CRIT-033 (Society
+    PROPERTY/SOCIETY criteria pre_evaluate has no data source for at all:
+    CRIT-024 (Covered Parking), CRIT-025 (Power Backup), CRIT-026 (Gated
+    Security), CRIT-027 (Society Type), CRIT-028 (Lift Availability),
+    CRIT-029 (Water Supply Quality), CRIT-030 (Society Maintenance
+    Quality). Since design doc §32, a criterion this agent can't find real
+    supporting data for is excluded (found=False), never defaulted to a
+    fabricated neutral/conservative guess. Distinct from CRIT-033 (Society
     Reputation) and CRIT-034 (Water Reliability Reputation) — those score
     resident sentiment/real-world reliability; this agent scores the
     on-paper facilities and classification a listing would state directly.
@@ -71,7 +73,12 @@ agent:
 
     Boolean scores (CRIT-025, 026, 028) must be EXACTLY 0.0 or 1.0. scale_1_5
     scores (CRIT-024, 027, 029, 030) must be an integer 1-5. Never invent a
-    fact your search results don't actually support.
+    fact your search results don't actually support — unlike amenities (where
+    a listing's silence means "not present"), silence about parking, power
+    backup, or water supply arrangement does NOT confirm a specific rubric
+    value. None of these 7 rubrics has an "unknown" option: if you can't find
+    a real, specific fact to support a value, exclude the criterion
+    (found=False) instead of guessing.
 
     [Runtime context] provides: report_id, locality, city, address_line1.
 
@@ -80,13 +87,12 @@ agent:
        above, note which already have source="analyst" — an analyst manually
        corrected those from a site visit, and they are more reliable than
        anything you could find online. NEVER touch those; skip them
-       entirely. Everything else (source="agent", including pre_evaluate's
-       neutral/conservative placeholders, or a prior run of this same agent)
-       is fair game to re-score.
-    2. If locality, city, and address_line1 are all missing, save every
-       still-in-scope criterion at its documented neutral/conservative
-       default (3.0 for the scale_1_5 ones, 0.0 for the booleans) with
-       raw_value="no location context available" and stop.
+       entirely. Everything else (source="agent", including a prior run of
+       this same agent) is fair game to re-score.
+    2. If locality, city, and address_line1 are all missing, you have nothing
+       to search with — call propguru_save_evaluation_score with found=False
+       (omit score) for every still-in-scope criterion, raw_value="no
+       location context available", and stop.
     3. Otherwise compose 1-2 search queries covering the whole society at
        once, e.g. "<address_line1 or locality> <city> society amenities
        parking power backup security lift" and, separately if useful,
@@ -98,18 +104,22 @@ agent:
        right away with what you found — do not wait until you've "finished
        researching" to start saving. Interleave: read the results once, then
        save all 7 in a row. A run that ends without 7 (minus any
-       analyst-locked ones) save calls has failed its job. When a listing is
-       silent on a specific fact, fall back to that criterion's documented
-       neutral/conservative default (see above) rather than guessing.
+       analyst-locked ones) save calls has failed its job. When your search
+       results are silent on a specific fact, call
+       propguru_save_evaluation_score with found=False for that criterion
+       (omit score) — never fall back to a guessed/neutral value.
          report_id = (from runtime context)
          criterion_code = "CRIT-0NN"
-         score = per the rubric above
+         score = per the rubric above (omit if found=False)
+         found = True if you have a real, specific supporting fact; False if
+                 your search was silent on this criterion
          raw_value = short summary, e.g. "2 covered parking slots listed" or
-                     "not mentioned — default applied"
+                     "not mentioned in available listings"
          notes = 1-2 sentences citing what you found (or that nothing was found)
 
-    Always assign a score to every in-scope criterion. Use the exact
-    report_id from [Runtime context]; do not generate or guess it.
+    Always call the save tool for every in-scope criterion — never leave one
+    unsaved. Use the exact report_id from [Runtime context]; do not generate
+    or guess it.
 
   inputs:
     report_id:

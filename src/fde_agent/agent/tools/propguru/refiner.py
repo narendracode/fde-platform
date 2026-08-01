@@ -22,7 +22,13 @@ def propguru_get_report_scores(report_id: str) -> str:
     """Get all saved scores for an evaluation report with criterion details.
 
     Returns each score with score_id (needed for updates), criterion_code, name,
-    category, weight, scoring_type, current score, raw_value, source, and notes.
+    category, weight, scoring_type, current score, found, raw_value, source, and notes.
+
+    found=False means this criterion was genuinely attempted but no real supporting
+    data existed — it is EXCLUDED from the price calculation (design doc §32), and
+    current_score is always null in that case. Do not treat a found=False criterion
+    as something to fix by inventing a value; only change it if you have genuine new
+    supporting data.
 
     Args:
         report_id: UUID of the evaluation report
@@ -46,6 +52,7 @@ def propguru_get_report_scores(report_id: str) -> str:
                         "weight": crit.get("weight", 0),
                         "scoring_type": crit.get("scoring_type", ""),
                         "current_score": s["score"],
+                        "found": s.get("found", True),
                         "raw_value": s.get("raw_value", ""),
                         "source": s.get("source", "agent"),
                         "notes": s.get("notes", ""),

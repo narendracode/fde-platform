@@ -140,25 +140,38 @@ def propguru_create_evaluation_report(deal_id: str, version: int = 1) -> str:
 def propguru_save_evaluation_score(
     report_id: str,
     criterion_id: str,
-    score: float,
+    score: float | None = None,
+    found: bool = True,
     raw_value: str = "",
     notes: str = "",
 ) -> str:
-    """Save one criterion score to the evaluation report.
+    """Save one criterion score to the evaluation report — OR record that no
+    real supporting data exists for this criterion (found=False).
 
     For boolean criteria: score = 1.0 (present) or 0.0 (absent).
     For scale_1_5 criteria: score = raw value 1.0–5.0.
     For proximity_km criteria: pass the distance in km as raw_value; compute score using
       the proximity bands (< 0.5 km = 5, 0.5-1 = 4, 1-2 = 3, 2-4 = 2, > 4 = 1).
 
+    IMPORTANT — always call this once per criterion you were asked to score, even when you
+    found nothing. Never simply skip a criterion because no data exists for it: pass
+    found=False (and omit score) instead. A criterion with found=False is deliberately
+    EXCLUDED from the price calculation (design doc §32) — it contributes nothing to
+    score_factor, rather than being defaulted to a neutral/guessed value. Only pass a real
+    score when you have genuine supporting data (a source column, a search result, an
+    analyst-provided value) — never invent one just to have something to save.
+
     Call this once per criterion. Upserts if called twice for the same criterion.
 
     Args:
         report_id: UUID of the evaluation report (from propguru_create_evaluation_report)
         criterion_id: UUID or criterion_code (e.g. 'CRIT-001') of the criterion to score
-        score: Numeric score (0.0–5.0 for scale/proximity; 0.0 or 1.0 for boolean)
+        score: Numeric score (0.0–5.0 for scale/proximity; 0.0 or 1.0 for boolean). Omit
+            when found=False.
+        found: True (default) if you have real supporting data for this criterion; False if
+            you genuinely could not find/derive any and are recording that as an exclusion.
         raw_value: The raw collected value, e.g. '0.8 km', 'yes', '3' (for audit trail)
-        notes: Optional explanation of how this score was determined
+        notes: Optional explanation of how this score was determined, or why nothing was found
     """
     with _client() as c:
         resp = c.post(
@@ -166,6 +179,7 @@ def propguru_save_evaluation_score(
             json={
                 "criterion_id": criterion_id,
                 "score": score,
+                "found": found,
                 "raw_value": raw_value or None,
                 "source": "agent",
                 "notes": notes or None,
@@ -180,6 +194,7 @@ def propguru_save_evaluation_score(
                 "score_id": data["id"],
                 "criterion_id": criterion_id,
                 "score": data["score"],
+                "found": data["found"],
                 "raw_value": data["raw_value"],
             },
             indent=2,
@@ -229,7 +244,8 @@ def propguru_calculate_price(report_id: str) -> str:
                 "listing_price_z": z,
                 "listing_price_z_lakhs": round(z / 100000, 2) if z else None,
                 "confidence": data["confidence"],
-                "scored_criteria": data["scored_criteria"],
+                "found_criteria": data["found_criteria"],
+                "excluded_criteria": data["excluded_criteria"],
                 "total_criteria": data["total_criteria"],
                 "coverage_pct": data["coverage_pct"],
                 "bre_rules_applied": data.get("bre_rules_applied", []),

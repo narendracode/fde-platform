@@ -492,20 +492,20 @@ async function createDeal(inventoryId, btn, onComplete) {
   if (onComplete) await onComplete();
 }
 
-// ── Enrichment (Phase 7) — standalone leaf agent, manually triggered ──────────
-// propguru-enrichment-scraper is not a supervisor worker; run one-off via the
-// platform's generic agent-run endpoint, same pattern as "Score Vastu" (Phase 0).
+// ── Enrichment (Phase 7) — deterministic per-field orchestration ─────────────
+// design doc §33.6: no longer a single agent run planning its own way across
+// all 14 fields (that repeatedly, unpredictably batched all its searches
+// before any of its saves) — this now calls a dedicated endpoint that loops
+// over fields in Python and invokes one fresh, single-field-scoped agent
+// call per field. Still creates exactly one AgentRun, so the polling below
+// is unchanged.
 
 async function runEnrichment(inventoryId, btn, onComplete) {
   btn.disabled = true;
   const original = btn.innerHTML;
   btn.innerHTML = '<span class="spinner"></span>';
-  const r = await fetch('/api/v1/agents/propguru-enrichment-scraper/run/async', {
+  const r = await fetch(`/api/v1/propguru/inventory/${inventoryId}/enrichment/run`, {
     method: 'POST', headers: H,
-    body: JSON.stringify({
-      message: 'Enrich this inventory record.',
-      extra_context: { inventory_id: inventoryId },
-    }),
   });
   const d = await r.json();
   if (!r.ok) {
@@ -626,6 +626,7 @@ function renderInventoryDetail(d) {
       <div class="detail-section-title">Mandatory / Mirrored Fields (from MySQL)</div>
       <div class="detail-grid">
         ${field('Flat / Unit', [d.flat_number, d.floor_number != null ? `Floor ${d.floor_number}` : null].filter(Boolean).join(' · ') || null)}
+        ${field('BHK', d.bhk_name)}
         ${field('Total Floors', d.total_floor || null)}
         ${field('Asking Price', price)}
         ${field('POC Type', d.poc_type_name)}
@@ -666,19 +667,27 @@ function renderInventoryDetail(d) {
 
     if (e && e.found) {
       foundCount++;
-      const verifyBtn = e.verified_by_analyst
+      // Design doc §35 — a "mysql_mirror" entry is synthesized fresh on every
+      // read from the real CRM column/lookup, not a scrape — there is
+      // nothing to Verify/Correct via this UI (it's already ground truth;
+      // if it's wrong, that's a CRM data problem, not an enrichment one).
+      const isMirror = e.source_type === 'mysql_mirror';
+      const verifyBtn = isMirror
+        ? '<span class="verified-badge" style="background:#e0e7ff;color:#3730a3">from CRM</span>'
+        : e.verified_by_analyst
         ? '<span class="verified-badge">✓ Verified</span>'
         : `<button class="btn btn-outline" style="font-size:10px;padding:3px 8px" onclick="verifyEnrichmentField('${fn}', false)">Verify</button>
            <button class="link-btn" style="font-size:10px;margin-left:4px" onclick="verifyEnrichmentField('${fn}', true)">Correct</button>`;
+      const metaLine = isMirror
+        ? 'from inventories (MySQL) — deterministic, not scraped'
+        : `confidence ${e.confidence != null ? Math.round(e.confidence * 100) + '%' : '—'} ·
+           ${e.source_type || 'web_search'}${e.source_url ? ` · <a href="${e.source_url}" target="_blank" rel="noopener">source ↗</a>` : ''} ·
+           ${fmtDate(e.scraped_at)}`;
       return `<tr>
         <td>${label}</td>
         <td>
           <div class="enrich-value">${e.value ?? '—'}</div>
-          <div class="enrich-meta">
-            confidence ${e.confidence != null ? Math.round(e.confidence * 100) + '%' : '—'} ·
-            ${e.source_type || 'web_search'}${e.source_url ? ` · <a href="${e.source_url}" target="_blank" rel="noopener">source ↗</a>` : ''} ·
-            ${fmtDate(e.scraped_at)}
-          </div>
+          <div class="enrich-meta">${metaLine}</div>
         </td>
         <td style="white-space:nowrap">${verifyBtn}</td>
       </tr>`;

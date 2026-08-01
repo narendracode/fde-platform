@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api._templates import templates
 from fde_agent.api.dependencies import verify_api_key
+from fde_agent.api.routes.propguru.evaluation import normalize_score
 from fde_agent.config.settings import settings
 from fde_agent.db.models import (
     PropguruEvaluationCriteria,
@@ -125,9 +126,15 @@ async def propguru_evaluation_refine_preview(
         .all()
     )
 
-    # Enrich scores with criterion info, sort by weight desc
+    # Enrich scores with criterion info, sort by weight desc. Only found=true
+    # rows with a real score feed the preview (design doc §32) — a found=false
+    # row has score=None and would crash the old inline normalize branches
+    # below; excluded criteria simply don't show up in the refine canvas,
+    # consistent with calculate_price's own exclusion.
     enriched = []
     for s in scores:
+        if not s.found or s.score is None:
+            continue
         crit = (
             await session.execute(
                 select(PropguruEvaluationCriteria).where(
@@ -151,19 +158,15 @@ async def propguru_evaluation_refine_preview(
         )
     enriched.sort(key=lambda x: x["weight"], reverse=True)
 
-    # Category subtotals
+    # Category subtotals — normalize_score is the single shared implementation
+    # (evaluation.py), no longer reimplemented inline here.
     cat_totals: dict = {}
     for item in enriched:
         cat = item["category"]
         if cat not in cat_totals:
             cat_totals[cat] = {"weighted_sum": 0.0, "total_weight": 0.0, "count": 0}
         w = item["weight"]
-        if item["scoring_type"] == "boolean":
-            norm = min(1.0, max(0.0, item["score"]))
-        elif item["scoring_type"] == "scale_1_5":
-            norm = min(1.0, max(0.0, (item["score"] - 1) / 4.0))
-        else:  # proximity_km
-            norm = min(1.0, max(0.0, item["score"] / 5.0))
+        norm = normalize_score(item["score"], item["scoring_type"])
         cat_totals[cat]["weighted_sum"] += w * norm
         cat_totals[cat]["total_weight"] += w
         cat_totals[cat]["count"] += 1
@@ -190,7 +193,7 @@ async def propguru_evaluation_refine_preview(
                 "final_price": report.final_price,
                 "confidence": report.confidence,
             },
-            "scores": enriched[:10],  # top 10 by weight
+            "scores": enriched[:10],  # top 10 by weight, found=true only
             "total_scored": len(enriched),
             "cat_scores": cat_scores,
         },

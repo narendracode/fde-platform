@@ -9,11 +9,14 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
-from fde_agent.api.routes.propguru.inventory import evaluate_inventory_readiness
+from fde_agent.api.routes.propguru.inventory import (
+    evaluate_derive_agent_readiness,
+    evaluate_inventory_readiness,
+)
 from fde_agent.api.routes.propguru.master import _parse_cp_id, get_or_create_cp_anchor
 from fde_agent.config.settings import settings
 from fde_agent.db.models import (
@@ -21,6 +24,9 @@ from fde_agent.db.models import (
     AgentRun,
     PropguruChannelPartner,
     PropguruDeal,
+    PropguruEvaluationCriteria,
+    PropguruEvaluationReport,
+    PropguruEvaluationScore,
     PropguruInventoryEnrichment,
     PropguruProperty,
 )
@@ -79,6 +85,7 @@ def _deal_out(
             "latitude": prop.latitude,
             "longitude": prop.longitude,
             "builder": prop.builder,
+            "source_inventory_id": prop.source_inventory_id,
         }
     if cp:
         entry["sourcing_cp"] = {
@@ -129,14 +136,6 @@ class UpdateDealStage(BaseModel):
 
 class TriggerEvaluationRequest(BaseModel):
     override_context: dict = {}
-    # Phase 10, design doc §5.1.1/§11 readiness gate. Default false: the
-    # readiness check still runs and its result is always returned in the
-    # response (so the UI can show the §12.2 warning toast), but evaluation
-    # proceeds regardless — hard-blocking by default would break "Evaluate"
-    # for every seeded demo deal, since /simulation/seed deliberately never
-    # auto-enriches (see simulation.py). Pass true to make an unready
-    # inventory a hard 422 instead of a warning.
-    strict_readiness: bool = False
 
 
 # ── List / Get ─────────────────────────────────────────────────────────────────
@@ -317,19 +316,29 @@ async def trigger_evaluation(
             detail=f"Deal is in stage '{deal.stage}'. Only leads or evaluation_pending deals can be evaluated.",
         )
 
-    # Readiness gate (Phase 10, design doc §5.1.1/§11/§12.2) — only checkable
-    # for deals created from a synced inventory (Phase 3); manually-created
-    # deals have no inventory to check enrichment against, so `readiness`
-    # stays None for those and the gate is a no-op. Non-blocking by default
-    # (see TriggerEvaluationRequest.strict_readiness) — the result is always
-    # returned so the UI can surface the §12.2 warning toast even when it
-    # doesn't hard-block.
+    # Mandatory gate (design doc §32) — enrichment + all 6 derive agents must
+    # each have been attempted at least once before AI evaluation is allowed
+    # to run, since evaluation is now criteria/BRE-driven: a criterion with no
+    # real supporting data is excluded from price entirely rather than
+    # defaulted, so an evaluation run before these steps would silently price
+    # off very little real data. This ALWAYS hard-blocks now (superseding the
+    # old strict_readiness-gated, warn-only Phase 10 behavior) — decision 1 of
+    # design doc §32: mandatory means a hard gate on the manual "Evaluate"
+    # button, not an auto-trigger inside it (keeps the cost/latency decoupling
+    # from design doc §5.1.1 intact).
     readiness: dict[str, Any] | None = None
     prop_for_readiness = (
         await session.execute(
             select(PropguruProperty).where(PropguruProperty.id == deal.property_id)
         )
     ).scalar_one_or_none()
+
+    missing_steps: list[str] = []
+
+    # Enrichment — only checkable for deals created from a synced inventory
+    # (Phase 3); manually-created deals have no inventory to check enrichment
+    # against, so `readiness` stays None and this part of the gate is a no-op
+    # for them (the 6 derive-agent check below still applies to every deal).
     if prop_for_readiness and prop_for_readiness.source_inventory_id:
         enrich_count, most_recent_scraped_at = (
             await session.execute(
@@ -348,14 +357,52 @@ async def trigger_evaluation(
             )
         ).one()
         readiness = evaluate_inventory_readiness(enrich_count or 0, most_recent_scraped_at)
-        if not readiness["ready"] and req.strict_readiness:
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "Enrichment/derived scoring incomplete — finish on the Inventory page first. "
-                    f"({readiness['reason']})"
-                ),
+        if not readiness["ready"]:
+            missing_steps.append(f"enrichment ({readiness['reason']})")
+
+    # 6 derive agents — checked against the deal's existing draft report, if
+    # any (pre_evaluate hasn't necessarily run yet at this point — a deal
+    # that never had "Prepare for Evaluation" clicked has no report, which
+    # correctly means every derive agent is still "never attempted").
+    existing_report_for_gate = (
+        await session.execute(
+            select(PropguruEvaluationReport)
+            .where(PropguruEvaluationReport.deal_id == deal.id)
+            .where(PropguruEvaluationReport.status == "draft")
+            .order_by(desc(PropguruEvaluationReport.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    attempted_codes: set[str] = set()
+    if existing_report_for_gate:
+        attempted_codes = set(
+            (
+                await session.execute(
+                    select(PropguruEvaluationCriteria.criterion_code)
+                    .join(
+                        PropguruEvaluationScore,
+                        PropguruEvaluationScore.criterion_id == PropguruEvaluationCriteria.id,
+                    )
+                    .where(PropguruEvaluationScore.report_id == existing_report_for_gate.id)
+                )
             )
+            .scalars()
+            .all()
+        )
+    derive_readiness = evaluate_derive_agent_readiness(attempted_codes)
+    if not derive_readiness["ready"]:
+        missing_steps.extend(derive_readiness["missing_agents"])
+
+    if missing_steps:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Cannot run AI evaluation yet — enrichment and every derive agent must be "
+                "attempted at least once first (design doc §32). Missing: "
+                f'{", ".join(missing_steps)}. Use "Prepare for Evaluation" and the '
+                "▶ Score / ▶ Enrich buttons on the Inventory/Evaluation pages first."
+            ),
+        )
 
     # Advance stage to evaluation_pending
     deal.stage = "evaluation_pending"
@@ -454,9 +501,9 @@ async def trigger_evaluation(
         "pre_scored_count": pre_data.get("pre_scored_count", 0),
         "status": "queued",
         "message": f"Evaluation pipeline started for {deal.deal_code} — {pre_data.get('pre_scored_count', 0)} criteria pre-scored",
-        # Phase 10 readiness gate result — None if this deal has no source
-        # inventory to check; otherwise always present so the UI can show the
-        # §12.2 warning toast even on the (default) non-strict path where
-        # evaluation still proceeded despite readiness["ready"] == False.
+        # Enrichment readiness (design doc §32/§10 Phase 10) — None if this
+        # deal has no source inventory to check. Reaching this point at all
+        # means the mandatory gate above already passed (enrichment ready,
+        # all 6 derive agents attempted), so this is now informational only.
         "readiness": readiness,
     }

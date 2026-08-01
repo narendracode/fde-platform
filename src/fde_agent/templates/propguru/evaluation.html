@@ -237,6 +237,44 @@
   }
   .btn-open-refine:hover { background: #ddd6fe; }
   .btn-open-refine:disabled { opacity: .5; cursor: not-allowed; }
+
+  /* Price breakdown "ⓘ" modal (design doc §32) */
+  .info-icon-btn {
+    background: none; border: 1px solid #d1d5db; color: #6b7280; border-radius: 50%;
+    width: 22px; height: 22px; font-size: 13px; line-height: 1; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; margin-left: 6px;
+    vertical-align: middle;
+  }
+  .info-icon-btn:hover { background: #f3f4f6; color: #1a1a2e; border-color: #9ca3af; }
+  .bd-modal-backdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.45);
+                    z-index: 300; align-items: flex-start; justify-content: center;
+                    overflow-y: auto; padding: 40px 20px; }
+  .bd-modal-backdrop.open { display: flex; }
+  .bd-modal { background: #fff; border-radius: 12px; width: 100%; max-width: 900px;
+                  box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+  .bd-modal-header { display: flex; justify-content: space-between; align-items: flex-start;
+                          padding: 22px 26px 16px; border-bottom: 1px solid #eee; }
+  .bd-modal-title { font-size: 17px; font-weight: 800; color: #1a1a2e; }
+  .bd-modal-sub { font-size: 12px; color: #9ca3af; margin-top: 3px; }
+  .bd-modal-close { background: none; border: none; font-size: 20px; color: #9ca3af;
+                         cursor: pointer; line-height: 1; padding: 4px; }
+  .bd-modal-close:hover { color: #1a1a2e; }
+  .bd-modal-body { padding: 20px 26px 26px; }
+  .bd-summary-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+                      background: #f9fafb; border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; }
+  .bd-summary-item { text-align: center; }
+  .bd-summary-label { font-size: 10px; color: #9ca3af; font-weight: 700; text-transform: uppercase; }
+  .bd-summary-value { font-size: 15px; font-weight: 800; color: #1a1a2e; margin-top: 2px; }
+  .bd-cat-title { font-size: 11px; font-weight: 800; color: #6b7280; text-transform: uppercase;
+                  letter-spacing: .4px; margin: 16px 0 8px; }
+  table.bd-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.bd-table th { text-align: left; color: #9ca3af; font-weight: 700; font-size: 10px;
+                       text-transform: uppercase; padding: 4px 8px; border-bottom: 1px solid #eee; }
+  table.bd-table td { padding: 6px 8px; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
+  .bd-row-excluded td { color: #9ca3af; }
+  .bd-row-never td { color: #d1d5db; }
+  .bd-contrib-bar { display: inline-block; height: 6px; background: #7c3aed; border-radius: 3px; }
+  .bd-bre-note { font-size: 10px; color: #b45309; margin-top: 2px; }
 </style>
 {% endblock %}
 
@@ -355,6 +393,7 @@
       </div>
       <div class="price-sub" style="margin:-10px 0 16px 2px">
         X–Y is the acceptable acquisition range. Z is a separate, preliminary resale listing estimate — not a negotiation buffer on X/Y.
+        <button class="info-icon-btn" onclick="openPriceBreakdown()" title="How was X/Y/Z calculated?">ⓘ</button>
       </div>
 
       <div class="meta-grid">
@@ -383,6 +422,15 @@
         <div id="bre-list"></div>
       </div>
 
+      <!-- Mandatory pre-flight checklist (design doc §32) — enrichment + all 6
+           derive agents must be attempted before Run AI Evaluation is allowed.
+           Only populated/shown while the report is prepared but not yet run
+           (see renderReadinessChecklist). -->
+      <div class="bre-panel" id="readiness-panel" style="display:none">
+        <div class="bre-panel-title">☑ Before You Run AI Evaluation</div>
+        <div id="readiness-list"></div>
+      </div>
+
       <div class="action-row" id="action-row">
         <button class="btn btn-success" id="approve-btn" onclick="approveReport()">✓ Approve</button>
         <button class="btn btn-danger"  id="reject-btn"  onclick="rejectReport()">✗ Reject</button>
@@ -397,7 +445,7 @@
     </div>
 
     <div class="scores-section">
-      <div class="scores-title">Evaluation Scores (31 Criteria)</div>
+      <div class="scores-title">Evaluation Scores (34 Criteria — only those with real data count toward price)</div>
       <div id="scores-body"><div class="empty"><span class="spinner"></span></div></div>
     </div>
 
@@ -407,6 +455,22 @@
   <div id="empty-state" class="empty"
        style="background:#fff;border-radius:10px;border:1px solid #e5e7eb;display:none">
     No deal selected — go to <a href="/propguru/deals" style="color:#7c3aed;font-weight:600">the Deals page</a> to pick one.
+  </div>
+</div>
+
+<!-- Price breakdown "ⓘ" modal (design doc §32) -->
+<div class="bd-modal-backdrop" id="bd-modal-backdrop">
+  <div class="bd-modal">
+    <div class="bd-modal-header">
+      <div>
+        <div class="bd-modal-title">How X / Y / Z Was Calculated</div>
+        <div class="bd-modal-sub">Every criterion, whether it had real data or was excluded, and any BRE rule that adjusted it</div>
+      </div>
+      <button class="bd-modal-close" onclick="closePriceBreakdown()">✕</button>
+    </div>
+    <div class="bd-modal-body" id="bd-modal-body">
+      <div class="empty"><span class="spinner"></span></div>
+    </div>
   </div>
 </div>
 
@@ -474,34 +538,51 @@ const CAT_LABELS = {
 };
 
 // Categories scored by standalone, manually-triggered leaf agents (design doc
-// §5.1.1) rather than the live evaluation pipeline — one entry per criterion,
-// each mapped to the agent that scores it. A category can have more than one
-// (reputation has 3); each renders its own trigger button until scored.
-const MANUAL_SCORERS = {
+// §5.1.1/§32) rather than the live evaluation pipeline — one entry per
+// scorer (a category can have more than one, e.g. reputation has 3), each
+// mapped to the agent that scores it and the criterion codes it owns.
+// Collapsed from the old separate MANUAL_SCORERS/RESEARCH_SCORERS maps: since
+// design doc §32 removed pre_evaluate's fabricated defaults for all of these,
+// every one of them now starts with zero rows and behaves identically (show
+// a trigger button until at least attempted) — the old "always shown, framed
+// as refresh" vs "shown only while unscored" distinction no longer applies.
+// Mirrors DERIVE_AGENT_CRITERIA (inventory.py) server-side — keep in sync.
+const DERIVE_SCORERS = {
+  amenity: [
+    { codes: ['CRIT-001','CRIT-002','CRIT-003','CRIT-004','CRIT-005','CRIT-006','CRIT-007','CRIT-008','CRIT-009','CRIT-010'],
+      agent: 'propguru-amenity-scorer', label: 'Research Amenities via Web' },
+  ],
+  property: [
+    { codes: ['CRIT-024','CRIT-025'], agent: 'propguru-society-facility-scorer',
+      label: 'Research Parking & Power Backup via Web (also fills Society Facilities)' },
+  ],
+  society: [
+    { codes: ['CRIT-026','CRIT-027','CRIT-028','CRIT-029','CRIT-030'], agent: 'propguru-society-facility-scorer',
+      label: 'Research Society Facilities via Web (also fills Parking & Power Backup on Property)' },
+  ],
   vastu: [
-    { code: 'CRIT-031', label: 'Vastu Compliance', agent: 'propguru-vastu-scorer' },
+    { codes: ['CRIT-031'], agent: 'propguru-vastu-scorer', label: 'Vastu Compliance' },
   ],
   reputation: [
-    { code: 'CRIT-032', label: 'Builder Reputation', agent: 'propguru-builder-scorer' },
-    { code: 'CRIT-033', label: 'Society Reputation', agent: 'propguru-society-scorer' },
-    { code: 'CRIT-034', label: 'Water Reliability Reputation', agent: 'propguru-water-scorer' },
+    { codes: ['CRIT-032'], agent: 'propguru-builder-scorer', label: 'Builder Reputation' },
+    { codes: ['CRIT-033'], agent: 'propguru-society-scorer', label: 'Society Reputation' },
+    { codes: ['CRIT-034'], agent: 'propguru-water-scorer', label: 'Water Reliability Reputation' },
   ],
 };
 
-// Unlike MANUAL_SCORERS above (which only shows a button while a criterion
-// has literally never been scored), Amenity/Property/Society criteria are
-// ALWAYS pre-scored by pre_evaluate with a conservative placeholder (0.0
-// "unknown" / 3.0 neutral) — there's no "unscored" state to detect. So these
-// buttons are always shown, framed as "research/refresh via web" rather than
-// "fill the gap" (design doc §27). Reusing the exact same trigger/poll
-// mechanism as MANUAL_SCORERS (runManualScorer/pollManualScorerRun) — both
-// agents already skip any criterion an analyst has manually corrected, so
-// re-running this is safe.
-const RESEARCH_SCORERS = {
-  amenity: { agent: 'propguru-amenity-scorer', label: 'Research Amenities via Web' },
-  society: { agent: 'propguru-society-facility-scorer', label: 'Research Society Facilities via Web (also fills Parking & Power Backup on Property)' },
-  property: { agent: 'propguru-society-facility-scorer', label: 'Research Parking & Power Backup via Web (also fills Society Facilities)' },
-};
+// Flat list of the 6 distinct derive agents for the pre-flight checklist
+// (design doc §32 decision 1 — the mandatory gate) — propguru-society-
+// facility-scorer appears once even though it's referenced from both
+// `property` and `society` above.
+const DERIVE_AGENTS = [
+  { agent: 'propguru-amenity-scorer', label: 'Amenities', codes: DERIVE_SCORERS.amenity[0].codes },
+  { agent: 'propguru-society-facility-scorer', label: 'Parking / Power / Society Facilities',
+    codes: [...DERIVE_SCORERS.property[0].codes, ...DERIVE_SCORERS.society[0].codes] },
+  { agent: 'propguru-vastu-scorer', label: 'Vastu Compliance', codes: DERIVE_SCORERS.vastu[0].codes },
+  { agent: 'propguru-builder-scorer', label: 'Builder Reputation', codes: DERIVE_SCORERS.reputation[0].codes },
+  { agent: 'propguru-society-scorer', label: 'Society Reputation', codes: DERIVE_SCORERS.reputation[1].codes },
+  { agent: 'propguru-water-scorer', label: 'Water Reliability Reputation', codes: DERIVE_SCORERS.reputation[2].codes },
+];
 
 // Per-agent extra_context builder — only includes fields the agent's YAML
 // actually declares as inputs, and only when present (some agent inputs are
@@ -614,8 +695,8 @@ async function selectDeal(dealId, { scroll = false } = {}) {
 
 // Standalone "Prepare for Evaluation" step (design doc §11 Phase 10 deviation
 // #1 / this fix): calls pre-evaluate directly, without queuing the AI
-// pipeline. Creates the report + deterministic scores so the Vastu/Reputation
-// manual scorers (MANUAL_SCORERS) become available to click before any AI
+// pipeline. Creates the report + deterministic scores so all 6 derive agents
+// (DERIVE_SCORERS/DERIVE_AGENTS) become available to click before any AI
 // cost is spent. Safe to call more than once — pre-evaluate now reuses the
 // deal's existing draft report and skips already-scored criteria instead of
 // creating a second report.
@@ -651,7 +732,7 @@ function startAiFromReport() {
 }
 
 async function triggerEval(dealId, dealCode, btn) {
-  if (!confirm(`Start AI evaluation pipeline for ${dealCode}?\n\nThis scores LOCATION criteria and computes the recommended price (~1–3 min). Score Vastu Compliance separately beforehand if you want it included.`)) return;
+  if (!confirm(`Start AI evaluation pipeline for ${dealCode}?\n\nThis computes the recommended price from whatever criteria have real data (~1–3 min). Excluded/missing criteria won't affect the price.`)) return;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span>';
 
@@ -763,15 +844,17 @@ async function renderReport(report) {
   } else if (!report.price_ceiling_y) {
     // Prepared (deterministic scores present, report.status is still 'draft')
     // but the AI pipeline hasn't produced a price yet — nothing to
-    // approve/reject/refine. Vastu/Reputation can be scored below via
-    // MANUAL_SCORERS first; this is the gate into the actual AI run.
+    // approve/reject/refine. All 6 derive agents (DERIVE_SCORERS) should be
+    // run below — the pre-flight checklist (renderReadinessChecklist) shows
+    // exactly what's missing and disables run-ai-btn until they're done;
+    // this is the mandatory gate into the actual AI run (design doc §32).
     actionRow.style.display  = 'flex';
     approveBtn.style.display = 'none';
     rejectBtn.style.display  = 'none';
     refineBtn.style.display  = 'none';
     rerunBtn.style.display   = 'none';
     runAiBtn.style.display   = 'inline-flex';
-    actionHint.textContent   = 'Score Vastu / Reputation below if desired, then run the AI pipeline to compute price.';
+    actionHint.textContent   = 'Complete the checklist above, then run the AI pipeline to compute price.';
   } else {
     actionRow.style.display  = 'flex';
     approveBtn.style.display = '';
@@ -787,6 +870,149 @@ async function renderReport(report) {
   }
 
   await loadScores(report.id);
+}
+
+// Mandatory pre-flight checklist (design doc §32) — computed from the scores
+// `groups` loadScores already fetched (no extra call for the 6 derive
+// agents) plus one lightweight enrichment-readiness fetch when the deal has
+// a source inventory. Only relevant while run-ai-btn is the active action
+// (report prepared, price_ceiling_y still null) — hidden otherwise. This is
+// a client-side convenience only; the real gate is enforced server-side on
+// POST /deals/{id}/evaluate regardless of what this checklist shows.
+async function renderReadinessChecklist(groups) {
+  const panel = document.getElementById('readiness-panel');
+  const runAiBtn = document.getElementById('run-ai-btn');
+  if (!_currentReport || _currentReport.price_ceiling_y) {
+    panel.style.display = 'none';
+    return;
+  }
+
+  const attemptedCodes = new Set();
+  Object.values(groups).forEach(items => items.forEach(s => {
+    const code = (s.criterion || {}).criterion_code;
+    if (code) attemptedCodes.add(code);
+  }));
+
+  const rows = DERIVE_AGENTS.map(a => ({
+    label: a.label,
+    ready: a.codes.some(c => attemptedCodes.has(c)),
+  }));
+
+  const prop = _currentDeal?.property || {};
+  let enrichmentRow = null;
+  if (prop.source_inventory_id) {
+    try {
+      const ir = await fetch(`/api/v1/propguru/inventory/${prop.source_inventory_id}`, { headers: H });
+      if (ir.ok) {
+        const inv = await ir.json();
+        enrichmentRow = { label: 'Enrichment', ready: !!inv.readiness?.ready, reason: inv.readiness?.reason };
+      }
+    } catch (e) { /* fail open — server-side gate is authoritative regardless */ }
+  }
+
+  const allRows = enrichmentRow ? [enrichmentRow, ...rows] : rows;
+  const allReady = allRows.every(r => r.ready);
+
+  panel.style.display = 'block';
+  document.getElementById('readiness-list').innerHTML = allRows.map(r => `
+    <div class="bre-item">
+      <span style="color:${r.ready ? '#16a34a' : '#dc2626'};font-weight:700">${r.ready ? '✓' : '○'}</span>
+      ${r.label}${!r.ready && r.reason ? ` <span class="bre-condition">— ${r.reason}</span>` : ''}
+    </div>`).join('');
+
+  runAiBtn.disabled = !allReady;
+  runAiBtn.style.opacity = allReady ? '1' : '0.5';
+  runAiBtn.title = allReady ? '' : 'Complete the checklist above first';
+}
+
+// ── Price breakdown "ⓘ" modal (design doc §32) ─────────────────────────────
+// Pure read/display over GET .../price-breakdown — never recomputes the
+// pricing formula itself (that stays exclusively in calculate_price).
+
+function openPriceBreakdown() {
+  if (!_currentReport) return;
+  document.getElementById('bd-modal-backdrop').classList.add('open');
+  loadPriceBreakdown(_currentReport.id);
+}
+function closePriceBreakdown() {
+  document.getElementById('bd-modal-backdrop').classList.remove('open');
+}
+document.getElementById('bd-modal-backdrop').addEventListener('click', function(e) {
+  if (e.target === this) closePriceBreakdown();
+});
+
+async function loadPriceBreakdown(reportId) {
+  const body = document.getElementById('bd-modal-body');
+  body.innerHTML = '<div class="empty"><span class="spinner"></span></div>';
+  const r = await fetch(`/api/v1/propguru/evaluations/${reportId}/price-breakdown`, { headers: H });
+  if (!r.ok) {
+    body.innerHTML = '<div class="empty">Could not load breakdown</div>';
+    return;
+  }
+  const d = await r.json();
+  const xyzFmt = v => v != null ? `₹${(v / 100000).toFixed(1)}L` : '—';
+
+  let html = `<div class="bd-summary-grid">
+    <div class="bd-summary-item"><div class="bd-summary-label">Base Price</div><div class="bd-summary-value">${xyzFmt(d.base_price)}</div></div>
+    <div class="bd-summary-item"><div class="bd-summary-label">Score Factor</div><div class="bd-summary-value">${d.score_factor != null ? (d.score_factor*100).toFixed(1)+'%' : '—'}</div></div>
+    <div class="bd-summary-item"><div class="bd-summary-label">Confidence</div><div class="bd-summary-value">${(d.confidence||'—')}</div></div>
+    <div class="bd-summary-item"><div class="bd-summary-label">Floor (X)</div><div class="bd-summary-value">${xyzFmt(d.price_floor_x)}</div></div>
+    <div class="bd-summary-item"><div class="bd-summary-label">Ceiling (Y)</div><div class="bd-summary-value">${xyzFmt(d.price_ceiling_y)}</div></div>
+    <div class="bd-summary-item"><div class="bd-summary-label">Listing (Z)</div><div class="bd-summary-value">${xyzFmt(d.listing_price_z)}</div></div>
+  </div>
+  <div style="font-size:12px;color:#6b7280;margin-bottom:8px">
+    ${d.found_criteria} criteria with real data contributed to the price ·
+    ${d.excluded_criteria} attempted but excluded (no data found) ·
+    ${d.never_attempted_criteria} never attempted, of ${d.total_criteria} total.
+  </div>`;
+
+  // Price/confidence-level BRE adjustments (not tied to a specific criterion)
+  const priceApps = d.price_bre_applications || {};
+  const priceAppRows = Object.entries(priceApps).flatMap(([scope, apps]) => apps.map(a => ({ scope, ...a })));
+  if (priceAppRows.length) {
+    html += `<div class="bd-cat-title">⚖️ Price/Confidence-Level BRE Adjustments</div>`;
+    html += priceAppRows.map(a => `<div class="bd-bre-note"><strong>${a.scope}</strong> — ${a.rule_code}: ${a.effect_applied} (${a.condition_snapshot})</div>`).join('');
+  }
+
+  const byCat = {};
+  (d.criteria || []).forEach(c => { (byCat[c.category] = byCat[c.category] || []).push(c); });
+
+  Object.keys(CAT_LABELS).forEach(cat => {
+    const rows = byCat[cat];
+    if (!rows || !rows.length) return;
+    html += `<div class="bd-cat-title">${CAT_LABELS[cat] || cat}</div>
+      <table class="bd-table"><thead><tr>
+        <th>Criterion</th><th>Weight</th><th>Value</th><th>Contribution</th><th>Source</th>
+      </tr></thead><tbody>`;
+    rows.forEach(c => {
+      const rowClass = !c.attempted ? 'bd-row-never' : (!c.found ? 'bd-row-excluded' : '');
+      let valueCell, contribCell;
+      if (!c.attempted) {
+        valueCell = '<em>never attempted</em>';
+        contribCell = '—';
+      } else if (!c.found) {
+        valueCell = `⊘ excluded — ${c.raw_value || c.notes || 'no data'}`;
+        contribCell = '—';
+      } else {
+        valueCell = c.scoring_type === 'boolean' ? (c.score > 0 ? '✓ Yes' : '✗ No') : c.score;
+        const barPct = Math.round((c.normalized || 0) * 100);
+        contribCell = `<span class="bd-contrib-bar" style="width:${Math.max(4,barPct*0.4)}px"></span> ${(c.normalized*100).toFixed(0)}% norm.`;
+      }
+      const breNote = (c.bre_applications || []).length
+        ? c.bre_applications.map(a => `<div class="bd-bre-note">${a.rule_code}: ${a.effect_applied}</div>`).join('')
+        : '';
+      html += `<tr class="${rowClass}">
+        <td><strong>${c.criterion_code}</strong> ${c.name}${breNote}</td>
+        <td>${c.weight}</td>
+        <td>${valueCell}</td>
+        <td>${contribCell}</td>
+        <td>${c.source || '—'}</td>
+      </tr>`;
+    });
+    html += '</tbody></table>';
+  });
+
+  body.innerHTML = html;
 }
 
 async function loadBreApplications(reportId) {
@@ -815,15 +1041,21 @@ async function loadScores(reportId) {
   let html = '';
   let hasAnalyst = false;
 
+  renderReadinessChecklist(groups);
+
   cats.forEach(cat => {
+    // found=false rows (design doc §32 — genuinely attempted, no real data)
+    // still appear here; excludedItems render as a distinct "no data" row
+    // rather than a scored one. foundItems drive the found=true table above.
     const items = groups[cat] || [];
-    const scorers = MANUAL_SCORERS[cat] || [];
-    // For manually-triggered categories (vastu, reputation), find whichever
-    // configured scorers haven't produced a score yet — a category can be
-    // partially scored (e.g. builder done, society/water not) since each
-    // criterion is triggered independently.
-    const scoredCodes = new Set(items.map(s => (s.criterion || {}).criterion_code));
-    const pendingScorers = scorers.filter(s => !scoredCodes.has(s.code));
+    const foundItems = items.filter(s => s.found !== false && s.score != null);
+    const excludedItems = items.filter(s => s.found === false || s.score == null);
+    const scorers = DERIVE_SCORERS[cat] || [];
+    // Every criterion this scorer set owns; a scorer is "pending" only if
+    // NONE of its codes have any row yet (found=true or found=false both
+    // count as "attempted" — see evaluate_derive_agent_readiness).
+    const attemptedCodes = new Set(items.map(s => (s.criterion || {}).criterion_code));
+    const pendingScorers = scorers.filter(s => !s.codes.some(c => attemptedCodes.has(c)));
 
     if (!items.length && !pendingScorers.length) return;
 
@@ -833,14 +1065,14 @@ async function loadScores(reportId) {
     if (pendingScorers.length) {
       pendingHtml = pendingScorers.map(s => `
         <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-          <span>${s.label} hasn't been scored for this property yet.</span>
+          <span>${s.label} hasn't been researched for this property yet.</span>
           <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
-                  onclick="runManualScorer(this, '${s.agent}')">▶ Score ${s.label}</button>
+                  onclick="runManualScorer(this, '${s.agent}')">▶ ${s.label}</button>
         </div>`).join('');
     }
 
     let tableHtml = '';
-    if (items.length) {
+    if (foundItems.length) {
       tableHtml = `<table class="scores">
         <thead><tr>
           <th>Criterion</th>
@@ -850,7 +1082,7 @@ async function loadScores(reportId) {
           <th>Notes</th>
         </tr></thead>
         <tbody>`;
-      items.forEach(s => {
+      foundItems.forEach(s => {
         const crit = s.criterion || {};
         const isBoolean = crit.scoring_type === 'boolean';
         const pct = isBoolean ? 0 : Math.round((s.score / 5.0) * 100);
@@ -873,23 +1105,40 @@ async function loadScores(reportId) {
       tableHtml += '</tbody></table>';
     }
 
+    let excludedHtml = '';
+    if (excludedItems.length) {
+      excludedHtml = `<div class="empty" style="text-align:left;padding:8px 4px">
+        ${excludedItems.map(s => {
+          const crit = s.criterion || {};
+          return `<div style="margin-bottom:4px">
+            <strong>${crit.criterion_code||'?'}</strong> ${crit.name||''}
+            <span class="bool-badge bool-no" style="margin-left:6px">⊘ Excluded — no data</span>
+            <span style="color:#9ca3af;font-size:11px"> ${s.notes||s.raw_value||''}</span>
+          </div>`;
+        }).join('')}
+      </div>`;
+    }
+
     let researchHtml = '';
-    const researcher = RESEARCH_SCORERS[cat];
-    if (researcher) {
-      researchHtml = `
-        <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left">
-          <span>These defaults come from a conservative guess, not real data — no source captures them for this property.</span>
-          <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
-                  onclick="runManualScorer(this, '${researcher.agent}')">🔎 ${researcher.label}</button>
-        </div>`;
+    if (scorers.length) {
+      const alreadyAttempted = scorers.filter(s => s.codes.some(c => attemptedCodes.has(c)));
+      if (alreadyAttempted.length) {
+        researchHtml = alreadyAttempted.map(s => `
+          <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left">
+            <span>Re-research ${s.label.replace(/^Research /,'').replace(/ via Web.*/,'')} if the property's context has changed.</span>
+            <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
+                    onclick="runManualScorer(this, '${s.agent}')">🔎 ${s.label}</button>
+          </div>`).join('');
+      }
     }
 
     html += `<div class="category-block">
       <div class="cat-header">
         <span class="cat-label">${CAT_LABELS[cat]}</span>
-        <span class="cat-count">${items.length ? items.length + ' criteria' : 'not scored'}</span>
+        <span class="cat-count">${foundItems.length} found${excludedItems.length ? `, ${excludedItems.length} excluded` : ''}</span>
       </div>
       ${tableHtml}
+      ${excludedHtml}
       ${pendingHtml}
       ${researchHtml}
     </div>`;
@@ -901,7 +1150,7 @@ async function loadScores(reportId) {
 }
 
 // ── Manual scoring (standalone leaf agents, manually triggered — §5.1.1) ───────
-// None of MANUAL_SCORERS' agents are supervisor workers; each runs one-off via
+// None of DERIVE_SCORERS' agents are supervisor workers; each runs one-off via
 // the platform's generic agent-run endpoint, same as any other agent on /agents.
 // Generalized from the original Phase 0 scoreVastu/pollVastuRun (vastu was the
 // only manually-triggered category then; reputation's 3 criteria in Phase 9

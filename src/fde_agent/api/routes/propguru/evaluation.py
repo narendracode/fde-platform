@@ -54,6 +54,21 @@ RESALE_MARGIN_PCT = 0.20  # listing Z = Y * (1 + this) — a PRELIMINARY resale/
 # cost and resale-market data exist (see design doc §7.3 / a future use case).
 
 
+def normalize_score(score: float, scoring_type: str) -> float:
+    """Pure — the ONE normalize implementation (design doc §32). Previously
+    duplicated inline in both calculate_price and pages.py's refine-preview
+    partial (a real CLAUDE.md hard-stop-#3 violation caught while building
+    the criteria/BRE-driven overhaul) — both now call this instead. Also used
+    by the price-breakdown endpoint (§32) purely for display."""
+    if scoring_type == "boolean":
+        return min(1.0, max(0.0, score))
+    if scoring_type == "scale_1_5":
+        return min(1.0, max(0.0, (score - 1.0) / 4.0))
+    if scoring_type == "proximity_km":
+        return min(1.0, max(0.0, score / 5.0))
+    return min(1.0, max(0.0, score))
+
+
 # ── Serializers ────────────────────────────────────────────────────────────────
 
 
@@ -92,6 +107,7 @@ def _score_out(
         "report_id": str(s.report_id),
         "criterion_id": str(s.criterion_id),
         "score": s.score,
+        "found": s.found,
         "raw_value": s.raw_value,
         "source": s.source,
         "notes": s.notes,
@@ -112,8 +128,12 @@ def _score_out(
 # ── Score validation ───────────────────────────────────────────────────────────
 
 
-def _validate_score(score: float, scoring_type: str, code: str = "") -> None:
-    """Raise 422 if score is outside the valid range for the criterion type."""
+def _validate_score(score: float | None, scoring_type: str, code: str = "") -> None:
+    """Raise 422 if score is outside the valid range for the criterion type.
+    A None score (found=false — design doc §32) has nothing to validate;
+    range checks only apply to a genuinely found value."""
+    if score is None:
+        return
     loc = f" for {code}" if code else ""
     if scoring_type == "boolean":
         if score not in (0.0, 1.0):
@@ -128,6 +148,19 @@ def _validate_score(score: float, scoring_type: str, code: str = "") -> None:
                 status_code=422,
                 detail=f"Criterion{loc} ({scoring_type}) score must be between 1 and 5, got {score}.",
             )
+
+
+def _normalize_score_write(score: float | None, found: bool) -> tuple[float | None, bool]:
+    """Pure — the code-level guardrail behind design doc §32, mirroring
+    inventory.py's _normalize_enrichment_write exactly. A caller (agent or
+    otherwise) claiming found=true with no score is contradictory — treat it
+    as found=false instead of trusting the flag blindly, the same lesson
+    already learned the hard way for enrichment (an agent once called that
+    endpoint with found=true, value="" — the same failure shape would happen
+    here as found=true, score=None if not guarded against explicitly)."""
+    if score is None:
+        return None, False
+    return score, found
 
 
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
@@ -150,14 +183,19 @@ class CreateReportRequest(BaseModel):
 
 class SaveScoreRequest(BaseModel):
     criterion_id: str
-    score: float
+    score: float | None = None
+    # False = genuinely attempted, no supporting data found — a real
+    # exclusion, not a skip (design doc §32). score is ignored/forced to
+    # None when found=false; see _normalize_score_write.
+    found: bool = True
     raw_value: str | None = None
     source: str = "agent"
     notes: str | None = None
 
 
 class UpdateScoreRequest(BaseModel):
-    score: float
+    score: float | None = None
+    found: bool = True
     raw_value: str | None = None
     source: str = "analyst"
     notes: str | None = None
@@ -223,12 +261,16 @@ async def pre_evaluate(
 ):
     """Pre-populate an evaluation report with deterministic scores before the agent pipeline runs.
 
-    Creates the report, scores all criteria that can be derived from property data
-    (PROPERTY, SOCIETY, AMENITY), sets market_rate + base_price from the market comp DB,
-    and — since Phase 8 (design doc §5.3/§9.3) — scores as many LOCATION criteria
-    (CRIT-011..020) as possible from real geocoded distances when the property has
-    coordinates. Returns report_id and context for the scorer agent, which only fills
-    whatever LOCATION criteria weren't already covered, plus CRIT-019.
+    Creates the report, sets market_rate + base_price from the market comp DB, and scores
+    only the PROPERTY criteria (CRIT-021 Floor, CRIT-022 Facing, CRIT-023 Age — from real
+    property columns) and as many LOCATION criteria (CRIT-011..020) as possible from real
+    geocoded distances (Phase 8, design doc §5.3/§9.3). Since design doc §32, every one of
+    these criteria gets an explicit row — a real score when the underlying data exists, or a
+    found=False exclusion when it genuinely doesn't (never a fabricated neutral default).
+    AMENITY (CRIT-001..010), CRIT-024/025, and SOCIETY (CRIT-026..030) are no longer
+    defaulted here at all — they're owned entirely by the amenity/facility derive agents.
+    Returns report_id and context for propguru-scorer, which only handles CRIT-019 (bus
+    connectivity) now.
     """
     # ── Resolve deal + property ────────────────────────────────────────────────
     try:
@@ -341,34 +383,57 @@ async def pre_evaluate(
     is_house = prop.property_type == "independent_house"
     scored: list[dict] = []
 
-    async def _save(code: str, score: float, raw: str, notes: str) -> None:
+    async def _save(
+        code: str, score: float | None, raw: str, notes: str, found: bool = True
+    ) -> None:
+        """Deterministic scoring helper — design doc §32. Every criterion
+        pre_evaluate is responsible for gets EXACTLY one row: either a real
+        score (found=True) or an explicit found=False exclusion, never a
+        silently-skipped gap. Fabricated neutral defaults for genuinely
+        missing data are gone — see _normalize_score_write for the guardrail
+        against a caller claiming found=True with score=None."""
         if code in already_scored_codes:
             return
         crit = criteria_by_code.get(code)
         if not crit:
             return
-        _validate_score(score, crit.scoring_type, code)
+        effective_score, effective_found = _normalize_score_write(score, found)
+        _validate_score(effective_score, crit.scoring_type, code)
         already_scored_codes.add(code)
         session.add(
             PropguruEvaluationScore(
                 report_id=report.id,
                 criterion_id=crit.id,
-                score=score,
+                score=effective_score,
+                found=effective_found,
                 raw_value=raw,
                 source="agent",
                 notes=notes,
             )
         )
-        scored.append({"code": code, "score": score})
+        scored.append({"code": code, "score": effective_score, "found": effective_found})
 
-    # ── PROPERTY criteria (CRIT-021 to CRIT-025) ──────────────────────────────
+    # ── PROPERTY criteria (CRIT-021 to CRIT-023 only — design doc §32) ────────
+    # CRIT-024 (parking) and CRIT-025 (power backup) moved entirely to
+    # propguru-society-facility-scorer, which actually has a way to find real
+    # data for them (web search) rather than a fabricated neutral default.
+    #
     # CRIT-021 Floor Level
     if is_house:
+        # A real, known fact (property_type IS known) drives this, not a guess
+        # for missing data — floor level genuinely doesn't apply to a
+        # standalone house. Kept found=True, same reasoning as amenity's
+        # "not mentioned = confirmed absent" carve-out (design doc §32).
         await _save(
-            "CRIT-021", 3.0, "independent_house", "N/A for independent house — neutral default"
+            "CRIT-021",
+            3.0,
+            "independent_house",
+            "N/A for independent house — real rule, not missing data",
         )
+    elif prop.floor_number is None:
+        await _save("CRIT-021", None, "unknown", "No floor_number on property record", found=False)
     else:
-        fn = prop.floor_number or 0
+        fn = prop.floor_number
         tf = prop.total_floors or 0
         if fn <= 1:
             floor_score = 2.0
@@ -383,83 +448,82 @@ async def pre_evaluate(
         await _save("CRIT-021", floor_score, f"floor {fn} of {tf}", f"Rule-based: floor {fn}/{tf}")
 
     # CRIT-022 Facing
-    facing_map = {
-        "east": 5.0,
-        "north": 4.0,
-        "north_east": 3.0,
-        "northeast": 3.0,
-        "west": 3.0,
-        "south": 2.0,
-    }
-    facing_score = facing_map.get((prop.facing or "").lower(), 3.0)
-    await _save(
-        "CRIT-022",
-        facing_score,
-        prop.facing or "unknown",
-        f"Facing {prop.facing} → score {facing_score}",
-    )
+    if not prop.facing:
+        await _save("CRIT-022", None, "unknown", "No facing value on property record", found=False)
+    else:
+        facing_map = {
+            "east": 5.0,
+            "north": 4.0,
+            "north_east": 3.0,
+            "northeast": 3.0,
+            "west": 3.0,
+            "south": 2.0,
+        }
+        # A real facing value exists even if it's not one of the mapped
+        # directions (e.g. south_west) — neutral fallback for that case is a
+        # real-data judgment call, not a stand-in for missing data.
+        facing_score = facing_map.get(prop.facing.lower(), 3.0)
+        await _save(
+            "CRIT-022",
+            facing_score,
+            prop.facing,
+            f"Facing {prop.facing} → score {facing_score}",
+        )
 
     # CRIT-023 Property Age
-    age = prop.building_age_years or 0
-    if age <= 2:
-        age_score = 5.0
-    elif age <= 5:
-        age_score = 4.0
-    elif age <= 10:
-        age_score = 3.0
-    elif age <= 20:
-        age_score = 2.0
+    if prop.building_age_years is None:
+        await _save(
+            "CRIT-023", None, "unknown", "No building_age_years on property record", found=False
+        )
     else:
-        age_score = 1.0
-    await _save("CRIT-023", age_score, f"{age} years", f"Building age {age}yr → score {age_score}")
+        age = prop.building_age_years
+        if age <= 2:
+            age_score = 5.0
+        elif age <= 5:
+            age_score = 4.0
+        elif age <= 10:
+            age_score = 3.0
+        elif age <= 20:
+            age_score = 2.0
+        else:
+            age_score = 1.0
+        await _save(
+            "CRIT-023", age_score, f"{age} years", f"Building age {age}yr → score {age_score}"
+        )
 
-    # CRIT-024 Covered Parking — no parking data in property record
-    await _save("CRIT-024", 3.0, "unknown", "No parking data in property record — neutral default")
-
-    # CRIT-025 Power Backup — no power backup data in property record
-    await _save(
-        "CRIT-025",
-        0.0,
-        "unknown",
-        "No power backup data in property record — conservative default 0",
-    )
-
-    # ── SOCIETY criteria (CRIT-026 to CRIT-030) ───────────────────────────────
-    if is_house:
-        await _save("CRIT-026", 0.0, "independent_house", "Not applicable for independent house")
-        await _save("CRIT-027", 1.0, "independent_house", "Standalone independent — score 1")
-        await _save("CRIT-028", 0.0, "independent_house", "No lift for independent house")
-        await _save("CRIT-029", 3.0, "unknown", "Neutral default — analyst to verify")
-        await _save("CRIT-030", 3.0, "unknown", "Neutral default — analyst to verify")
-    else:
-        for code in ("CRIT-026", "CRIT-028"):
-            await _save(code, 0.0, "unknown", "Unknown — analyst to verify from site visit")
-        for code in ("CRIT-027", "CRIT-029", "CRIT-030"):
-            await _save(code, 3.0, "unknown", "Neutral default — analyst to verify")
-
-    # ── AMENITY criteria (CRIT-001 to CRIT-010, all boolean) ──────────────────
-    amenity_codes = [f"CRIT-{i:03d}" for i in range(1, 11)]
-    if is_house:
-        amenity_note = "No society amenities for independent house"
-        amenity_score = 0.0
-    else:
-        amenity_note = "Unknown — verify from site visit data"
-        amenity_score = 0.0
-    for code in amenity_codes:
-        await _save(code, amenity_score, "unknown", amenity_note)
+    # CRIT-001..010 (amenity), CRIT-024/025 (parking/power backup), and
+    # CRIT-026..030 (society) are no longer defaulted here at all (design doc
+    # §32) — they're 100% owned by propguru-amenity-scorer and
+    # propguru-society-facility-scorer, which can actually search for real
+    # data instead of fabricating a neutral value. The mandatory gate (Phase
+    # C) ensures those agents run before evaluation proceeds.
 
     # ── LOCATION criteria (CRIT-011 to CRIT-020) ───────────────────────────────
     # Deterministic distance scoring when geocoded coordinates exist (Phase 8,
-    # design doc §5.3/§9.3) — otherwise left for the propguru-scorer LLM agent
-    # to estimate, exactly as before Phase 8. CRIT-019 (Bus Connectivity) is
-    # scale_1_5, not distance-based, and is never scored here — always the
-    # scorer agent's job.
+    # design doc §5.3/§9.3). CRIT-019 (Bus Connectivity) is scale_1_5, not
+    # distance-based, and is never scored here — always propguru-scorer's job
+    # (a real context classification, not a numeric guess). Since design doc
+    # §32, propguru-scorer no longer guesses distances for the other 9 — any
+    # LOCATION criterion not covered by a real geocoded POI hit is explicitly
+    # excluded (found=False) right here, rather than left for an LLM to
+    # invent a plausible-sounding km figure.
     # NOTE: this call can take 60-120+ seconds when coordinates are present —
     # it queries a free, public OSM Overpass endpoint (no API key, no cost)
     # across 9 POI categories with fair-use pacing between calls. See design
     # doc §11 Phase 8 for the measured latency trade-off and why this isn't
     # cached across re-evaluations of the same property (consistent with the
     # same trade-off already accepted for Vastu scoring in Phase 0).
+    _LOCATION_DISTANCE_CODES = [
+        "CRIT-011",
+        "CRIT-012",
+        "CRIT-013",
+        "CRIT-014",
+        "CRIT-015",
+        "CRIT-016",
+        "CRIT-017",
+        "CRIT-018",
+        "CRIT-020",
+    ]
     location_scored_codes: list[str] = []
     if prop.latitude is not None and prop.longitude is not None:
         try:
@@ -474,6 +538,14 @@ async def pre_evaluate(
                 f"Deterministic (geocoded, Phase 8): {result['raw_value']}",
             )
             location_scored_codes.append(code)
+        for code in _LOCATION_DISTANCE_CODES:
+            if code not in location_scored_codes:
+                await _save(
+                    code, None, "not found", "No POI found nearby (geocoded search)", found=False
+                )
+    else:
+        for code in _LOCATION_DISTANCE_CODES:
+            await _save(code, None, "unknown", "Property has no geocoded coordinates", found=False)
 
     await session.commit()
     await session.refresh(report)
@@ -502,12 +574,15 @@ async def pre_evaluate(
         "property_type": prop.property_type,
         "reused_existing_report": existing_report is not None,
         "pre_scored_count": len(scored),
+        "pre_found_count": sum(1 for s in scored if s["found"]),
+        "pre_excluded_count": sum(1 for s in scored if not s["found"]),
         "pre_scored_criteria": [s["code"] for s in scored],
         "location_precomputed_codes": location_scored_codes,
         "market_summary": market_summary,
-        "message": f"Pre-evaluation complete: {len(scored)} criteria scored deterministically "
-        f"({len(location_scored_codes)} location criteria via geocoded distance). "
-        f"Scorer agent to handle CRIT-019 (bus connectivity) and any remaining location criteria.",
+        "message": f"Pre-evaluation complete: {len(scored)} PROPERTY/LOCATION criteria attempted "
+        f"({len(location_scored_codes)} location criteria found via geocoded distance; the rest "
+        f"excluded — no real data found). propguru-scorer handles CRIT-019 (bus connectivity) "
+        f"only; enrichment + the amenity/facility/vastu/reputation derive agents own the rest.",
     }
 
 
@@ -672,8 +747,9 @@ async def save_evaluation_score(
             select(PropguruEvaluationCriteria).where(PropguruEvaluationCriteria.id == cid)
         )
     ).scalar_one_or_none()
+    effective_score, effective_found = _normalize_score_write(req.score, req.found)
     if crit:
-        _validate_score(req.score, crit.scoring_type, crit.criterion_code)
+        _validate_score(effective_score, crit.scoring_type, crit.criterion_code)
 
     # Upsert: update existing score if present
     existing = (
@@ -685,8 +761,15 @@ async def save_evaluation_score(
         )
     ).scalar_one_or_none()
 
+    if not effective_found and existing and existing.found:
+        # Never let a "not found this time" write downgrade a criterion that
+        # was already genuinely found — same anti-regression guardrail as
+        # inventory.py's enrichment save (design doc §30/§32). A no-op.
+        return _score_out(existing)
+
     if existing:
-        existing.score = req.score
+        existing.score = effective_score
+        existing.found = effective_found
         existing.raw_value = req.raw_value
         existing.source = req.source
         existing.notes = req.notes
@@ -698,7 +781,8 @@ async def save_evaluation_score(
         score = PropguruEvaluationScore(
             report_id=rid,
             criterion_id=cid,
-            score=req.score,
+            score=effective_score,
+            found=effective_found,
             raw_value=req.raw_value,
             source=req.source,
             notes=req.notes,
@@ -743,10 +827,16 @@ async def update_score(
             )
         )
     ).scalar_one_or_none()
+    # No anti-downgrade guardrail here (unlike save_evaluation_score) — this
+    # endpoint is the analyst-initiated refine/correction path (source
+    # defaults to "analyst"); an analyst deliberately marking a criterion
+    # excluded overrides a prior agent finding by design, not by accident.
+    effective_score, effective_found = _normalize_score_write(req.score, req.found)
     if crit:
-        _validate_score(req.score, crit.scoring_type, crit.criterion_code)
+        _validate_score(effective_score, crit.scoring_type, crit.criterion_code)
 
-    score.score = req.score
+    score.score = effective_score
+    score.found = effective_found
     if req.raw_value is not None:
         score.raw_value = req.raw_value
     score.source = req.source
@@ -799,6 +889,15 @@ async def calculate_price(
         raise HTTPException(
             status_code=422,
             detail="No scores saved yet. Save at least one score before calculating price.",
+        )
+    if not any(s.found and s.score is not None for s in scores):
+        # Every criterion attempted so far was genuinely excluded (found=false)
+        # — design doc §32's true-exclusion model means there is nothing to
+        # build a price on yet, distinct from "nothing attempted at all" above.
+        raise HTTPException(
+            status_code=422,
+            detail="No criteria with real supporting data yet — every attempted criterion was "
+            "excluded (no data found). Cannot calculate a price from zero real data points.",
         )
 
     # ── BRE (Phase 6, design doc §6) — build the condition-evaluation context
@@ -888,6 +987,12 @@ async def calculate_price(
     weighted_sum = 0.0
     total_weight = 0.0
     for s in scores:
+        # True exclusion (design doc §32) — a found=false row (or, defensively,
+        # any row with no score) contributes nothing to the price. This is the
+        # entire mechanism: score_factor becomes a weighted average over only
+        # the criteria that had real supporting data.
+        if not s.found or s.score is None:
+            continue
         crit = (
             await session.execute(
                 select(PropguruEvaluationCriteria).where(
@@ -896,17 +1001,11 @@ async def calculate_price(
             )
         ).scalar_one_or_none()
         if crit:
-            # Normalize score to 0-1 range; clamp defensively against out-of-range agent values
-            if crit.scoring_type == "boolean":
-                normalized = min(1.0, max(0.0, s.score))
-            elif crit.scoring_type == "scale_1_5":
-                normalized = min(1.0, max(0.0, (s.score - 1) / 4.0))
-            elif crit.scoring_type == "proximity_km":
-                normalized = min(1.0, max(0.0, s.score / 5.0))
-            else:
-                normalized = min(1.0, max(0.0, s.score))
+            normalized = normalize_score(s.score, crit.scoring_type)
             # BRE score-scoped rules (scope="score:<CRITERION_CODE>") adjust the
-            # normalized value before it feeds into the weighted sum.
+            # normalized value before it feeds into the weighted sum. This is
+            # the per-criterion BRE lookup design doc §32 asked to make real —
+            # the mechanism already existed, this loop is where it fires.
             score_scope_rules = bre_matched.get(f"score:{crit.criterion_code}")
             if score_scope_rules:
                 normalized = min(
@@ -931,7 +1030,13 @@ async def calculate_price(
     listing_price_z = apply_value_adjustments(listing_price_z, bre_matched.get("price_z", []))
     listing_price_z = max(listing_price_z, price_ceiling_y)  # Z must never fall below Y
 
-    # Determine confidence based on coverage
+    # Determine confidence based on coverage — recalibrated (design doc §32)
+    # from "how many criteria have ANY row (including excluded ones)" to "what
+    # share of the total possible WEIGHT is backed by real (found=true) data."
+    # Weight-based rather than count-based because a missing high-weight
+    # criterion should hurt confidence more than a missing low-weight one.
+    # `total_weight` here is already the sum of found=true criteria weights,
+    # computed in the loop above.
     all_criteria_count = (
         (
             await session.execute(
@@ -943,9 +1048,8 @@ async def calculate_price(
         .scalars()
         .all()
     )
-    total_criteria = len(all_criteria_count)
-    scored_count = len(scores)
-    coverage = scored_count / total_criteria if total_criteria > 0 else 0.0
+    total_active_weight = sum(c.weight for c in all_criteria_count)
+    coverage = total_weight / total_active_weight if total_active_weight > 0 else 0.0
 
     if coverage >= 0.9 and score_factor >= 0.6:
         confidence = "high"
@@ -983,6 +1087,8 @@ async def calculate_price(
     await session.commit()
     await session.refresh(report)
 
+    found_count = sum(1 for s in scores if s.found and s.score is not None)
+    excluded_count = len(scores) - found_count
     return {
         "report_id": report_id,
         "score_factor": report.score_factor,
@@ -992,10 +1098,182 @@ async def calculate_price(
         "price_ceiling_y": report.price_ceiling_y,
         "listing_price_z": report.listing_price_z,
         "confidence": report.confidence,
-        "scored_criteria": scored_count,
-        "total_criteria": total_criteria,
+        "found_criteria": found_count,
+        "excluded_criteria": excluded_count,
+        "total_criteria": len(all_criteria_count),
         "coverage_pct": round(coverage * 100, 1),
         "bre_rules_applied": [effect_summary(r) for r in all_fired_rules],
+    }
+
+
+@router.get("/evaluations/{report_id}/price-breakdown")
+async def get_price_breakdown(
+    report_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """The "ⓘ" detail view (design doc §32) — exactly how X/Y/Z were derived,
+    criterion by criterion. Pure read/display assembly over data
+    calculate_price already persisted — it does NOT recompute score_factor or
+    the prices (no 4th copy of the pricing formula, per CLAUDE.md hard stop
+    #3); normalize_score() is called only to show each row's normalized
+    contribution for display.
+    """
+    try:
+        rid = uuid.UUID(report_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid report_id")
+
+    report = (
+        await session.execute(
+            select(PropguruEvaluationReport).where(PropguruEvaluationReport.id == rid)
+        )
+    ).scalar_one_or_none()
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Report '{report_id}' not found")
+
+    scores = (
+        (
+            await session.execute(
+                select(PropguruEvaluationScore).where(PropguruEvaluationScore.report_id == rid)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    all_criteria = (
+        (
+            await session.execute(
+                select(PropguruEvaluationCriteria).where(
+                    PropguruEvaluationCriteria.is_active == True
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    criteria_by_id = {c.id: c for c in all_criteria}
+
+    applications = (
+        (
+            await session.execute(
+                select(PropguruBreRuleApplication).where(
+                    PropguruBreRuleApplication.report_id == rid
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    # Resolve each application's rule scope (rule_id -> PropguruBreRule.scope)
+    # so per-criterion applications (scope="score:<CODE>") can be attached to
+    # their criterion row below, distinct from price/confidence-level ones.
+    rule_ids = [a.rule_id for a in applications if a.rule_id]
+    rules_by_id = {}
+    if rule_ids:
+        rules_by_id = {
+            r.id: r
+            for r in (
+                await session.execute(
+                    select(PropguruBreRule).where(PropguruBreRule.id.in_(rule_ids))
+                )
+            )
+            .scalars()
+            .all()
+        }
+
+    def _app_out(a: PropguruBreRuleApplication) -> dict[str, Any]:
+        return {
+            "rule_code": a.rule_code,
+            "condition_snapshot": a.condition_snapshot,
+            "effect_applied": a.effect_applied,
+        }
+
+    apps_by_score_scope: dict[str, list[dict]] = {}
+    apps_by_price_scope: dict[str, list[dict]] = {
+        "price_x": [],
+        "price_y": [],
+        "price_z": [],
+        "confidence": [],
+    }
+    for a in applications:
+        rule = rules_by_id.get(a.rule_id) if a.rule_id else None
+        scope = rule.scope if rule else None
+        if scope and scope.startswith("score:"):
+            apps_by_score_scope.setdefault(scope[len("score:") :], []).append(_app_out(a))
+        elif scope in apps_by_price_scope:
+            apps_by_price_scope[scope].append(_app_out(a))
+
+    # Every score row, whether found=true (contributed) or found=false
+    # (excluded) — each criterion appears exactly once even if it never got a
+    # score row at all (never attempted), so the analyst can see the full
+    # 34-criteria picture, not just what happened to be saved.
+    scored_by_criterion_id = {s.criterion_id: s for s in scores}
+    rows: list[dict[str, Any]] = []
+    for crit in all_criteria:
+        s = scored_by_criterion_id.get(crit.id)
+        if s is None:
+            rows.append(
+                {
+                    "criterion_code": crit.criterion_code,
+                    "name": crit.name,
+                    "category": crit.category,
+                    "weight": crit.weight,
+                    "scoring_type": crit.scoring_type,
+                    "attempted": False,
+                    "found": False,
+                    "score": None,
+                    "normalized": None,
+                    "contribution_pct": None,
+                    "raw_value": None,
+                    "source": None,
+                    "notes": None,
+                    "bre_applications": [],
+                }
+            )
+            continue
+        contributed = bool(s.found) and s.score is not None
+        normalized = normalize_score(s.score, crit.scoring_type) if contributed else None
+        rows.append(
+            {
+                "criterion_code": crit.criterion_code,
+                "name": crit.name,
+                "category": crit.category,
+                "weight": crit.weight,
+                "scoring_type": crit.scoring_type,
+                "attempted": True,
+                "found": bool(s.found),
+                "score": s.score,
+                "normalized": round(normalized, 4) if normalized is not None else None,
+                "contribution_pct": round(crit.weight * normalized, 4)
+                if normalized is not None
+                else None,
+                "raw_value": s.raw_value,
+                "source": s.source,
+                "notes": s.notes,
+                "bre_applications": apps_by_score_scope.get(crit.criterion_code, []),
+            }
+        )
+    rows.sort(key=lambda r: (-r["weight"], r["criterion_code"]))
+
+    found_count = sum(1 for r in rows if r["found"])
+    excluded_count = sum(1 for r in rows if r["attempted"] and not r["found"])
+    never_attempted_count = sum(1 for r in rows if not r["attempted"])
+
+    return {
+        "report_id": report_id,
+        "base_price": report.base_price,
+        "score_factor": report.score_factor,
+        "price_floor_x": report.price_floor_x,
+        "price_ceiling_y": report.price_ceiling_y,
+        "listing_price_z": report.listing_price_z,
+        "confidence": report.confidence,
+        "found_criteria": found_count,
+        "excluded_criteria": excluded_count,
+        "never_attempted_criteria": never_attempted_count,
+        "total_criteria": len(all_criteria),
+        "criteria": rows,
+        "price_bre_applications": apps_by_price_scope,
     }
 
 

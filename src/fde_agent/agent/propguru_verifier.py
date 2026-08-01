@@ -10,14 +10,21 @@ Phase 2 — Model Grader (LLM-as-judge):
 
 Checks (Phase 1)
 ----------------
-1. Coverage      — at least MIN_COVERAGE of 34 criteria must be scored
-2. Boolean       — boolean criteria must be exactly 0.0 or 1.0
-3. Price sanity  — X/Y/Z ordering (X <= Y <= Z) plus price_ceiling_y (Y) within
+1. Boolean       — boolean criteria must be exactly 0.0 or 1.0
+2. Price sanity  — X/Y/Z ordering (X <= Y <= Z) plus price_ceiling_y (Y) within
                    ±MAX_PRICE_DEVIATION of base_price (design doc §5.4 / §7)
-4. Confidence    — "high" confidence requires ≥ HIGH_CONF_MIN_COVERAGE and
-                   score_factor ≥ HIGH_CONF_MIN_FACTOR
-5. Category zero — no full category (amenity/location/property/society) may have
+3. Confidence    — "high" confidence requires weighted coverage ≥
+                   HIGH_CONF_MIN_COVERAGE_RATIO and score_factor ≥ HIGH_CONF_MIN_FACTOR
+4. Category zero — no full category (amenity/location/property/society) may have
                    every score missing or at zero
+
+Coverage is no longer a blocking check (design doc §32) — a criterion with no
+real supporting data is now deliberately excluded (found=false) rather than
+defaulted, so "N of 34 scored" no longer distinguishes a thin evaluation from
+a genuinely complete one that simply had less to find. The mandatory
+enrichment/derive-agent gate on trigger_evaluation (deals.py) is what now
+ensures every criterion was at least attempted before evaluation runs at
+all — coverage is still computed and logged for visibility, just not a FAIL.
 
 Rubric (Phase 2)                        Weight
 -----------------------------------------------
@@ -43,13 +50,13 @@ _log = logging.getLogger(__name__)
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
 
-MIN_COVERAGE = 32  # out of 34 (30 core + vastu + 3 reputation) — same ~2-criterion
-# missing budget as before Phase 9 (29/31), bumped to keep pace with the new
-# CRIT-032/033/034 reputation criteria (see OPTIONAL_CATEGORIES below — these
-# are still counted here since coverage intentionally weighs the whole active
-# criteria pool, unlike the category zero-out check).
 MAX_PRICE_DEVIATION = 0.50  # ±50% from base_price
-HIGH_CONF_MIN_COVERAGE = 31  # ~90% of 34
+# "high" confidence requires this fraction of the total ACTIVE-CRITERIA WEIGHT
+# (not a raw criterion count) to be backed by found=true scores — design doc
+# §32. Matches evaluation.py:calculate_price's own confidence calculation
+# exactly; the two must be kept in lockstep or this check drifts out of sync
+# with what actually set report.confidence in the first place.
+HIGH_CONF_MIN_COVERAGE_RATIO = 0.90
 HIGH_CONF_MIN_FACTOR = 0.60  # minimum score_factor for "high" confidence
 
 # Categories scored via standalone, manually-triggered agents (design doc
@@ -128,7 +135,14 @@ def _fetch_data(
 
 
 def _check_coverage(groups: dict[str, list], criteria: list[dict]) -> tuple[int, list[str]]:
-    """Return (scored_count, list_of_missing_criterion_codes)."""
+    """Return (scored_count, list_of_missing_criterion_codes) — informational only
+    (design doc §32). No longer a blocking check: a criterion with no real
+    supporting data is now deliberately excluded (found=false, score=None)
+    rather than defaulted, so a low count here can mean "genuinely nothing to
+    find" just as easily as "incomplete evaluation" — the mandatory
+    enrichment/derive-agent gate on trigger_evaluation is what actually
+    guarantees every criterion was attempted, not this count. Still computed
+    and logged for visibility."""
     scored_ids = {
         s["criterion_id"]
         for scores in groups.values()
@@ -196,16 +210,35 @@ def _check_price_sanity(report: dict) -> str | None:
     return None
 
 
-def _check_confidence(report: dict, scored_count: int) -> str | None:
-    """Return an error string if confidence='high' is not justified."""
+def _check_confidence(report: dict, groups: dict[str, list], criteria: list[dict]) -> str | None:
+    """Return an error string if confidence='high' is not justified.
+
+    Coverage here is weight-based (design doc §32) — the fraction of total
+    active-criteria WEIGHT backed by a found=true score — matching
+    calculate_price's own confidence calculation exactly, rather than an
+    absolute count of scored criteria (which no longer distinguishes "thin
+    evaluation" from "legitimately excluded, nothing to find").
+    """
     confidence = (report.get("confidence") or "").lower()
     if confidence != "high":
         return None
     score_factor = report.get("score_factor") or 0.0
+
+    weight_by_id: dict[str, float] = {str(c["id"]): float(c["weight"]) for c in criteria}
+    total_active_weight = sum(weight_by_id.values())
+    found_weight = sum(
+        weight_by_id.get(s.get("criterion_id", ""), 0.0)
+        for scores in groups.values()
+        for s in scores
+        if s.get("found", True) and s.get("score") is not None
+    )
+    coverage_ratio = found_weight / total_active_weight if total_active_weight > 0 else 0.0
+
     issues: list[str] = []
-    if scored_count < HIGH_CONF_MIN_COVERAGE:
+    if coverage_ratio < HIGH_CONF_MIN_COVERAGE_RATIO:
         issues.append(
-            f"coverage is {scored_count} criteria scored (need ≥ {HIGH_CONF_MIN_COVERAGE} for 'high')"
+            f"weighted coverage is {coverage_ratio:.0%} "
+            f"(need ≥ {HIGH_CONF_MIN_COVERAGE_RATIO:.0%} for 'high')"
         )
     if score_factor < HIGH_CONF_MIN_FACTOR:
         issues.append(
@@ -267,28 +300,26 @@ def _build_feedback(issues: list[str], report: dict) -> str:
     lines.append("Required actions:")
     flag_codes = {i.split(":")[0] for i in issues}
 
-    if "COVERAGE" in flag_codes:
-        lines.append(
-            "  1. Re-run propguru_get_criteria to identify missing criterion IDs, "
-            "then call propguru_save_evaluation_score for each missing criterion."
-        )
     if "BOOLEAN_INVALID" in flag_codes:
         lines.append(
-            "  2. Boolean criteria (scoring_type='boolean') must be exactly 0.0 (absent) "
+            "  1. Boolean criteria (scoring_type='boolean') must be exactly 0.0 (absent) "
             "or 1.0 (present). Update the invalid scores."
         )
     if "PRICE_SANITY" in flag_codes:
         lines.append(
-            "  3. Call propguru_calculate_price and verify price_ceiling_y (Y) is reasonable "
+            "  2. Call propguru_calculate_price and verify price_ceiling_y (Y) is reasonable "
             f"relative to base_price (within ±{int(MAX_PRICE_DEVIATION * 100)}%), and that "
             "price_floor_x <= price_ceiling_y <= listing_price_z."
         )
     if "CONFIDENCE_MISMATCH" in flag_codes:
-        lines.append("  4. Adjust the confidence level to match actual coverage and score_factor.")
+        lines.append(
+            "  3. Adjust the confidence level to match actual weighted coverage and score_factor."
+        )
     if "CATEGORY_ZEROED" in flag_codes:
         lines.append(
-            "  5. At least one criterion per category must have a non-zero score. "
-            "Score the missing/zero categories before re-proposing."
+            "  4. At least one criterion per category must have a non-zero, found=true score. "
+            "Score the missing/zero categories before re-proposing (or note that no real "
+            "data exists for them — see the mandatory enrichment/derive-agent gate)."
         )
 
     lines.append("")
@@ -319,32 +350,33 @@ def run_propguru_code_grader(report_id: str, base_url: str, api_key: str) -> Gra
 
     issues: list[str] = []
 
-    # 1. Coverage
+    # Coverage — informational only, not a blocking check (design doc §32).
+    # Logged so a thin evaluation is still visible in ops logs even though it
+    # can no longer fail the grader on its own.
     scored_count, missing = _check_coverage(groups, criteria)
-    if scored_count < MIN_COVERAGE:
-        top_missing = missing[:12]
-        more = f" (and {len(missing) - 12} more)" if len(missing) > 12 else ""
-        issues.append(
-            f"COVERAGE: {scored_count}/{len(criteria)} criteria scored. "
-            f"Missing: {', '.join(top_missing)}{more}"
-        )
+    _log.info(
+        "propguru_verifier: report %s coverage %d/%d (informational, not blocking)",
+        report_id,
+        scored_count,
+        len(criteria),
+    )
 
-    # 2. Boolean validity
+    # 1. Boolean validity
     bool_errors = _check_boolean_validity(groups, criteria)
     if bool_errors:
         issues.append(f"BOOLEAN_INVALID: {'; '.join(bool_errors)}")
 
-    # 3. Price sanity
+    # 2. Price sanity
     price_issue = _check_price_sanity(report)
     if price_issue:
         issues.append(f"PRICE_SANITY: {price_issue}")
 
-    # 4. Confidence calibration
-    conf_issue = _check_confidence(report, scored_count)
+    # 3. Confidence calibration
+    conf_issue = _check_confidence(report, groups, criteria)
     if conf_issue:
         issues.append(f"CONFIDENCE_MISMATCH: {conf_issue}")
 
-    # 5. Category zero-out
+    # 4. Category zero-out
     zero_cats = _check_category_zeros(groups, criteria)
     if zero_cats:
         issues.append(

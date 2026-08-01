@@ -11,8 +11,7 @@ import pytest
 
 from fde_agent.agent.propguru_verifier import (
     GraderResult,
-    MIN_COVERAGE,
-    HIGH_CONF_MIN_COVERAGE,
+    HIGH_CONF_MIN_COVERAGE_RATIO,
     HIGH_CONF_MIN_FACTOR,
     MAX_PRICE_DEVIATION,
     _check_boolean_validity,
@@ -44,15 +43,26 @@ def _make_criteria(n: int = 30) -> list[dict]:
     ]
 
 
-def _make_groups(criteria: list[dict], score_override: dict | None = None) -> dict:
-    """Build score groups where every criterion has score=3.0 (or override)."""
+def _make_groups(
+    criteria: list[dict],
+    score_override: dict | None = None,
+    found_override: dict | None = None,
+) -> dict:
+    """Build score groups where every criterion has score=3.0 (or override) and
+    found=True (or found_override — design doc §32: a found=False row has
+    score=None, matching the real API shape)."""
     groups: dict[str, list] = {"amenity": [], "location": [], "property": [], "society": []}
     for c in criteria:
-        s = (score_override or {}).get(c["criterion_code"], (1.0 if c["scoring_type"] == "boolean" else 3.0))
+        found = (found_override or {}).get(c["criterion_code"], True)
+        if not found:
+            s = None
+        else:
+            s = (score_override or {}).get(c["criterion_code"], (1.0 if c["scoring_type"] == "boolean" else 3.0))
         groups.setdefault(c["category"], []).append({
             "criterion_id": c["id"],
             "criterion_code": c["criterion_code"],
             "score": s,
+            "found": found,
             "criterion": {
                 "criterion_code": c["criterion_code"],
                 "category": c["category"],
@@ -107,12 +117,25 @@ class TestCheckCoverage:
         assert count == 0
         assert len(missing) == 30
 
-    def test_threshold(self):
+    def test_low_coverage_count_still_computed_but_no_longer_blocking(self):
+        # design doc §32 — coverage is informational only now (no MIN_COVERAGE
+        # constant/blocking check exists anymore); _check_coverage itself is
+        # unchanged and still returns an accurate count for logging.
         criteria = _make_criteria(30)
         groups = _make_groups(criteria)
         groups["society"] = groups["society"][:-3]   # 27 scored
         count, _ = _check_coverage(groups, criteria)
-        assert count < MIN_COVERAGE
+        assert count == 27
+
+    def test_found_false_row_not_counted_as_scored(self):
+        # A found=False row (design doc §32 — genuinely attempted, no data)
+        # has score=None, so it must not count toward coverage — the same
+        # filtering _check_coverage already did for "no row at all".
+        criteria = _make_criteria(30)
+        groups = _make_groups(criteria, found_override={"CRIT-000": False, "CRIT-001": False})
+        count, missing = _check_coverage(groups, criteria)
+        assert count == 28
+        assert "CRIT-000" in missing and "CRIT-001" in missing
 
 
 # ── Boolean validity check ────────────────────────────────────────────────────
@@ -199,30 +222,64 @@ class TestCheckPriceSanity:
 # ── Confidence calibration check ──────────────────────────────────────────────
 
 class TestCheckConfidence:
-    def test_medium_confidence_always_passes(self):
-        report = _make_report(confidence="medium", score_factor=0.3)
-        assert _check_confidence(report, 20) is None
+    """_check_confidence now takes (report, groups, criteria) and computes a
+    WEIGHT-based coverage ratio from found=True rows (design doc §32) —
+    matching calculate_price's own confidence calculation exactly, rather
+    than an absolute scored-criteria count."""
 
-    def test_high_confidence_with_good_coverage_passes(self):
+    def test_medium_confidence_always_passes(self):
+        criteria = _make_criteria(30)
+        groups = _make_groups(criteria)
+        report = _make_report(confidence="medium", score_factor=0.3)
+        assert _check_confidence(report, groups, criteria) is None
+
+    def test_high_confidence_with_full_coverage_passes(self):
+        criteria = _make_criteria(30)
+        groups = _make_groups(criteria)  # all 30 found=True → 100% weighted coverage
         report = _make_report(confidence="high", score_factor=0.7)
-        assert _check_confidence(report, HIGH_CONF_MIN_COVERAGE) is None
+        assert _check_confidence(report, groups, criteria) is None
 
     def test_high_confidence_low_coverage_fails(self):
+        criteria = _make_criteria(30)
+        # Exclude half the (equal-weight) criteria to drop well below
+        # HIGH_CONF_MIN_COVERAGE_RATIO (0.90).
+        groups = _make_groups(
+            criteria, found_override={f"CRIT-{i:03d}": False for i in range(15)}
+        )
         report = _make_report(confidence="high", score_factor=0.7)
-        result = _check_confidence(report, HIGH_CONF_MIN_COVERAGE - 1)
+        result = _check_confidence(report, groups, criteria)
         assert result is not None
         assert "coverage" in result
 
     def test_high_confidence_low_factor_fails(self):
+        criteria = _make_criteria(30)
+        groups = _make_groups(criteria)
         report = _make_report(confidence="high", score_factor=HIGH_CONF_MIN_FACTOR - 0.1)
-        result = _check_confidence(report, HIGH_CONF_MIN_COVERAGE)
+        result = _check_confidence(report, groups, criteria)
         assert result is not None
         assert "score_factor" in result
 
     def test_high_confidence_both_low_fails(self):
+        criteria = _make_criteria(30)
+        groups = _make_groups(
+            criteria, found_override={f"CRIT-{i:03d}": False for i in range(20)}
+        )
         report = _make_report(confidence="high", score_factor=0.3)
-        result = _check_confidence(report, 20)
+        result = _check_confidence(report, groups, criteria)
         assert result is not None
+
+    def test_found_false_rows_reduce_weighted_coverage(self):
+        # Direct regression test for the weight-based recalibration: excluding
+        # half the (equal-weight, weight=1.0 each) criteria must drop coverage
+        # to ~50%, well under HIGH_CONF_MIN_COVERAGE_RATIO (0.90).
+        criteria = _make_criteria(30)
+        groups = _make_groups(
+            criteria, found_override={f"CRIT-{i:03d}": False for i in range(15)}
+        )
+        report = _make_report(confidence="high", score_factor=0.9)
+        result = _check_confidence(report, groups, criteria)
+        assert result is not None
+        assert "50%" in result or "coverage" in result
 
 
 # ── Category zero-out check ───────────────────────────────────────────────────
@@ -338,6 +395,7 @@ for _c in _FAKE_OPTIONAL_CRITERIA:
         "criterion_id": _c["id"],
         "criterion_code": _c["criterion_code"],
         "score": 3.0,
+        "found": True,
         "criterion": {
             "criterion_code": _c["criterion_code"],
             "category": _c["category"],
@@ -370,14 +428,43 @@ class TestRunCodeGrader:
         assert result.flags == []
 
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
-    def test_low_coverage_fails(self, mock_fetch):
+    def test_low_coverage_no_longer_blocking(self, mock_fetch):
+        # design doc §32 — coverage is informational only now; a report with
+        # thin coverage but no other issues (and at least one non-zero score
+        # per required category) PASSES. This is the direct behavior change
+        # from the old test_low_coverage_fails, which asserted the opposite.
         groups = _make_groups(FAKE_CRITERIA)
-        groups["society"] = groups["society"][:1]   # only 1 of 5 society scored → 26/30
+        groups["society"] = groups["society"][:1]   # only 1 of 5 society scored
         mock_fetch.return_value = (FAKE_REPORT_GOOD, groups, FAKE_CRITERIA)
         result = run_propguru_code_grader("any", "http://localhost:8000", "key")
-        assert not result.passed
-        assert "COVERAGE" in result.flags
-        assert "COVERAGE" in result.feedback
+        assert result.passed is True
+        assert "COVERAGE" not in result.flags
+
+    @patch("fde_agent.agent.propguru_verifier._fetch_data")
+    def test_excluded_criteria_dont_trigger_category_zero_if_one_real_score_remains(self, mock_fetch):
+        # A category where most criteria are found=False (genuinely excluded)
+        # but at least one has real, non-zero data must NOT be flagged
+        # CATEGORY_ZEROED — exclusion is not the same as a scoring error.
+        groups = _make_groups(
+            FAKE_CRITERIA,
+            found_override={f"CRIT-{i:03d}": False for i in range(20, 24)},  # 4 of 5 property excluded
+        )
+        mock_fetch.return_value = (FAKE_REPORT_GOOD, groups, FAKE_CRITERIA)
+        result = run_propguru_code_grader("any", "http://localhost:8000", "key")
+        assert "CATEGORY_ZEROED" not in result.flags
+
+    @patch("fde_agent.agent.propguru_verifier._fetch_data")
+    def test_all_criteria_in_category_excluded_still_flags_category_zero(self, mock_fetch):
+        # If EVERY criterion in a required category is found=False, that
+        # category genuinely has zero real data — still correctly flagged,
+        # exclusion doesn't create a blanket exemption.
+        groups = _make_groups(
+            FAKE_CRITERIA,
+            found_override={f"CRIT-{i:03d}": False for i in range(20, 25)},  # all 5 property excluded
+        )
+        mock_fetch.return_value = (FAKE_REPORT_GOOD, groups, FAKE_CRITERIA)
+        result = run_propguru_code_grader("any", "http://localhost:8000", "key")
+        assert "CATEGORY_ZEROED" in result.flags
 
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
     def test_price_anomaly_fails(self, mock_fetch):

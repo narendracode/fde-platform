@@ -1,0 +1,92 @@
+"""Unit tests for Propguru evaluation pure helpers (design doc §32 — no DB, no
+network). normalize_score and _normalize_score_write are pure functions in
+evaluation.py — these tests call them directly, never touching a database.
+Run with: uv run pytest tests/test_propguru_evaluation.py -v
+"""
+from __future__ import annotations
+
+from fde_agent.api.routes.propguru.evaluation import (
+    _normalize_score_write,
+    normalize_score,
+)
+
+
+class TestNormalizeScore:
+    """The single shared normalize implementation (design doc §32) — used by
+    calculate_price, the refine-preview partial, and the price-breakdown
+    endpoint. Previously duplicated inline in two places with an identical
+    dormant None-crash bug; this is now the only implementation."""
+
+    def test_boolean_one(self):
+        assert normalize_score(1.0, "boolean") == 1.0
+
+    def test_boolean_zero(self):
+        assert normalize_score(0.0, "boolean") == 0.0
+
+    def test_scale_1_5_midpoint(self):
+        assert normalize_score(3.0, "scale_1_5") == 0.5
+
+    def test_scale_1_5_min(self):
+        assert normalize_score(1.0, "scale_1_5") == 0.0
+
+    def test_scale_1_5_max(self):
+        assert normalize_score(5.0, "scale_1_5") == 1.0
+
+    def test_proximity_km_midpoint(self):
+        assert normalize_score(2.5, "proximity_km") == 0.5
+
+    def test_proximity_km_max(self):
+        assert normalize_score(5.0, "proximity_km") == 1.0
+
+    def test_clamps_above_range(self):
+        # Defensive — a BRE adjustment or bad data could push a normalized
+        # value out of [0,1]; normalize_score always clamps.
+        assert normalize_score(7.0, "scale_1_5") == 1.0
+
+    def test_clamps_below_range(self):
+        assert normalize_score(-1.0, "boolean") == 0.0
+
+    def test_unknown_scoring_type_falls_back_to_clamp(self):
+        assert normalize_score(0.3, "unknown_type") == 0.3
+        assert normalize_score(1.5, "unknown_type") == 1.0
+
+
+class TestNormalizeScoreWrite:
+    """_normalize_score_write — the code-level guardrail behind design doc
+    §32, mirroring inventory.py's _normalize_enrichment_write. A caller
+    claiming found=True with score=None is contradictory; this function
+    resolves that server-side rather than trusting the flag blindly."""
+
+    def test_real_score_with_found_true_passes_through(self):
+        score, found = _normalize_score_write(4.0, True)
+        assert score == 4.0
+        assert found is True
+
+    def test_none_score_forces_found_false_even_if_caller_said_true(self):
+        # The exact failure mode this guardrail exists to prevent — an agent
+        # (or a buggy caller) sending found=True with no score.
+        score, found = _normalize_score_write(None, True)
+        assert score is None
+        assert found is False
+
+    def test_none_score_with_found_false_stays_excluded(self):
+        score, found = _normalize_score_write(None, False)
+        assert score is None
+        assert found is False
+
+    def test_real_score_with_found_false_is_respected(self):
+        # An unusual but not contradictory combination (a caller might send a
+        # score alongside found=False by mistake) — the score is real, so it
+        # passes through as given; the function only forces found=False when
+        # score is genuinely None, it doesn't second-guess found=True→False
+        # in the other direction.
+        score, found = _normalize_score_write(3.0, False)
+        assert score == 3.0
+        assert found is False
+
+    def test_zero_score_is_not_treated_as_missing(self):
+        # 0.0 is a real, valid boolean/scale score — must not be confused
+        # with None via a falsy check.
+        score, found = _normalize_score_write(0.0, True)
+        assert score == 0.0
+        assert found is True

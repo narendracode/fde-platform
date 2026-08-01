@@ -744,6 +744,14 @@ class PropguruEvaluationScore(Base):
     raw_value: Mapped[str | None] = mapped_column(String(200))
     source: Mapped[str] = mapped_column(String(20), default="agent")
     notes: Mapped[str | None] = mapped_column(Text)
+    # False = this criterion was genuinely attempted (an agent/pre_evaluate
+    # checked for supporting data) and none existed — a real, persisted
+    # exclusion, distinct from no row at all (never attempted). See design
+    # doc §32. When False, `score` is always None — never trust a caller's
+    # `found=False` request to also carry a real score (see
+    # evaluation.py:_normalize_score_write, the equivalent of
+    # inventory.py's _normalize_enrichment_write).
+    found: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -909,6 +917,40 @@ class PropguruInventoryReference(Base):
     inventory_status_name: Mapped[str | None] = mapped_column(String(70))
     is_duplicate: Mapped[bool] = mapped_column(Boolean, default=False)
     valuation_blocked_reason: Mapped[str | None] = mapped_column(Text)
+
+    # Design doc §35 — real, deterministic MySQL columns most of the platform
+    # was treating as "needs web search" for. Resolved via each field's own
+    # small lookup table (inventory_bhk_types, inventory_society_unit_sizes,
+    # inventory_inventorytoilettype, inventory_facing_types x2,
+    # inventory_registry_status_types), same pattern as poc_type_id/
+    # inventory_status_id above. "_mysql"/no-suffix pairs disambiguate the raw
+    # MySQL FK id from PropguruEvaluation's own `_id`-named enrichment fields,
+    # which historically store resolved text, not literal foreign keys.
+    bhk_id: Mapped[int | None] = mapped_column(Integer)
+    bhk_name: Mapped[str | None] = mapped_column(String(20))  # e.g. "3.5 BHK"
+
+    mysql_unit_size_id: Mapped[int | None] = mapped_column(Integer)
+    unit_size_sqft: Mapped[float | None] = mapped_column(Float)
+
+    toilet_type_id: Mapped[int | None] = mapped_column(Integer)
+    toilet_type_name: Mapped[str | None] = mapped_column(String(20))
+
+    exit_facing_id_mysql: Mapped[int | None] = mapped_column(Integer)
+    exit_facing_name: Mapped[str | None] = mapped_column(String(20))
+    balcony_facing_id_mysql: Mapped[int | None] = mapped_column(Integer)
+    balcony_facing_name: Mapped[str | None] = mapped_column(String(20))
+
+    registry_status_id_mysql: Mapped[int | None] = mapped_column(Integer)
+    registry_status_name: Mapped[str | None] = mapped_column(String(30))
+    registry_maxima: Mapped[float | None] = mapped_column(Float)
+    last_registry_year: Mapped[int | None] = mapped_column(Integer)
+    last_registry_month: Mapped[str | None] = mapped_column(String(20))
+
+    housing_listing_range: Mapped[str | None] = mapped_column(String(20))
+    acre_99_listing_range: Mapped[str | None] = mapped_column(String(20))
+
+    open_parking: Mapped[int | None] = mapped_column(Integer)
+    covered_parking: Mapped[int | None] = mapped_column(Integer)
 
     # Duplicate resolution (Phase 2, design doc §3.5) — computed at sync time,
     # not sourced from MySQL. Groups rows sharing (society_name_id,

@@ -12,9 +12,13 @@ from datetime import UTC, datetime, timedelta
 
 from fde_agent.api.routes.propguru.inventory import (
     ALL_ENRICHMENT_FIELDS,
+    DERIVE_AGENT_CRITERIA,
     ENRICHMENT_STALENESS_DAYS,
+    MIRROR_FALLBACK_ENRICHMENT_FIELDS,
     _address_line1_for,
     _apply_builder_enrichment_fallback,
+    _apply_mirror_fallback_to_enrichment_display,
+    _bedrooms_from_bhk_name,
     _compute_canonical_assignments,
     _compute_enrichment_todo,
     _compute_property_enrichment_backfill,
@@ -28,6 +32,7 @@ from fde_agent.api.routes.propguru.inventory import (
     _normalize_facing,
     _paginate_items,
     _property_code_for,
+    evaluate_derive_agent_readiness,
     evaluate_inventory_readiness,
 )
 from fde_agent.db.models import PropguruInventoryReference
@@ -231,6 +236,59 @@ class TestInventoryReadiness:
         # just confirm it doesn't raise and returns a sane, fresh-looking result.
         result = evaluate_inventory_readiness(2, datetime.now(UTC))
         assert result["ready"] is True
+
+
+class TestDeriveAgentReadiness:
+    """evaluate_derive_agent_readiness — the mandatory gate (design doc §32).
+    Pure — takes a plain set of criterion_codes with at least one row
+    (found=True or found=False both count as "attempted"), never touches a DB.
+    """
+
+    def test_nothing_attempted_all_six_missing(self):
+        result = evaluate_derive_agent_readiness(set())
+        assert result["ready"] is False
+        assert set(result["missing_agents"]) == set(DERIVE_AGENT_CRITERIA.keys())
+
+    def test_all_six_attempted_ready(self):
+        # One code per agent is enough — "attempted" only requires at least
+        # one owned code to have a row, not full coverage of every code.
+        attempted = {codes[0] for codes in DERIVE_AGENT_CRITERIA.values()}
+        result = evaluate_derive_agent_readiness(attempted)
+        assert result["ready"] is True
+        assert result["missing_agents"] == []
+
+    def test_found_false_row_still_counts_as_attempted(self):
+        # A found=False exclusion is still "attempted" for gating purposes —
+        # the gate only cares whether the agent ran, not what it found. The
+        # caller is responsible for passing every code with ANY row
+        # (found True or False) into attempted_criterion_codes; this test
+        # confirms the function itself doesn't distinguish the two once given
+        # the code.
+        attempted = {"CRIT-031"}  # vastu, found=False in practice
+        result = evaluate_derive_agent_readiness(attempted)
+        assert "propguru-vastu-scorer" not in result["missing_agents"]
+
+    def test_partial_amenity_run_counts_as_attempted(self):
+        # Amenity scorer saved only 3 of its 10 owned codes (e.g. an
+        # analyst-locked criterion was skipped) — still "attempted", not
+        # "never ran," per the plan's explicit "partial run still counts" rule.
+        attempted = {"CRIT-001", "CRIT-002", "CRIT-003"}
+        result = evaluate_derive_agent_readiness(attempted)
+        assert "propguru-amenity-scorer" not in result["missing_agents"]
+
+    def test_five_of_six_ready_one_missing(self):
+        attempted = {codes[0] for name, codes in DERIVE_AGENT_CRITERIA.items() if name != "propguru-water-scorer"}
+        result = evaluate_derive_agent_readiness(attempted)
+        assert result["ready"] is False
+        assert result["missing_agents"] == ["propguru-water-scorer"]
+
+    def test_unrelated_codes_dont_satisfy_gate(self):
+        # Location criterion codes (pre_evaluate-owned, not a derive agent)
+        # must not accidentally satisfy any of the 6 derive-agent checks.
+        attempted = {"CRIT-011", "CRIT-019", "CRIT-021"}
+        result = evaluate_derive_agent_readiness(attempted)
+        assert result["ready"] is False
+        assert len(result["missing_agents"]) == 6
 
 
 def _item(**overrides) -> dict:
@@ -568,8 +626,141 @@ class TestComputeEnrichmentTodo:
         assert "Scraped Builder" in todo["builder"]
 
     def test_non_mirror_fallback_field_never_reads_top_level(self):
-        # toilet_id isn't a mirror-fallback field — a stray top-level key of
-        # the same name (shouldn't exist in practice) must be ignored.
+        # toilet_id maps to "toilet_type_name" (design doc §35), not its own
+        # key — a stray top-level "toilet_id" key (shouldn't exist in
+        # practice) must never be read directly.
         detail = {"toilet_id": "should be ignored", "enrichment": {}}
         todo = _compute_enrichment_todo(detail)
         assert todo["toilet_id"] == "ATTEMPT"
+
+    def test_unit_size_field_reads_resolved_sqft_key_not_its_own_name(self):
+        # Design doc §35 — the exact bug this fix addresses: unit_size_id
+        # must resolve from the mirror's own "unit_size_sqft" key, not a
+        # stray "unit_size_id" (which would hold a raw MySQL FK integer, not
+        # the resolved sqft value, if it existed at all).
+        detail = {"unit_size_sqft": 1500.0, "enrichment": {}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["unit_size_id"].startswith("SKIP")
+        assert "1500" in todo["unit_size_id"]
+
+    def test_facing_fields_read_resolved_name_keys(self):
+        detail = {
+            "exit_facing_name": "North-East",
+            "balcony_facing_name": "South-West",
+            "enrichment": {},
+        }
+        todo = _compute_enrichment_todo(detail)
+        assert todo["exit_facing_id"].startswith("SKIP") and "North-East" in todo["exit_facing_id"]
+        assert todo["balcony_facing_id"].startswith("SKIP") and "South-West" in todo["balcony_facing_id"]
+
+    def test_registry_status_reads_resolved_name(self):
+        detail = {"registry_status_name": "Registered", "enrichment": {}}
+        todo = _compute_enrichment_todo(detail)
+        assert todo["registry_status_id"].startswith("SKIP")
+        assert "Registered" in todo["registry_status_id"]
+
+    def test_parking_fields_are_mirror_fallback_and_missing_is_attempt(self):
+        # open_parking/covered_parking are NOT NULL columns in MySQL, so a
+        # missing value here means the sync genuinely never populated them
+        # (e.g. an old row synced before this fix) — must fall through to
+        # ATTEMPT like any other missing mirror value.
+        todo = _compute_enrichment_todo({"enrichment": {}})
+        assert todo["open_parking"] == "ATTEMPT"
+        assert todo["covered_parking"] == "ATTEMPT"
+
+    def test_parking_zero_is_treated_as_unset_not_a_real_zero(self):
+        # Verified live against the real MySQL dump: 508 of ~683 rows have
+        # exactly (open_parking=0, covered_parking=0) — overwhelmingly a
+        # "never filled in" default, not a confirmed zero-parking fact (same
+        # reasoning already established for total_floor/sunlight_score's own
+        # 0-as-sentinel convention in this CRM). 0 must still route to
+        # ATTEMPT, matching the existing truthy-check semantics, not a new
+        # NULL-only check that would treat 0 as authoritative.
+        todo = _compute_enrichment_todo({"open_parking": 0, "covered_parking": 0, "enrichment": {}})
+        assert todo["open_parking"] == "ATTEMPT"
+        assert todo["covered_parking"] == "ATTEMPT"
+
+    def test_parking_real_nonzero_value_is_skip(self):
+        todo = _compute_enrichment_todo({"open_parking": 1, "covered_parking": 2, "enrichment": {}})
+        assert todo["open_parking"].startswith("SKIP")
+        assert todo["covered_parking"].startswith("SKIP")
+
+    def test_all_14_fields_have_a_mirror_mapping_except_expected(self):
+        # Every enrichment field should now be mirror-backed in principle —
+        # this is a regression guard against silently losing the mapping for
+        # one of the 14 in a future edit.
+        assert set(MIRROR_FALLBACK_ENRICHMENT_FIELDS.keys()) == set(ALL_ENRICHMENT_FIELDS)
+
+
+class TestBedroomsFromBhkName:
+    """Design doc §35 — propguru_properties.bedrooms was always None on every
+    inventory-sourced property; MySQL's own bhk_id/bhk_name were never used."""
+
+    def test_whole_number_bhk(self):
+        assert _bedrooms_from_bhk_name("2 BHK") == 2
+
+    def test_half_bhk_floors_down(self):
+        # "3.5 BHK" (bhk_id=6 in the real MySQL lookup) -> 3 bedrooms, a
+        # documented approximation (a den/study isn't a bedroom here).
+        assert _bedrooms_from_bhk_name("3.5 BHK") == 3
+
+    def test_none_input(self):
+        assert _bedrooms_from_bhk_name(None) is None
+
+    def test_empty_string(self):
+        assert _bedrooms_from_bhk_name("") is None
+
+    def test_unparseable_string_returns_none_not_a_guess(self):
+        assert _bedrooms_from_bhk_name("Studio") is None
+
+    def test_leading_whitespace_tolerated(self):
+        assert _bedrooms_from_bhk_name("  4.5 BHK") == 4
+
+
+class TestApplyMirrorFallbackToEnrichmentDisplay:
+    """Design doc §35 — the direct fix for the live-reported bug: a stale/
+    wrong past scrape (e.g. unit_size_id's vague society-wide size list) must
+    be superseded in the DISPLAY the moment the mirror has a real value, with
+    no backfill script needed."""
+
+    def test_mirror_value_overrides_existing_enrichment_entry(self):
+        result = {
+            "inventory_id": "ITRA4537",
+            "unit_size_sqft": 1500.0,
+            "enrichment": {
+                "unit_size_id": {"found": True, "value": "2BHK: 890...; 3BHK: 1385...", "source_type": "web_search"},
+            },
+        }
+        _apply_mirror_fallback_to_enrichment_display(result)
+        assert result["enrichment"]["unit_size_id"]["value"] == "1500.0"
+        assert result["enrichment"]["unit_size_id"]["source_type"] == "mysql_mirror"
+        assert result["enrichment"]["unit_size_id"]["found"] is True
+
+    def test_missing_mirror_value_leaves_existing_entry_untouched(self):
+        result = {
+            "inventory_id": "ITRA4537",
+            "enrichment": {
+                "unit_size_id": {"found": True, "value": "some scraped value", "source_type": "web_search"},
+            },
+        }
+        _apply_mirror_fallback_to_enrichment_display(result)
+        assert result["enrichment"]["unit_size_id"]["source_type"] == "web_search"
+
+    def test_missing_mirror_value_does_not_synthesize_a_new_entry(self):
+        result = {"inventory_id": "ITRA4537", "enrichment": {}}
+        _apply_mirror_fallback_to_enrichment_display(result)
+        assert "unit_size_id" not in result["enrichment"]
+
+    def test_builder_is_excluded_even_with_a_mirror_value(self):
+        # builder has its own dedicated, differently-shaped fallback
+        # (_apply_builder_enrichment_fallback) — must not be double-handled.
+        result = {"inventory_id": "ITRA4537", "builder": "Gaurs Group", "enrichment": {}}
+        _apply_mirror_fallback_to_enrichment_display(result)
+        assert "builder" not in result["enrichment"]
+
+    def test_zero_mirror_value_does_not_override(self):
+        # 0 is treated as "unset" for these fields (see the parking tests
+        # above) — must not synthesize a misleading "found" entry for it.
+        result = {"inventory_id": "ITRA4537", "open_parking": 0, "enrichment": {}}
+        _apply_mirror_fallback_to_enrichment_display(result)
+        assert "open_parking" not in result["enrichment"]

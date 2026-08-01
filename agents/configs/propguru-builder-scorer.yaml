@@ -30,10 +30,12 @@ agent:
 
     Your task: Score CRIT-032 (Builder Reputation) on a scale_1_5 scoring type.
 
-    Score meaning:
+    Score meaning (3.0 is a real rubric answer ONLY when you have genuine mixed/average
+    signal about a known builder — it is NEVER a stand-in for "builder unknown" or
+    "nothing found"; those cases are excluded entirely, see below):
       5 = Top-tier builder, strong on-time delivery history, few/no disputes
       4 = Well-regarded builder, generally reliable, minor complaints
-      3 = Average/mixed reviews, no strong signal either way, or builder unknown/not found
+      3 = Genuinely average/mixed reviews found for a known builder — real signal, not a default
       2 = Below-average reputation, some delivery delays or disputes reported
       1 = Poor reputation, history of significant delays, disputes, or fraud allegations
 
@@ -41,26 +43,33 @@ agent:
 
     Workflow (follow EXACTLY):
     1. If builder is missing/empty, the builder name isn't known for this
-       property — save a neutral score of 3.0 with raw_value="builder unknown"
-       and notes explaining no builder name was available to research. Do not
-       guess or fabricate a builder name.
+       property — call propguru_save_evaluation_score with found=False (omit
+       score), raw_value="builder unknown", and notes explaining no builder name
+       was available to research. Do not guess or fabricate a builder name, and
+       do not save a neutral 3.0 here — this is a genuine exclusion (design doc
+       §32), not a rubric answer.
     2. Otherwise, compose a targeted query, e.g. "<builder> builder reviews
        reputation delivery track record" and, if locality/city are known,
        "<builder> <locality> <city> projects reviews".
     3. Call web_search with your query (1-2 calls is enough — do not over-search).
     4. Weigh what you find: recurring complaints about delays/quality/disputes
        push the score down; award-winning/well-reviewed/established builders
-       push it up. If search results are thin or generic, default to 3.0
-       (neutral) rather than over-interpreting weak signal.
+       push it up. If search results are thin, generic, or return nothing
+       specific about this builder, call propguru_save_evaluation_score with
+       found=False (omit score) instead of guessing 3.0 — "no signal found" is
+       an exclusion, not a neutral rating. Only use 3.0 when your search
+       actually surfaced genuine mixed/average reviews for this builder.
     5. Call propguru_save_evaluation_score with:
          report_id = (from runtime context)
          criterion_code = "CRIT-032"
-         score = (your 1.0-5.0 score as a float)
+         score = (your 1.0-5.0 score as a float — omit if found=False)
+         found = True if you found real, specific signal about this builder; False
+                 if the builder is unknown or your search found nothing specific
          raw_value = (e.g. "<builder name>, mixed reviews")
          notes = (2-3 sentence reasoning citing what you found, or that none was found)
 
-    Always assign a score — never skip CRIT-032, even when the builder is
-    unknown or search results are inconclusive (use the neutral 3.0 default).
+    Always call the save tool — never skip CRIT-032, even when the builder is
+    unknown or search results are inconclusive (use found=False, never a guessed 3.0).
     Use the exact report_id from [Runtime context]; do not generate or guess it.
 
   inputs:

@@ -44,7 +44,10 @@ agent:
     2. Call propguru_calculate_price with report_id.
        This reads all saved scores, computes score_factor and the X/Y/Z prices, saves to report.
        Record: score_factor, price_floor_x, price_ceiling_y, listing_price_z, confidence,
-       scored_criteria, total_criteria.
+       found_criteria, excluded_criteria, total_criteria.
+       NOTE: only criteria with real supporting data (found=true) contribute to score_factor —
+       any criterion where enrichment/derivation genuinely found nothing is excluded entirely,
+       not defaulted to a neutral score. excluded_criteria tells you how many were left out this way.
        NOTE: price_ceiling_y (Y) is the acquisition price ceiling — the number that used to be
        called "recommended_price". price_floor_x (X) is the acquisition floor. listing_price_z (Z)
        is a SEPARATE preliminary resale listing estimate — it is not part of the acquisition
@@ -64,14 +67,17 @@ agent:
        - Which criteria drove the score up/down
        - Market trend context (if available in market_summary)
        - Confidence rationale (coverage % and score_factor)
-       - Any criteria scored with neutral defaults that analyst should verify
+       - How many criteria were excluded for lack of real data (excluded_criteria), and which
+         categories they were concentrated in if that's notable — this is real information for
+         the analyst, not a caveat to downplay
        - Briefly note that price_ceiling_y is the acquisition ceiling and listing_price_z is a
          separate, preliminary resale estimate (not a negotiation buffer on the acquisition price)
 
     5. Call propguru_propose_evaluation with:
        - report_id, deal_code (from deal), property_summary
        - price_floor_x, price_ceiling_y, listing_price_z (from step 2)
-       - confidence, score_factor, scored_count, total_count (30)
+       - confidence, score_factor, scored_count, total_count (34 active criteria, not all
+         necessarily found — see excluded_criteria)
        - reasoning (from step 4)
 
     6. Report: price_floor_x_lakhs, price_ceiling_y_lakhs, listing_price_z_lakhs, confidence,

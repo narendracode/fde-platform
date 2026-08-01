@@ -6,13 +6,20 @@ import uuid
 from datetime import UTC, datetime
 
 from celery.utils.log import get_task_logger
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from fde_agent.agent.react_agent import run_agent
 from fde_agent.config.loader import load_agent_config
 from fde_agent.config.settings import settings
-from fde_agent.db.models import AgentRun, MemoryChunk, MemoryDocument, PropguruDeal
+from fde_agent.db.models import (
+    AgentRun,
+    MemoryChunk,
+    MemoryDocument,
+    PropguruDeal,
+    PropguruInventoryEnrichment,
+    PropguruInventoryReference,
+)
 from fde_agent.queue.celery_app import celery_app
 
 logger = get_task_logger(__name__)
@@ -104,6 +111,175 @@ def run_agent_task(
 
 
 @celery_app.task(
+    name="fde_agent.queue.tasks.run_enrichment_fields_task",
+    bind=True,
+    max_retries=1,
+    default_retry_delay=10,
+)
+def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
+    """Deterministic per-field enrichment orchestration (design doc §33.6).
+
+    A single propguru-enrichment-scraper agent run used to be asked to
+    process all 14 fields itself, via its own multi-turn ReAct planning —
+    repeatedly, unpredictably, it batched all its web_search calls before
+    any of its saves, despite an explicit prompt instruction not to (root
+    cause: the model's own turn-by-turn planning can still choose to search
+    everything before saving anything, even with parallel tool calls
+    disabled at the API level — see design doc §33 for the full incident).
+
+    This task removes that judgment call from the LLM entirely: it computes
+    the ATTEMPT field list itself (reusing the same pure
+    _compute_enrichment_todo the agent used to have to trust), then calls
+    run_agent() once per field — a fresh, single-field-scoped conversation
+    with no other fields in its context to "plan around." Each field's
+    result (real or synthetic tool_calls list) is concatenated onto ONE
+    parent AgentRun record so GET /api/v1/runs/{run_id} still shows one
+    complete picture and the existing UI polling is unchanged.
+
+    A single field's failure never aborts the rest — logged and skipped,
+    matching the fail-open discipline used throughout this codebase's BRE/
+    geocoding integrations.
+    """
+    with _get_sync_session() as session:
+        run: AgentRun | None = session.get(AgentRun, uuid.UUID(run_id))
+        if run is None:
+            raise ValueError(f"AgentRun {run_id} not found")
+        run.status = "running"
+        run.started_at = datetime.now(UTC)
+        session.commit()
+
+    try:
+        # Lazy import — same established pattern inventory.py already uses in
+        # reverse (it lazily imports run_agent_task from this module) to
+        # avoid a module-load-time circular import between the two.
+        from fde_agent.api.routes.propguru.inventory import (
+            ALL_ENRICHMENT_FIELDS,
+            _apply_builder_enrichment_fallback,
+            _compute_enrichment_todo,
+            _enrichment_out,
+            _reference_out,
+        )
+
+        config = load_agent_config("propguru-enrichment-scraper")
+
+        with _get_sync_session() as session:
+            ref = session.execute(
+                select(PropguruInventoryReference).where(
+                    PropguruInventoryReference.inventory_id == inventory_id
+                )
+            ).scalar_one_or_none()
+            if ref is None:
+                raise ValueError(f"Inventory '{inventory_id}' not found in the synced mirror")
+            enrichment_rows = (
+                session.execute(
+                    select(PropguruInventoryEnrichment).where(
+                        PropguruInventoryEnrichment.inventory_id == inventory_id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            detail = _reference_out(ref)
+            detail["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
+            _apply_builder_enrichment_fallback(
+                detail, detail["enrichment"].get("builder", {}).get("value")
+            )
+            todo = _compute_enrichment_todo(detail)
+            base_field_context = {
+                "society_name": ref.society_name or "",
+                "micro_market_name": ref.micro_market_name or "",
+                "locality_name": ref.locality_name or "",
+                "city_name": ref.city_name or "",
+                "acres_99_listing_url": ref.acres_99_listing_url or "",
+            }
+
+        attempt_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f) == "ATTEMPT"]
+
+        combined_tool_calls: list = []
+        summary_lines: list[str] = []
+        total_input_tokens = 0
+        total_output_tokens = 0
+        total_cost = 0.0
+
+        for field in attempt_fields:
+            field_context = {
+                "inventory_id": inventory_id,
+                "field_name": field,
+                **base_field_context,
+            }
+            try:
+                result = run_agent(
+                    config=config,
+                    user_message=f"Enrich the '{field}' field for this inventory record.",
+                    extra_context=field_context,
+                )
+                combined_tool_calls.extend(result.get("tool_calls", []))
+                total_input_tokens += result.get("input_tokens", 0) or 0
+                total_output_tokens += result.get("output_tokens", 0) or 0
+                total_cost += result.get("cost_usd", 0.0) or 0.0
+                saved = any(
+                    tc.get("name") == "propguru_save_inventory_enrichment"
+                    for tc in result.get("tool_calls", [])
+                )
+                summary_lines.append(
+                    f"- {field}: {'attempted, see save call above' if saved else 'ERROR — agent never called the save tool'}"
+                )
+            except Exception as field_exc:
+                logger.exception(
+                    "Enrichment field '%s' failed for inventory %s: %s",
+                    field,
+                    inventory_id,
+                    field_exc,
+                )
+                summary_lines.append(f"- {field}: ERROR — {field_exc}")
+
+        skipped_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f, "").startswith("SKIP")]
+
+        output_text = (
+            f"Deterministic per-field enrichment (design doc §33.6): "
+            f"{len(attempt_fields)} field(s) attempted, {len(skipped_fields)} already known and skipped.\n\n"
+            + "\n".join(summary_lines)
+        )
+
+        with _get_sync_session() as session:
+            run = session.get(AgentRun, uuid.UUID(run_id))
+            if run:
+                run.status = "completed"
+                run.output = {
+                    "text": output_text,
+                    "tool_calls": combined_tool_calls,
+                    "sub_agents": [],
+                }
+                run.input_tokens = total_input_tokens
+                run.output_tokens = total_output_tokens
+                run.cost_usd = total_cost
+                run.completed_at = datetime.now(UTC)
+                session.commit()
+
+        return {
+            "output": output_text,
+            "tool_calls": combined_tool_calls,
+            "attempted_fields": attempt_fields,
+            "skipped_fields": skipped_fields,
+        }
+
+    except Exception as exc:
+        logger.exception("Enrichment orchestration %s failed: %s", run_id, exc)
+        is_final_failure = self.request.retries >= self.max_retries
+        with _get_sync_session() as session:
+            run = session.get(AgentRun, uuid.UUID(run_id))
+            if run:
+                run.status = "failed"
+                run.error = str(exc)
+                if is_final_failure:
+                    run.completed_at = datetime.now(UTC)
+                session.commit()
+        if is_final_failure:
+            raise
+        raise self.retry(exc=exc)
+
+
+@celery_app.task(
     name="fde_agent.queue.tasks.embed_document_task",
     bind=True,
     max_retries=2,
@@ -150,6 +326,7 @@ def embed_document_task(
         # Embed all chunks in one API call (batch)
         try:
             from openai import OpenAI
+
             oai = OpenAI()
             emb_resp = oai.embeddings.create(
                 model=embedding_model,
@@ -175,6 +352,8 @@ def embed_document_task(
 
         logger.info(
             "Embedded document %s: %d chunks written to store %s",
-            document_id, len(raw_chunks), store_id,
+            document_id,
+            len(raw_chunks),
+            store_id,
         )
         return {"status": "completed", "chunks_written": len(raw_chunks)}

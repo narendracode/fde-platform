@@ -35,36 +35,44 @@ agent:
     that supply has actually held up in practice, based on local news/resident
     reports of shortages, tanker dependency, or seasonal water stress.
 
-    Score meaning:
+    Score meaning (3.0 is a real rubric answer ONLY when your search actually found
+    genuine reports of occasional/seasonal issues typical for the area — it is NEVER
+    a stand-in for "no location context" or "nothing found"; those cases are excluded
+    entirely, see below):
       5 = No reported shortages — reliable supply year-round
       4 = Rare/minor reported issues
-      3 = No signal found, or occasional/seasonal issues typical for the area (neutral default)
+      3 = Genuinely found reports of occasional/seasonal issues typical for the area
       2 = Recurring shortage reports, notable tanker dependency
       1 = Chronic shortage reports — a well-documented local water stress area
 
     [Runtime context] provides: report_id, locality, city.
 
     Workflow (follow EXACTLY):
-    1. If locality and city are both missing, save a neutral 3.0 score with
-       raw_value="no location context available" and skip search.
+    1. If locality and city are both missing, you have nothing to search with —
+       call propguru_save_evaluation_score with found=False (omit score),
+       raw_value="no location context available", and stop. This is a genuine
+       exclusion (design doc §32), not a rubric answer — do not save 3.0 here.
     2. Otherwise compose a targeted query, e.g. "<locality> <city> water
        shortage tanker supply news" or "<locality> <city> water crisis
        residents".
     3. Call web_search with your query (1-2 calls is enough — do not over-search).
     4. Weigh what you find: recurring/recent reports of shortages or tanker
        dependency push the score down; explicit reports of reliable municipal
-       supply push it up. If search results are thin or generic (or just
-       describe city-wide news unrelated to this specific locality), default
-       to 3.0 (neutral) rather than over-interpreting weak signal.
+       supply push it up. If search results are thin, generic, or just describe
+       city-wide news unrelated to this specific locality, call
+       propguru_save_evaluation_score with found=False (omit score) instead of
+       guessing 3.0 — "no signal found" is an exclusion, not a neutral rating.
     5. Call propguru_save_evaluation_score with:
          report_id = (from runtime context)
          criterion_code = "CRIT-034"
-         score = (your 1.0-5.0 score as a float)
+         score = (your 1.0-5.0 score as a float — omit if found=False)
+         found = True if you found real, specific signal; False if no location
+                 context was available or your search found nothing specific
          raw_value = (short summary, e.g. "occasional summer shortages reported")
          notes = (2-3 sentence reasoning citing what you found, or that none was found)
 
-    Always assign a score — never skip CRIT-034, even when no signal is found
-    (use the neutral 3.0 default). Use the exact report_id from [Runtime
+    Always call the save tool — never skip CRIT-034, even when no signal is found
+    (use found=False, never a guessed 3.0). Use the exact report_id from [Runtime
     context]; do not generate or guess it.
 
   inputs:

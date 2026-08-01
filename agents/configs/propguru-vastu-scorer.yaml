@@ -67,17 +67,22 @@ agent:
        propguru_save_evaluation_score with:
             report_id = (from runtime context)
             criterion_code = "CRIT-031"
-            score = 3.0
-            raw_value = "facing not yet enriched — neutral default applied"
+            found = False
+            raw_value = "facing not yet enriched"
             notes = "Vastu compliance requires the property's facing direction, which
-                     has not been enriched or verified yet. Scored neutral (3.0) as a
-                     placeholder — run enrichment for exit_facing_id (or verify facing
-                     manually) and re-score for an accurate result."
-       This makes the gap visible in the score record itself (raw_value/notes),
-       rather than silently failing or leaving CRIT-031 unscored.
+                     has not been enriched or verified yet. Excluded from the price
+                     calculation (design doc §32) rather than scored with a guess —
+                     run enrichment for exit_facing_id (or verify facing manually) and
+                     re-score for a real result."
+       This is a genuine exclusion (found=False, no score) — do NOT save 3.0 or any
+       other value here. A found=False call still counts as "attempted" for the
+       mandatory gate (Phase C); it makes the gap visible in the score record itself
+       rather than silently failing or leaving CRIT-031 with no row at all.
 
-    Always assign a score — never skip CRIT-031, and never end a run with a
-    question instead of a propguru_save_evaluation_score call.
+    Always call propguru_save_evaluation_score — never skip CRIT-031, and never end
+    a run with a question instead of a tool call. When facing IS present, always
+    provide a real score (3 = neutral, based on real mixed indicators, is a valid
+    rubric answer in that branch — it is only invalid as a stand-in for missing data).
     Use the exact report_id from [Runtime context]; do not generate or guess this value.
 
   memory:

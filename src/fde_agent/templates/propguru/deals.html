@@ -222,9 +222,10 @@ async function triggerEval(dealId, dealCode, btn) {
   });
   const d = await r.json();
   if (r.ok) {
-    // Phase 10 readiness gate (design doc §5.1.1/§11/§12.2) — non-strict by
-    // default, so a not-ready inventory still lets evaluation proceed; this
-    // is the "informational, not a hard block" toast that warning surfaces as.
+    // The mandatory gate (design doc §32) already hard-blocks with a 422
+    // (caught in the else branch below) before this point is ever reached,
+    // so `readiness` here is expected to always be ready — this is just a
+    // defensive fallback in case of a race with a concurrent enrichment change.
     if (d.readiness && !d.readiness.ready) {
       toast(`⚠ Started, but enrichment incomplete — finish on the Inventory page. (${d.readiness.reason})`, false);
     } else {

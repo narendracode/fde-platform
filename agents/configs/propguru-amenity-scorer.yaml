@@ -62,9 +62,11 @@ agent:
        entirely. Everything else (source="agent", including pre_evaluate's
        "unknown" placeholders, or a prior run of this same agent) is fair
        game to re-score.
-    2. If locality, city, and address_line1 are all missing, save every
-       still-in-scope criterion at 0.0 with raw_value="no location context
-       available" and stop — do not attempt a search with nothing to search for.
+    2. If locality, city, and address_line1 are all missing, you have nothing to
+       search with — call propguru_save_evaluation_score with found=False (omit
+       score) for every still-in-scope criterion, raw_value="no location context
+       available", and stop. This is a genuine exclusion (design doc §32), not
+       the same as "searched and found nothing" below — do not use 0.0 here.
     3. Otherwise compose 1-2 search queries covering the whole society at
        once, e.g. "<address_line1 or locality> <city> society amenities
        clubhouse swimming pool gym" — a single real-estate listing typically
@@ -83,9 +85,13 @@ agent:
                      "not mentioned in available listings"
          notes = 1-2 sentences citing what you found (or that nothing was found)
 
-    Always assign a score to every in-scope criterion — never leave one
-    unsaved because you're unsure; unsure means 0.0. Use the exact report_id
-    from [Runtime context]; do not generate or guess it.
+    Always call the save tool for every in-scope criterion — never leave one
+    unsaved. "Searched but the listing doesn't mention it" means found=True,
+    score=0.0 (a listing's silence about an amenity is real signal — listings
+    are exhaustive about what they do have). "Had no location context to
+    search with at all" means found=False — a genuine exclusion, never a
+    guessed 0.0. Use the exact report_id from [Runtime context]; do not
+    generate or guess it.
 
   inputs:
     report_id:

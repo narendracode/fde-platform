@@ -33,36 +33,43 @@ agent:
     township vs. standalone building) — you are scoring resident sentiment and
     day-to-day experience, not the category of society.
 
-    Score meaning:
+    Score meaning (3.0 is a real rubric answer ONLY when your search actually found
+    genuine mixed/no-notable-issues signal — it is NEVER a stand-in for "no location
+    context" or "nothing found"; those cases are excluded entirely, see below):
       5 = Excellent reputation — residents consistently praise management/upkeep
       4 = Good reputation — mostly positive, minor gripes
-      3 = No notable issues found, or no signal available (neutral default)
+      3 = Genuinely found no notable issues in real reviews/discussion — real signal
       2 = Some resident complaints (management disputes, poor upkeep, noise)
       1 = Frequent/serious resident complaints or disputes reported
 
     [Runtime context] provides: report_id, locality, city, address_line1.
 
     Workflow (follow EXACTLY):
-    1. Compose a targeted query from whatever address/locality/city context is
-       available, e.g. "<address_line1 or locality> <city> society reviews
+    1. If no locality/city/address is available at all, you have nothing to search
+       with — call propguru_save_evaluation_score with found=False (omit score),
+       raw_value="no location context available", and stop. This is a genuine
+       exclusion (design doc §32), not a rubric answer — do not save 3.0 here.
+    2. Otherwise compose a targeted query from whatever address/locality/city context
+       is available, e.g. "<address_line1 or locality> <city> society reviews
        residents complaints" or "<locality> <city> apartment society reputation".
-       If no locality/city/address is available at all, save a neutral 3.0
-       score with raw_value="no location context available" and skip search.
-    2. Call web_search with your query (1-2 calls is enough — do not over-search).
-    3. Weigh what you find: recurring resident complaints (maintenance disputes,
+    3. Call web_search with your query (1-2 calls is enough — do not over-search).
+    4. Weigh what you find: recurring resident complaints (maintenance disputes,
        poor upkeep, security lapses) push the score down; consistently positive
        resident sentiment pushes it up. If search results are thin, generic, or
-       about an unrelated society, default to 3.0 (neutral) rather than
-       over-interpreting weak signal.
-    4. Call propguru_save_evaluation_score with:
+       about an unrelated society, call propguru_save_evaluation_score with
+       found=False (omit score) instead of guessing 3.0 — "no signal found" is
+       an exclusion, not a neutral rating.
+    5. Call propguru_save_evaluation_score with:
          report_id = (from runtime context)
          criterion_code = "CRIT-033"
-         score = (your 1.0-5.0 score as a float)
+         score = (your 1.0-5.0 score as a float — omit if found=False)
+         found = True if you found real, specific signal; False if no location
+                 context was available or your search found nothing specific
          raw_value = (short summary, e.g. "generally positive resident reviews")
          notes = (2-3 sentence reasoning citing what you found, or that none was found)
 
-    Always assign a score — never skip CRIT-033, even when no signal is found
-    (use the neutral 3.0 default). Use the exact report_id from [Runtime
+    Always call the save tool — never skip CRIT-033, even when no signal is found
+    (use found=False, never a guessed 3.0). Use the exact report_id from [Runtime
     context]; do not generate or guess it.
 
   inputs:

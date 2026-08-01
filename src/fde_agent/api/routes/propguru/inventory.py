@@ -12,6 +12,7 @@ non-negotiable.
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -40,9 +41,14 @@ from fde_agent.db.session import get_session
 router = APIRouter(prefix="/api/v1/propguru/inventory", tags=["propguru-inventory"])
 
 # Whitelisted SELECT — `inventories` + the minimal locality/builder lookup chain
-# (inventory_societies -> localities -> micro_markets -> cities) only. NEVER join
-# customers, channel_partners financials, or any other table — that's where the
-# real PII (PAN, bank details, mobile numbers) lives in this MySQL dump.
+# (inventory_societies -> localities -> micro_markets -> cities) plus each
+# field's own small classification/lookup table (bhk, unit size, toilet type,
+# facing x2, registry status) only. NEVER join customers, channel_partners
+# financials, or any other table — that's where the real PII (PAN, bank
+# details, mobile numbers) lives in this MySQL dump. Design doc §35: these
+# additional joins are what let previously-"scraped" fields (unit size,
+# facing, registry status, parking, etc.) resolve deterministically from
+# MySQL's own data instead of a web search, whenever MySQL actually has them.
 _INVENTORY_SELECT = """
     SELECT
         i.inventory_id, i.inventory_name, i.inventory_description, i.flat_number,
@@ -53,7 +59,16 @@ _INVENTORY_SELECT = """
         i.society_tower_id,
         loc.name AS locality_name, mm.name AS micro_market_name, city.name AS city_name,
         i.inventory_status_id, st.display_name AS inventory_status_name,
-        i.is_duplicate, i.valuation_blocked_reason, i.updated_at AS mysql_updated_at
+        i.is_duplicate, i.valuation_blocked_reason, i.updated_at AS mysql_updated_at,
+        i.bhk_id, bhk.name AS bhk_name,
+        i.unit_size_id AS mysql_unit_size_id, usz.size AS unit_size_sqft,
+        i.toilet_id AS toilet_type_id, toilet.name AS toilet_type_name,
+        i.exit_facing_id AS exit_facing_id_mysql, exit_f.name AS exit_facing_name,
+        i.balcony_facing_id AS balcony_facing_id_mysql, balc_f.name AS balcony_facing_name,
+        i.registry_status_id AS registry_status_id_mysql, reg.name AS registry_status_name,
+        i.registry_maxima, i.last_registry_year, i.last_registry_month,
+        i.housing_listing_range, i.acre_99_listing_range,
+        i.open_parking, i.covered_parking
     FROM inventories i
     LEFT JOIN inventory_poc_types pt ON pt.id = i.poc_type_id
     LEFT JOIN inventory_societies soc ON soc.id = i.society_name_id
@@ -61,6 +76,12 @@ _INVENTORY_SELECT = """
     LEFT JOIN micro_markets mm ON mm.id = loc.micro_market_id
     LEFT JOIN cities city ON city.id = mm.city_id
     LEFT JOIN inventory_status_types st ON st.id = i.inventory_status_id
+    LEFT JOIN inventory_bhk_types bhk ON bhk.id = i.bhk_id
+    LEFT JOIN inventory_society_unit_sizes usz ON usz.id = i.unit_size_id
+    LEFT JOIN inventory_inventorytoilettype toilet ON toilet.id = i.toilet_id
+    LEFT JOIN inventory_facing_types exit_f ON exit_f.id = i.exit_facing_id
+    LEFT JOIN inventory_facing_types balc_f ON balc_f.id = i.balcony_facing_id
+    LEFT JOIN inventory_registry_status_types reg ON reg.id = i.registry_status_id
 """
 _INVENTORY_QUERY_ALL = text(_INVENTORY_SELECT)
 _INVENTORY_QUERY_ONE = text(_INVENTORY_SELECT + " WHERE i.inventory_id = :inventory_id")
@@ -122,6 +143,24 @@ def _reference_out(r: PropguruInventoryReference) -> dict[str, Any]:
         "mysql_updated_at": r.mysql_updated_at.isoformat() if r.mysql_updated_at else None,
         "synced_at": r.synced_at.isoformat() if r.synced_at else None,
         "sync_status": r.sync_status,
+        # Design doc §35 — real MySQL-resolved values for fields that used to
+        # be enrichment-only. Exposed under clear, unambiguous names here;
+        # MIRROR_FALLBACK_ENRICHMENT_FIELDS maps each enrichment field_name to
+        # the key below that holds its authoritative mirror value.
+        "bhk_id": r.bhk_id,
+        "bhk_name": r.bhk_name,
+        "unit_size_sqft": r.unit_size_sqft,
+        "toilet_type_name": r.toilet_type_name,
+        "exit_facing_name": r.exit_facing_name,
+        "balcony_facing_name": r.balcony_facing_name,
+        "registry_status_name": r.registry_status_name,
+        "registry_maxima": r.registry_maxima,
+        "last_registry_year": r.last_registry_year,
+        "last_registry_month": r.last_registry_month,
+        "housing_listing_range": r.housing_listing_range,
+        "acre_99_listing_range": r.acre_99_listing_range,
+        "open_parking": r.open_parking,
+        "covered_parking": r.covered_parking,
     }
 
 
@@ -147,6 +186,45 @@ def _apply_builder_enrichment_fallback(
         item["builder_source"] = "enrichment"
 
 
+def _apply_mirror_fallback_to_enrichment_display(result: dict[str, Any]) -> None:
+    """Design doc §35 — once a field becomes mirror-backed (real MySQL data),
+    the mirror value must win in the DISPLAY too, not just in future
+    `_compute_enrichment_todo` decisions. Without this, a field enriched via
+    web search *before* this fix (or before MySQL ever had the value) keeps
+    showing its old, possibly-wrong scraped value in `result["enrichment"]`
+    forever — exactly the live-reported bug (`unit_size_id` showing a vague
+    scraped society-wide size list when the exact unit's own size was sitting
+    in MySQL the whole time). This never touches the underlying
+    `propguru_inventory.enrichment` row (that historical record is left
+    alone) — it only overrides what THIS response shows, synthesizing a
+    mirror-sourced display entry whenever the mirror has a real value,
+    self-healing every future read with zero backfill/migration script
+    needed. `builder` is excluded — it already has its own dedicated,
+    differently-shaped fallback (`_apply_builder_enrichment_fallback`, mirror
+    empty -> use enrichment, the opposite direction from this function).
+    """
+    enrichment = result.setdefault("enrichment", {})
+    for field, mirror_key in MIRROR_FALLBACK_ENRICHMENT_FIELDS.items():
+        if field == "builder":
+            continue
+        mirror_value = result.get(mirror_key)
+        if not mirror_value:
+            continue
+        enrichment[field] = {
+            "id": None,
+            "inventory_id": result.get("inventory_id"),
+            "field_name": field,
+            "value": str(mirror_value),
+            "confidence": 1.0,
+            "source_url": None,
+            "source_type": "mysql_mirror",
+            "found": True,
+            "scraped_at": None,
+            "verified_by_analyst": False,
+            "verified_at": None,
+        }
+
+
 # The 14 fields propguru-enrichment-scraper is responsible for — kept here as
 # the one canonical list (mirrors ENRICHMENT_FIELD_LABELS' keys in
 # inventory.html and the field list in propguru-enrichment-scraper.yaml;
@@ -168,9 +246,39 @@ ALL_ENRICHMENT_FIELDS = (
     "sunlight_score",
     "builder",
 )
-# These three may already be populated directly from the CRM mirror (real
-# MySQL columns) rather than needing a web search at all.
-MIRROR_FALLBACK_ENRICHMENT_FIELDS = {"total_floor", "sunlight_score", "builder"}
+# Design doc §35 — a user-reported bad `unit_size_id` scrape (a vague
+# society-wide size list, when the exact unit's own size was already sitting
+# in MySQL via `inventories.unit_size_id`) traced back to a much larger gap:
+# nearly every one of these 14 fields already exists as a real, deterministic
+# MySQL column or FK lookup — only 3 (total_floor, sunlight_score, builder)
+# were ever actually wired into "mirror first, enrichment only if genuinely
+# missing." This maps each enrichment field_name to the _reference_out() dict
+# key that holds its resolved MySQL value — deliberately NOT the same key
+# name in most cases (e.g. "unit_size_id" -> "unit_size_sqft"), since the
+# reference row stores a clearly-named resolved value while the enrichment
+# taxonomy's field names are historically "_id"-suffixed even though they
+# hold descriptive text, not literal foreign keys (that naming predates this
+# fix and isn't worth renaming everywhere it's referenced).
+# `toilet_id` maps to a real column/lookup too, but `inventory_inventorytoilettype`
+# has zero rows in this dataset (verified live) — every toilet_id resolves to
+# None here, so this field remains effectively enrichment-only for THIS data,
+# not because the mechanism doesn't apply to it.
+MIRROR_FALLBACK_ENRICHMENT_FIELDS: dict[str, str] = {
+    "total_floor": "total_floor",
+    "sunlight_score": "sunlight_score",
+    "builder": "builder",
+    "toilet_id": "toilet_type_name",
+    "unit_size_id": "unit_size_sqft",
+    "exit_facing_id": "exit_facing_name",
+    "balcony_facing_id": "balcony_facing_name",
+    "registry_status_id": "registry_status_name",
+    "registry_maxima": "registry_maxima",
+    "last_registry_year": "last_registry_year",
+    "housing_listing_range": "housing_listing_range",
+    "acre_99_listing_range": "acre_99_listing_range",
+    "open_parking": "open_parking",
+    "covered_parking": "covered_parking",
+}
 
 
 def _compute_enrichment_todo(detail: dict[str, Any]) -> dict[str, str]:
@@ -189,8 +297,9 @@ def _compute_enrichment_todo(detail: dict[str, Any]) -> dict[str, str]:
     enrichment = detail.get("enrichment") or {}
     todo: dict[str, str] = {}
     for field in ALL_ENRICHMENT_FIELDS:
-        if field in MIRROR_FALLBACK_ENRICHMENT_FIELDS:
-            mirror_value = detail.get(field)
+        mirror_key = MIRROR_FALLBACK_ENRICHMENT_FIELDS.get(field)
+        if mirror_key:
+            mirror_value = detail.get(mirror_key)
             if mirror_value:
                 todo[field] = f"SKIP — already known from the CRM mirror: {mirror_value!r}"
                 continue
@@ -219,6 +328,24 @@ def _normalize_facing(raw: str | None) -> str | None:
     token = raw.strip().lower().replace("-", "_").replace(" ", "_")
     token = token.removesuffix("_facing").removesuffix("facing").strip("_")
     return token if token in _KNOWN_FACING_TOKENS else None
+
+
+def _bedrooms_from_bhk_name(bhk_name: str | None) -> int | None:
+    """Pure — design doc §35. propguru_properties.bedrooms was always None
+    for every inventory-sourced property (a documented gap since Phase 3) —
+    `inventories.bhk_id` was never even synced, let alone used. Parses the
+    resolved MySQL label (e.g. "3.5 BHK", "2 BHK") into a whole-number
+    bedroom count via floor — a documented approximation for half-BHK
+    configurations (a den/study is not a bedroom in this platform's model),
+    same "reasonable, documented approximation" precedent already used for
+    avg_price_per_sqft in the seed-sample market comps (design doc §11 Phase
+    4). Returns None for anything that doesn't parse, never a guess."""
+    if not bhk_name:
+        return None
+    match = re.match(r"\s*(\d+(?:\.\d+)?)", bhk_name)
+    if not match:
+        return None
+    return int(float(match.group(1)))
 
 
 # Which propguru_properties columns can be backfilled from which
@@ -297,6 +424,8 @@ async def _backfill_property_from_enrichment(
 
 def _row_to_values(row: Any) -> dict[str, Any]:
     price = row["initial_customer_asking_price"]
+    registry_maxima = row["registry_maxima"]
+    unit_size_sqft = row["unit_size_sqft"]
     return dict(
         inventory_id=row["inventory_id"],
         inventory_name=row["inventory_name"],
@@ -321,6 +450,27 @@ def _row_to_values(row: Any) -> dict[str, Any]:
         is_duplicate=bool(row["is_duplicate"]),
         valuation_blocked_reason=row["valuation_blocked_reason"],
         mysql_updated_at=row["mysql_updated_at"],
+        # Design doc §35 — real MySQL columns/lookups most of the platform
+        # was treating as "needs a web search" for. See MIRROR_FALLBACK_ENRICHMENT_FIELDS.
+        bhk_id=row["bhk_id"],
+        bhk_name=row["bhk_name"],
+        mysql_unit_size_id=row["mysql_unit_size_id"],
+        unit_size_sqft=float(unit_size_sqft) if unit_size_sqft is not None else None,
+        toilet_type_id=row["toilet_type_id"],
+        toilet_type_name=row["toilet_type_name"],
+        exit_facing_id_mysql=row["exit_facing_id_mysql"],
+        exit_facing_name=row["exit_facing_name"],
+        balcony_facing_id_mysql=row["balcony_facing_id_mysql"],
+        balcony_facing_name=row["balcony_facing_name"],
+        registry_status_id_mysql=row["registry_status_id_mysql"],
+        registry_status_name=row["registry_status_name"],
+        registry_maxima=float(registry_maxima) if registry_maxima is not None else None,
+        last_registry_year=row["last_registry_year"],
+        last_registry_month=row["last_registry_month"],
+        housing_listing_range=row["housing_listing_range"],
+        acre_99_listing_range=row["acre_99_listing_range"],
+        open_parking=row["open_parking"],
+        covered_parking=row["covered_parking"],
         synced_at=datetime.now(UTC),
         sync_status="synced",
     )
@@ -476,6 +626,49 @@ def evaluate_inventory_readiness(
     return {"ready": True, "status": "ready", "reason": None}
 
 
+# ── Mandatory derive-agent gate (design doc §32) ────────────────────────────
+# Single source of truth for "which agent owns which criteria," used by the
+# hard gate on trigger_evaluation (deals.py) and by evaluation.html's
+# pre-flight checklist. Previously this mapping existed only implicitly and
+# duplicated (frontend-only) as MANUAL_SCORERS/RESEARCH_SCORERS in
+# evaluation.html — collapsed into this one server-side map.
+DERIVE_AGENT_CRITERIA: dict[str, list[str]] = {
+    "propguru-amenity-scorer": [f"CRIT-{i:03d}" for i in range(1, 11)],
+    "propguru-society-facility-scorer": [
+        "CRIT-024",
+        "CRIT-025",
+        "CRIT-026",
+        "CRIT-027",
+        "CRIT-028",
+        "CRIT-029",
+        "CRIT-030",
+    ],
+    "propguru-vastu-scorer": ["CRIT-031"],
+    "propguru-builder-scorer": ["CRIT-032"],
+    "propguru-society-scorer": ["CRIT-033"],
+    "propguru-water-scorer": ["CRIT-034"],
+}
+
+
+def evaluate_derive_agent_readiness(attempted_criterion_codes: set[str]) -> dict[str, Any]:
+    """Pure — the mandatory gate behind design doc §32. `attempted_criterion_codes`
+    is every criterion_code with AT LEAST ONE row in propguru_evaluation_scores
+    for the deal's current draft report — found=True or found=False both count,
+    since a row's mere existence (regardless of what it found) means the agent
+    that owns it was genuinely attempted. Returns which of the 6 derive agents
+    have zero rows yet for every criterion they own (never attempted at all) —
+    a partial run (some but not all owned codes attempted) still counts as
+    "attempted," since real-world agent runs can legitimately skip
+    analyst-locked criteria (see each agent's own skip logic).
+    """
+    missing_agents = [
+        agent_name
+        for agent_name, codes in DERIVE_AGENT_CRITERIA.items()
+        if not any(code in attempted_criterion_codes for code in codes)
+    ]
+    return {"ready": not missing_agents, "missing_agents": missing_agents}
+
+
 async def _run_sync(
     pg_session: AsyncSession,
     mysql_session: AsyncSession,
@@ -549,10 +742,11 @@ _AUTO_ENRICH_AGENT_NAME = "propguru-enrichment-scraper"
 async def _auto_enrich_inventories(
     pg_session: AsyncSession, inventory_ids: list[str]
 ) -> dict[str, Any]:
-    """Queue an enrichment run for each inventory_id — the same dispatch the
-    manual "Enrich" button's endpoint performs (POST /agents/{name}/run/async),
-    just called in-process instead of over HTTP, and for many inventories at
-    once. Fail-open: if the enrichment agent isn't registered/active yet (the
+    """Queue a deterministic per-field enrichment run (design doc §33.6) for
+    each inventory_id — the same dispatch the manual "Enrich" button's
+    endpoint performs (POST /inventory/{id}/enrichment/run), just called
+    in-process instead of over HTTP, and for many inventories at once.
+    Fail-open: if the enrichment agent isn't registered/active yet (the
     one-time setup CLAUDE.md documents), this skips queuing entirely rather
     than raising — a sync call should never fail because of an unrelated
     agent-activation gap."""
@@ -571,14 +765,14 @@ async def _auto_enrich_inventories(
             ),
         }
 
-    from fde_agent.queue.tasks import run_agent_task
+    from fde_agent.queue.tasks import run_enrichment_fields_task
 
     queued = 0
     for inv_id in inventory_ids:
         run = AgentRun(
             agent_id=agent.id,
             input={
-                "message": "Enrich this inventory record.",
+                "message": "Enrich this inventory record (deterministic per-field orchestration).",
                 "extra_context": {"inventory_id": inv_id},
             },
             status="pending",
@@ -586,12 +780,7 @@ async def _auto_enrich_inventories(
         pg_session.add(run)
         await pg_session.flush()
 
-        task = run_agent_task.delay(
-            run_id=str(run.id),
-            agent_name=_AUTO_ENRICH_AGENT_NAME,
-            user_message="Enrich this inventory record.",
-            extra_context={"inventory_id": inv_id},
-        )
+        task = run_enrichment_fields_task.delay(run_id=str(run.id), inventory_id=inv_id)
         run.task_id = task.id
         queued += 1
 
@@ -722,6 +911,12 @@ async def create_deal_from_inventory(
         total_floors=ref.total_floor,
         building_age_years=ref.society_age_years,
         builder=ref.builder,
+        # Design doc §35 — bedrooms/carpet_area_sqft were always None on every
+        # inventory-sourced property (documented gap since Phase 3: bhk_id/
+        # unit_size_id were never synced at all). Both now come straight from
+        # MySQL's own deterministic columns via the mirror, not a guess.
+        bedrooms=_bedrooms_from_bhk_name(ref.bhk_name),
+        carpet_area_sqft=ref.unit_size_sqft,
         latitude=lat,
         longitude=lon,
         source_inventory_id=inventory_id,
@@ -1102,12 +1297,23 @@ async def get_inventory_detail(
     result["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
     builder_enrichment_value = result["enrichment"].get("builder", {}).get("value")
     _apply_builder_enrichment_fallback(result, builder_enrichment_value)
+    # Design doc §35 — mirror wins over any stale/wrong past scrape for
+    # fields that are now mirror-backed (must run after the builder fallback
+    # above, which is a different, one-off case already handled).
+    _apply_mirror_fallback_to_enrichment_display(result)
     # Pre-computed SKIP/ATTEMPT per field (design doc §31) — this is what
     # propguru_get_inventory_details (the enrichment agent's own tool) reads
     # so it never has to judge "is this field already known" from raw data
     # itself. Computed AFTER the builder fallback above so it sees the same
     # effective builder value a human reading this response would.
     result["enrichment_todo"] = _compute_enrichment_todo(result)
+    # Readiness (design doc §32) — same pure check the list view and the
+    # mandatory evaluate gate use, computed here from the rows already
+    # fetched above rather than a second query, so the evaluation page's
+    # pre-flight checklist can show a real enrichment status inline.
+    found_rows = [e for e in enrichment_rows if e.found]
+    most_recent = max((e.scraped_at for e in found_rows), default=None)
+    result["readiness"] = evaluate_inventory_readiness(len(found_rows), most_recent)
     return result
 
 
@@ -1233,6 +1439,75 @@ async def save_inventory_enrichment(
     await session.commit()
     await session.refresh(row)
     return _enrichment_out(row)
+
+
+@router.post("/{inventory_id}/enrichment/run")
+async def run_enrichment_for_inventory(
+    inventory_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Trigger enrichment for ALL still-missing fields of one inventory,
+    via deterministic per-field orchestration (design doc §33.6) — this is
+    what the "▶ Enrich" button now calls, replacing a direct
+    POST /agents/propguru-enrichment-scraper/run/async call. The single
+    multi-field agent run that endpoint used to trigger repeatedly,
+    unpredictably batched all its searches before any of its saves despite
+    an explicit prompt instruction not to (see design doc §33) — looping
+    over fields in Python and invoking one fresh, single-field-scoped agent
+    call per field removes that judgment call from the LLM entirely, rather
+    than trying to word a prompt around it again.
+
+    Creates exactly one AgentRun (same as the old direct-agent-call path),
+    so GET /api/v1/runs/{run_id} polling in the UI is unchanged.
+    """
+    ref = (
+        await session.execute(
+            select(PropguruInventoryReference).where(
+                PropguruInventoryReference.inventory_id == inventory_id
+            )
+        )
+    ).scalar_one_or_none()
+    if not ref:
+        raise HTTPException(
+            status_code=404, detail=f"Inventory '{inventory_id}' not found in the synced mirror"
+        )
+
+    agent = (
+        await session.execute(select(Agent).where(Agent.name == "propguru-enrichment-scraper"))
+    ).scalar_one_or_none()
+    if not agent:
+        raise HTTPException(
+            status_code=404,
+            detail="Agent 'propguru-enrichment-scraper' not registered. "
+            "POST /api/v1/agents/register first.",
+        )
+    if not agent.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Agent 'propguru-enrichment-scraper' is not active. "
+            "Activate it via PATCH /api/v1/agents/propguru-enrichment-scraper/activate.",
+        )
+
+    run = AgentRun(
+        agent_id=agent.id,
+        status="pending",
+        input={
+            "message": "Enrich this inventory record (deterministic per-field orchestration).",
+            "extra_context": {"inventory_id": inventory_id},
+        },
+    )
+    session.add(run)
+    await session.commit()
+    await session.refresh(run)
+
+    from fde_agent.queue.tasks import run_enrichment_fields_task
+
+    task = run_enrichment_fields_task.delay(run_id=str(run.id), inventory_id=inventory_id)
+    run.task_id = task.id
+    await session.commit()
+
+    return {"run_id": str(run.id), "task_id": task.id, "status": "queued"}
 
 
 @router.patch("/{inventory_id}/enrichment/{field_name}/verify")
