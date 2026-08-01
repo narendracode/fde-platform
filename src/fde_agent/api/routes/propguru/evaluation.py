@@ -18,7 +18,7 @@ from fde_agent.agent.propguru_bre import (
     effect_summary,
     match_rules,
 )
-from fde_agent.agent.propguru_geo import score_location_criteria
+from fde_agent.agent.propguru_geo import geocode_with_fallback, score_location_criteria
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
     Agent,
@@ -52,6 +52,21 @@ RESALE_MARGIN_PCT = 0.20  # listing Z = Y * (1 + this) — a PRELIMINARY resale/
 # a separate transaction from the acquisition X/Y range (confirmed with user, not a
 # negotiation buffer on the acquisition price). Placeholder until real refurbishment
 # cost and resale-market data exist (see design doc §7.3 / a future use case).
+
+# The 9 distance-based LOCATION criteria pre_evaluate can score deterministically
+# from geocoded coordinates (Phase 8) — CRIT-019 (Bus Connectivity) is scale_1_5,
+# not distance-based, and is never in this list (always propguru-scorer's job).
+_LOCATION_DISTANCE_CODES = [
+    "CRIT-011",
+    "CRIT-012",
+    "CRIT-013",
+    "CRIT-014",
+    "CRIT-015",
+    "CRIT-016",
+    "CRIT-017",
+    "CRIT-018",
+    "CRIT-020",
+]
 
 
 def normalize_score(score: float, scoring_type: str) -> float:
@@ -367,6 +382,35 @@ async def pre_evaluate(
                 )
             ).all()
         }
+        # Design doc §39 follow-up: the "skip already-scored criteria" reuse
+        # above was built when geocoding was a single, never-retried attempt
+        # at deal intake (Phase 8) — a found=false LOCATION row was
+        # permanently correct once written, so skipping it forever on re-runs
+        # was harmless. §39 made geocoding retried on every pre_evaluate call,
+        # so a stale found=false LOCATION row can now become wrong the moment
+        # coordinates are successfully backfilled — without this, the retry
+        # below geocodes the property and finds real POIs, but the scores
+        # never get written because their codes are already "scored" (with
+        # nothing). Only clears agent-sourced, found=false LOCATION rows —
+        # never touches a found=true score or an analyst-entered one.
+        stale_location_rows = (
+            await session.execute(
+                select(PropguruEvaluationScore, PropguruEvaluationCriteria.criterion_code)
+                .join(
+                    PropguruEvaluationCriteria,
+                    PropguruEvaluationScore.criterion_id == PropguruEvaluationCriteria.id,
+                )
+                .where(PropguruEvaluationScore.report_id == report.id)
+                .where(PropguruEvaluationCriteria.criterion_code.in_(_LOCATION_DISTANCE_CODES))
+                .where(PropguruEvaluationScore.found.is_(False))
+                .where(PropguruEvaluationScore.source == "agent")
+            )
+        ).all()
+        for stale_row, stale_code in stale_location_rows:
+            already_scored_codes.discard(stale_code)
+            await session.delete(stale_row)
+        if stale_location_rows:
+            await session.flush()
     else:
         report = PropguruEvaluationReport(
             deal_id=deal.id,
@@ -513,29 +557,58 @@ async def pre_evaluate(
     # doc §11 Phase 8 for the measured latency trade-off and why this isn't
     # cached across re-evaluations of the same property (consistent with the
     # same trade-off already accepted for Vastu scoring in Phase 0).
-    _LOCATION_DISTANCE_CODES = [
-        "CRIT-011",
-        "CRIT-012",
-        "CRIT-013",
-        "CRIT-014",
-        "CRIT-015",
-        "CRIT-016",
-        "CRIT-017",
-        "CRIT-018",
-        "CRIT-020",
-    ]
+    # (_LOCATION_DISTANCE_CODES is now a module-level constant, defined above
+    # near MAX_PREMIUM_PCT — also reused by the stale-row-clearing logic above.)
+    # Design doc §39 — geocoding at deal intake (create_deal_from_inventory)
+    # is a single, fail-open, never-retried attempt (Phase 8) — a property
+    # whose intake-time geocode failed used to stay ungeocoded forever, with
+    # all 9 LOCATION criteria permanently excluded ("no geocoded
+    # coordinates") even though the locality/city clearly exists and would
+    # geocode fine on its own. Retried here, every time pre_evaluate runs
+    # (idempotent, cheap when it's already succeeded — lat/long are simply
+    # already set and this whole block is skipped), using the same
+    # progressively-coarser fallback cascade as intake. Only possible for
+    # inventory-sourced properties (source_inventory_id set) — a manually-
+    # created property has no locality/society reference row to look up.
+    geocode_precision: str | None = None
+    if prop.latitude is None and prop.longitude is None and prop.source_inventory_id:
+        ref_for_geo = (
+            await session.execute(
+                select(PropguruInventoryReference).where(
+                    PropguruInventoryReference.inventory_id == prop.source_inventory_id
+                )
+            )
+        ).scalar_one_or_none()
+        if ref_for_geo:
+            try:
+                coords, geocode_precision = await geocode_with_fallback(
+                    ref_for_geo.society_name,
+                    ref_for_geo.micro_market_name,
+                    ref_for_geo.locality_name,
+                    ref_for_geo.city_name,
+                )
+                if coords:
+                    prop.latitude, prop.longitude = coords
+            except Exception:
+                pass  # fail-open — never let a geocoding retry block pre_evaluate
+
     location_scored_codes: list[str] = []
     if prop.latitude is not None and prop.longitude is not None:
         try:
             location_results = await score_location_criteria(prop.latitude, prop.longitude)
         except Exception:
             location_results = {}
+        precision_note = (
+            f" (approximate — geocoded at {geocode_precision} level, not building-exact)"
+            if geocode_precision and geocode_precision != "society"
+            else ""
+        )
         for code, result in location_results.items():
             await _save(
                 code,
                 result["score"],
                 result["raw_value"],
-                f"Deterministic (geocoded, Phase 8): {result['raw_value']}",
+                f"Deterministic (geocoded, Phase 8): {result['raw_value']}{precision_note}",
             )
             location_scored_codes.append(code)
         for code in _LOCATION_DISTANCE_CODES:
@@ -545,7 +618,13 @@ async def pre_evaluate(
                 )
     else:
         for code in _LOCATION_DISTANCE_CODES:
-            await _save(code, None, "unknown", "Property has no geocoded coordinates", found=False)
+            await _save(
+                code,
+                None,
+                "unknown",
+                "Property has no geocoded coordinates (attempted, no address string resolved)",
+                found=False,
+            )
 
     await session.commit()
     await session.refresh(report)

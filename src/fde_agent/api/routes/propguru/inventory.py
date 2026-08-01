@@ -23,7 +23,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from fde_agent.agent.propguru_geo import geocode_address
+from fde_agent.agent.propguru_geo import geocode_with_fallback
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.api.routes.propguru.master import get_or_create_cp_anchor
 from fde_agent.db.models import (
@@ -924,21 +924,23 @@ async def create_deal_from_inventory(
             "deal_code": existing_deal.deal_code if existing_deal else None,
         }
 
-    # Geocode once, at intake (Phase 8, design doc §5.3/§9.3) — cheap (~1-2s,
-    # one Nominatim call) and cached on the property forever. Fail-open: a
-    # geocoding miss never blocks deal creation, latitude/longitude just stay
-    # None (matching how every other optional field here degrades).
+    # Geocode once, at intake (Phase 8, design doc §5.3/§9.3), via a
+    # progressively-coarser fallback cascade (design doc §39) rather than one
+    # single society-level attempt — Nominatim's free-text matching is
+    # sensitive to exact phrasing, and a society-level query can fail even
+    # when the surrounding micro-market/locality/city clearly geocodes. Fail-
+    # open: a geocoding miss (every level of the cascade) never blocks deal
+    # creation, latitude/longitude just stay None (matching how every other
+    # optional field here degrades) — pre_evaluate retries this later.
     lat, lon = None, None
-    geocode_query = ", ".join(
-        p for p in (ref.society_name, ref.locality_name, ref.city_name, "India") if p
-    )
-    if geocode_query:
-        try:
-            coords = await geocode_address(geocode_query)
-            if coords:
-                lat, lon = coords
-        except Exception:
-            pass  # never let a geocoding failure block deal creation
+    try:
+        coords, _precision = await geocode_with_fallback(
+            ref.society_name, ref.micro_market_name, ref.locality_name, ref.city_name
+        )
+        if coords:
+            lat, lon = coords
+    except Exception:
+        pass  # never let a geocoding failure block deal creation
 
     prop = PropguruProperty(
         property_code=_property_code_for(inventory_id),
