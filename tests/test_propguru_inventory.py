@@ -33,6 +33,9 @@ from fde_agent.api.routes.propguru.inventory import (
     _normalize_facing,
     _paginate_items,
     _property_code_for,
+    _society_name_tokens,
+    _validate_enrichment_society_match,
+    _validate_enrichment_source,
     evaluate_derive_agent_readiness,
     evaluate_inventory_readiness,
 )
@@ -570,6 +573,185 @@ class TestNormalizeEnrichmentWrite:
 
     def test_none_value_with_found_false_stays_not_found(self):
         assert _normalize_enrichment_write(None, False) == (None, False)
+
+
+class TestValidateEnrichmentSource:
+    """Design doc §42 — housing_listing_range/acre_99_listing_range are tied
+    to a SPECIFIC source site by definition, not just a preferred one. Caught
+    live: the enrichment agent saved the same 99acres-sourced price into
+    both fields for the same inventory, because nothing checked the
+    source_url domain matched the field's required site before saving."""
+
+    def test_matching_domain_passes_through(self):
+        result = _validate_enrichment_source(
+            "housing_listing_range", "₹75L - ₹1.6Cr", True, "https://housing.com/somewhere"
+        )
+        assert result == ("₹75L - ₹1.6Cr", True)
+
+    def test_wrong_domain_forced_to_not_found(self):
+        # The exact bug caught live: a 99acres URL saved into the
+        # housing.com-specific field.
+        result = _validate_enrichment_source(
+            "housing_listing_range", "₹75L - ₹1.6Cr", True, "https://www.99acres.com/some-listing"
+        )
+        assert result == (None, False)
+
+    def test_missing_source_url_forced_to_not_found(self):
+        result = _validate_enrichment_source("housing_listing_range", "₹75L - ₹1.6Cr", True, None)
+        assert result == (None, False)
+
+    def test_99acres_field_rejects_housing_com_url(self):
+        # The reverse mismatch must also be caught, not just the one observed live.
+        result = _validate_enrichment_source(
+            "acre_99_listing_range", "₹75L - ₹1.6Cr", True, "https://housing.com/somewhere"
+        )
+        assert result == (None, False)
+
+    def test_99acres_field_accepts_99acres_url(self):
+        result = _validate_enrichment_source(
+            "acre_99_listing_range", "₹75L - ₹1.6Cr", True, "https://www.99acres.com/some-listing"
+        )
+        assert result == ("₹75L - ₹1.6Cr", True)
+
+    def test_field_with_no_required_domain_is_untouched(self):
+        # e.g. total_floor has no site restriction at all.
+        result = _validate_enrichment_source(
+            "total_floor", "20", True, "https://www.magicbricks.com/somewhere"
+        )
+        assert result == ("20", True)
+
+    def test_already_not_found_is_left_alone(self):
+        # found=False with no value — nothing to validate a source against.
+        result = _validate_enrichment_source("housing_listing_range", None, False, None)
+        assert result == (None, False)
+
+    def test_case_insensitive_domain_match(self):
+        result = _validate_enrichment_source(
+            "housing_listing_range", "₹75L - ₹1.6Cr", True, "https://Housing.COM/somewhere"
+        )
+        assert result == ("₹75L - ₹1.6Cr", True)
+
+
+class TestSocietyNameTokens:
+    def test_splits_and_lowercases(self):
+        assert _society_name_tokens("Birla Navya Amoda 2") == ["birla", "navya", "amoda", "2"]
+
+    def test_drops_stopwords(self):
+        assert _society_name_tokens("The Gaur City by Gaurs") == ["gaur", "city", "gaurs"]
+
+    def test_drops_single_char_noise(self):
+        assert _society_name_tokens("Gaur - 11th Avenue") == ["gaur", "11th", "avenue"]
+
+    def test_ordinal_and_avenue_both_kept(self):
+        # Real sibling-society case from the live dataset — "avenue" alone
+        # isn't distinguishing (5 different Gaur "Avenue" societies exist),
+        # but it must still be a required token, not dropped.
+        assert _society_name_tokens("Gaur 14th Avenue") == ["gaur", "14th", "avenue"]
+
+
+class TestValidateEnrichmentSocietyMatch:
+    """Design doc §43 — a source can be on the right site (§42 already
+    covers that) and still describe a DIFFERENT sibling project under the
+    same shared builder brand. Caught live: 'Birla Navya Amoda 2' enrichment
+    accepted a 99acres page for 'Birla Navya Avik' (different project,
+    same brand) and a RERA page for 'Birla Navya' in Sector 71 (different
+    sector entirely) — both genuinely about 'Birla Navya' something, wrong
+    specific project either way."""
+
+    SOCIETY = "Birla Navya Amoda 2"
+
+    def test_correct_project_url_passes_through(self):
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "unit_size_id",
+            "876 - 3878 sqft",
+            True,
+            "https://birlahomes.co.in/birla-navya-amoda-2-gurugram",
+        )
+        assert result == ("876 - 3878 sqft", True)
+
+    def test_sibling_project_url_forced_to_not_found(self):
+        # The exact bug caught live: a 99acres page for "Avik" (a different
+        # Birla Navya phase), not "Amoda 2".
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "acre_99_listing_range",
+            "₹4.36 Cr - ₹6.68 Cr",
+            True,
+            "https://www.99acres.com/birla-navya-avik-sector-63a-gurgaon-npxid-r409743",
+        )
+        assert result == (None, False)
+
+    def test_wrong_sector_same_brand_forced_to_not_found(self):
+        # The second bug caught live: a RERA page for "Birla Navya" in
+        # Sector 71 — same brand, no "amoda" token anywhere.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "registry_status_id",
+            "Registered",
+            True,
+            "https://sitesetu.app/rera/delhi/delhi/birla-navya",
+        )
+        assert result == (None, False)
+
+    def test_builder_field_is_exempt(self):
+        # Builder is legitimately brand-level — shared across every sibling
+        # project under "Birla Navya" — so a generic brand page is a valid
+        # source for this one field specifically.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "builder",
+            "Birla Estates Private Limited",
+            True,
+            "https://www.birlaestates.com/birla-navya-gurugram",
+        )
+        assert result == ("Birla Estates Private Limited", True)
+
+    def test_generic_brand_page_rejected_for_non_exempt_field(self):
+        # The same generic page is NOT good enough for a project-specific
+        # fact like total_floor, which can genuinely differ between siblings.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "total_floor",
+            "4",
+            True,
+            "https://www.birlaestates.com/birla-navya-gurugram",
+        )
+        assert result == (None, False)
+
+    def test_already_not_found_left_alone(self):
+        result = _validate_enrichment_society_match(self.SOCIETY, "total_floor", None, False, None)
+        assert result == (None, False)
+
+    def test_unknown_society_name_is_a_noop(self):
+        # No society context to check against — pass through rather than
+        # blocking every save for a property whose reference row is thin.
+        result = _validate_enrichment_society_match(
+            None, "total_floor", "20", True, "https://example.com/anything"
+        )
+        assert result == ("20", True)
+
+    def test_real_gaur_sibling_collision_correctly_distinguished(self):
+        # Real data from the live dataset: "Gaur 11th Avenue" vs "Gaur 14th
+        # Avenue" are different societies sharing 2 of 3 tokens.
+        result = _validate_enrichment_society_match(
+            "Gaur 14th Avenue",
+            "total_floor",
+            "20",
+            True,
+            "https://www.99acres.com/gaur-11th-avenue-sector-16c-greater-noida-npxid-r112719",
+        )
+        assert result == (None, False)
+
+    def test_real_gaur_matching_url_passes(self):
+        result = _validate_enrichment_society_match(
+            "Gaur 11th Avenue",
+            "total_floor",
+            "20",
+            True,
+            "https://www.99acres.com/gaur-11th-avenue-sector-16c-greater-noida-npxid-r112719",
+        )
+        assert result == ("20", True)
 
 
 class TestComputeEnrichmentTodo:

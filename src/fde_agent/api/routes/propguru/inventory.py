@@ -437,6 +437,110 @@ def _normalize_enrichment_write(value: str | None, found: bool) -> tuple[str | N
     return (stripped, found and bool(stripped))
 
 
+# Design doc §42 — two enrichment fields are tied to a SPECIFIC source site by
+# definition, not just a preferred one: housing_listing_range means "the price
+# as listed on housing.com," acre_99_listing_range means "the price as listed
+# on 99acres" — the two sites can and do list different prices for the same
+# unit, which is the entire reason there are two separate fields. Confirmed
+# live 2026-08-01: the enrichment agent saved the SAME 99acres-sourced price
+# into both fields for the same inventory (ITRA4537) — its query construction
+# never restricted the search to the field's required site, so a generic
+# search just surfaced whichever site ranked highest (99acres, for that
+# society), and nothing checked the mismatch before saving.
+_ENRICHMENT_FIELD_REQUIRED_SOURCE_DOMAIN: dict[str, str] = {
+    "housing_listing_range": "housing.com",
+    "acre_99_listing_range": "99acres.com",
+}
+
+
+def _validate_enrichment_source(
+    field_name: str, value: str | None, found: bool, source_url: str | None
+) -> tuple[str | None, bool]:
+    """Pure — the code-level guardrail behind design doc §42. If field_name
+    requires a specific source site and source_url doesn't match it, the
+    save is coerced to found=False/value=None regardless of what the caller
+    reported. A wrong-site value is worse than no value here — it silently
+    answers a different question than the field represents, not just a
+    lower-confidence version of the right answer. Only applies when found is
+    already True and a real value exists (found=False saves pass through
+    unchanged); fields with no required domain are untouched."""
+    if not found or value is None:
+        return value, found
+    required_domain = _ENRICHMENT_FIELD_REQUIRED_SOURCE_DOMAIN.get(field_name)
+    if not required_domain:
+        return value, found
+    if not source_url or required_domain not in source_url.lower():
+        return None, False
+    return value, found
+
+
+# Design doc §43 — a different, subtler entity-mismatch bug than §42: the
+# domain can be exactly right and the source can still describe a DIFFERENT
+# sibling project under the same shared builder/brand name. Confirmed live
+# 2026-08-01 on "Birla Navya Amoda 2" (Sector 63A, Gurugram) — a real
+# multi-phase development where "Birla Navya" alone matches several distinct
+# projects (Avik, Amoda I, Amoda II, ...) across different sectors. The
+# enrichment agent saved a 99acres price sourced from a page for "Birla Navya
+# AVIK" (a different sibling project) and a RERA registration status sourced
+# from a page for "Birla Navya" in Sector 71 (a different sector entirely) —
+# both pages are genuinely about "Birla Navya" something, on the correct
+# site, just the wrong specific project. This is NOT unique to this one
+# property: the same live dataset has 6 different "Gaur"-branded sibling
+# societies (Gaur 11th/14th/4th Avenue, Gaur City, Gaur City 7th Avenue, Gaur
+# Grandeur) across 38 real inventory rows, so this is a systemic risk, not a
+# one-off.
+#
+# `builder` is deliberately exempt — the builder/developer company is
+# legitimately shared across every sibling project under the same brand (all
+# Birla Navya phases are built by Birla Estates), so a builder-level source
+# page is a genuinely valid source for that one field, unlike every other
+# field here, which is a fact specific to the one unit/society being enriched.
+_ENRICHMENT_STOPWORDS = frozenset({"the", "a", "an", "of", "by", "in", "at", "and", "phase"})
+_SOCIETY_MATCH_EXEMPT_FIELDS = frozenset({"builder"})
+
+
+def _society_name_tokens(society_name: str) -> list[str]:
+    """Pure — split a society name into normalized, non-trivial tokens for
+    the source-match check below. Splits on any non-alphanumeric character
+    (spaces, hyphens, etc.), lowercases, and drops stopwords and short
+    alphabetic fragments — but NOT short numeric tokens, since a single
+    digit is often exactly the distinguishing part of a society name (e.g.
+    the "2" in "Amoda 2") and must never be silently dropped as noise."""
+    raw = re.split(r"[^a-z0-9]+", society_name.lower())
+    return [t for t in raw if t and (t.isdigit() or len(t) >= 2) and t not in _ENRICHMENT_STOPWORDS]
+
+
+def _validate_enrichment_society_match(
+    society_name: str | None,
+    field_name: str,
+    value: str | None,
+    found: bool,
+    source_url: str | None,
+) -> tuple[str | None, bool]:
+    """Pure — the code-level guardrail behind design doc §43. Requires EVERY
+    non-stopword token of the actual society name to appear in the
+    source_url before a save is trusted, for every field except `builder`
+    (see module comment above). A source describing a same-brand sibling
+    project is worse than no source at all here — it silently answers a
+    question about a DIFFERENT property, not a lower-confidence version of
+    the right answer, the same "wrong data is worse than missing data"
+    principle as _validate_enrichment_source (§42). Deliberately strict —
+    a genuinely ambiguous source (e.g. missing just one distinguishing
+    token) is rejected rather than guessed at; a caller can always retry.
+    No-op if society_name is unknown or field_name is exempt."""
+    if not found or value is None:
+        return value, found
+    if field_name in _SOCIETY_MATCH_EXEMPT_FIELDS or not society_name:
+        return value, found
+    tokens = _society_name_tokens(society_name)
+    if not tokens:
+        return value, found
+    url = (source_url or "").lower()
+    if not source_url or not all(t in url for t in tokens):
+        return None, False
+    return value, found
+
+
 async def _backfill_property_from_enrichment(
     session: AsyncSession, inventory_id: str, field_name: str, value: str | None
 ) -> None:
@@ -1392,14 +1496,6 @@ async def save_inventory_enrichment(
     value (§5.2). An analyst-verified field is protected from being silently
     overwritten by a later scrape — same discipline as source='analyst' scores
     elsewhere in this app."""
-    # Guardrail, not just a prompt instruction (design doc §30) — caught live:
-    # the enrichment agent, told to call this with found=false and value
-    # omitted when nothing was found, instead sometimes called it with
-    # found=true (the default) and value="" for the same case. Trusting the
-    # agent to always pass `found` correctly isn't robust enough on its own —
-    # see _normalize_enrichment_write.
-    effective_value, effective_found = _normalize_enrichment_write(req.value, req.found)
-
     ref = (
         await session.execute(
             select(PropguruInventoryReference).where(
@@ -1411,6 +1507,27 @@ async def save_inventory_enrichment(
         raise HTTPException(
             status_code=404, detail=f"Inventory '{inventory_id}' not found in the synced mirror"
         )
+
+    # Guardrail 1, design doc §30 — caught live: the enrichment agent, told
+    # to call this with found=false and value omitted when nothing was
+    # found, instead sometimes called it with found=true (the default) and
+    # value="" for the same case. Trusting the agent to always pass `found`
+    # correctly isn't robust enough on its own — see _normalize_enrichment_write.
+    effective_value, effective_found = _normalize_enrichment_write(req.value, req.found)
+    # Guardrail 2, design doc §42 — a value sourced from the wrong SITE for a
+    # site-specific field (housing_listing_range/acre_99_listing_range) is
+    # coerced to not-found rather than accepted as-is.
+    effective_value, effective_found = _validate_enrichment_source(
+        req.field_name, effective_value, effective_found, req.source_url
+    )
+    # Guardrail 3, design doc §43 — a value sourced from the right site but
+    # describing a DIFFERENT sibling project under the same shared brand
+    # (e.g. "Birla Navya Avik" instead of "Birla Navya Amoda 2") is also
+    # coerced to not-found. Runs last so all three compose correctly
+    # regardless of which invalid combination a caller sends.
+    effective_value, effective_found = _validate_enrichment_society_match(
+        ref.society_name, req.field_name, effective_value, effective_found, req.source_url
+    )
 
     existing = (
         await session.execute(

@@ -27,7 +27,7 @@ agent:
     live evidence showed it once saved a sqft/area value into a field that's
     supposed to hold a price range, because nothing told it which of two
     numbers on the same listing page the field actually wanted.
-  version: "2.2.0"
+  version: "2.4.0"
   companies: [propguru]
 
   model:
@@ -91,6 +91,44 @@ agent:
        only as read-only context, e.g. to help you judge whether a search
        result is actually about the right property — never as pieces to
        reassemble into a new query string.)
+
+       EXCEPTION for the two fields that name a specific source site —
+       "housing_listing_range" (housing.com) and "acre_99_listing_range"
+       (99acres) — append that site's name as an extra keyword to your
+       query, e.g. "<location_query_prefix> listing price housing.com" or
+       "<location_query_prefix> listing price 99acres". This matters
+       concretely: confirmed live that a plain, unrestricted query for
+       "housing_listing_range" surfaced a 99acres result, and the agent
+       saved that 99acres price into the housing.com field — the two sites
+       list different prices for the same unit, which is exactly why these
+       are two separate fields, so a value from the wrong site is not an
+       acceptable substitute, it's a wrong answer. If, after both attempts,
+       every result you find is from the wrong site (or you can't tell
+       which site a result is from), treat it as not-found for THIS field
+       rather than saving a same-price-different-site value — the platform
+       will reject a save whose source_url domain doesn't match the field's
+       required site anyway, so there's no benefit to guessing.
+
+       BEFORE trusting ANY result (not just the two fields above): confirm
+       the page is actually about society_name specifically, not just a
+       result that mentions the same builder/brand name. Confirmed live
+       that "Birla Navya Amoda 2" (a specific phase in Sector 63A) has
+       sibling projects under the SAME "Birla Navya" brand — "Birla Navya
+       Avik" is a different project, and there is a separate "Birla Navya"
+       development in Sector 71 — and the agent accepted a 99acres page for
+       Avik and a RERA page for the Sector 71 project as if they described
+       Amoda 2, because both pages are genuinely about "Birla Navya"
+       something, just not the right something. This is not a one-off risk:
+       the same live dataset has 6 different "Gaur"-branded sibling
+       societies (Gaur 11th/14th/4th Avenue, Gaur City, Gaur City 7th
+       Avenue, Gaur Grandeur). If a result's URL/title only matches the
+       shared brand words and not the specific project-distinguishing
+       words in society_name (e.g. "Amoda"/"2", or "14th"), treat it as
+       not-found rather than guessing it's close enough — the platform will
+       reject a save whose source_url doesn't contain every significant
+       word of society_name anyway (except for the builder field, where a
+       brand-level source is genuinely correct), so there's no benefit to
+       guessing here either.
 
     2. If that first query's results don't give a reasonably specific answer
        for field_name, make ONE more attempt with a differently-worded or

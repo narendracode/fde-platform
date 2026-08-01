@@ -178,7 +178,7 @@ const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
 // /inventory accepts (see inventory.py's _INVENTORY_SORT_FIELDS).
 const SORT_COLUMNS = {
   'Inventory ID': 'inventory_id', 'Asking Price': 'asking_price',
-  'Status': 'status', 'Synced': 'synced_at',
+  'Status': 'status',
 };
 let _invState = { page: 1, page_size: 25, city: '', status: '', readiness: '', search: '', has_deal: '', sort_by: 'synced_at', sort_dir: 'desc' };
 let _searchDebounce = null;
@@ -279,8 +279,8 @@ function tableHeaderHtml() {
     : `<th>${label}</th>`;
   return `<tr>
     ${th('Inventory ID', true)}<th>Name / Unit</th><th>Society</th><th>Locality / City</th>
-    <th>Builder</th>${th('Asking Price', true)}${th('Status', true)}<th>Flags</th><th>Enrichment</th>
-    <th>Deal</th>${th('Synced', true)}
+    <th>Builder</th>${th('Asking Price', true)}${th('Status', true)}<th>Enrichment</th>
+    <th>Deal</th>
   </tr>`;
 }
 
@@ -290,10 +290,6 @@ function rowHtml(i, isCanonical) {
   const localityLine = [i.locality_name, i.city_name].filter(Boolean).join(', ');
   const price = i.initial_customer_asking_price != null
     ? `₹${(i.initial_customer_asking_price / 100000).toFixed(1)}L` : '—';
-  const flags = [
-    !isCanonical ? '<span class="badge badge-dup">duplicate</span>' : '',
-    i.valuation_blocked_reason ? '<span class="badge badge-blocked">blocked</span>' : '',
-  ].filter(Boolean).join(' ') || '—';
   // Only canonical rows may be promoted to a deal (design doc §3.5) — non-
   // canonical duplicates get no action at all, not even a disabled button.
   const dealCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
@@ -330,10 +326,8 @@ function rowHtml(i, isCanonical) {
       : '—'}</td>
     <td>${price}</td>
     <td style="color:#6b7280">${i.inventory_status_name || '—'}</td>
-    <td>${flags}</td>
     <td>${enrichmentCell}</td>
     <td>${dealCell}</td>
-    <td style="color:#9ca3af;font-size:11px">${fmtDate(i.synced_at)}</td>
   </tr>`;
 }
 
@@ -361,7 +355,7 @@ async function loadInventory() {
     if (canonical.duplicate_count > 0) {
       const gid = `dupgrp-${canonical.inventory_id}`;
       html += `<tr>
-        <td colspan="11" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
+        <td colspan="9" style="padding:4px 12px 8px 12px;border-bottom:1px solid #f5f5f5">
           <a href="#" onclick="toggleDupGroup('${gid}', '${canonical.duplicate_group_key}');return false;"
              style="font-size:11px;color:#7c3aed;font-weight:600;text-decoration:none">
             ▸ ${canonical.duplicate_count} duplicate${canonical.duplicate_count > 1 ? 's' : ''} for this unit — <span id="${gid}-label">show</span>
