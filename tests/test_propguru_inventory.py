@@ -754,6 +754,59 @@ class TestValidateEnrichmentSocietyMatch:
         )
         assert result == ("20", True)
 
+    def test_opaque_url_but_matching_title_passes(self):
+        # Design doc §45 — the real bug: a YouTube video specifically about
+        # "Birla Navya Amoda 2" (transcript explicitly states "three covered
+        # car parks with your unit") has an opaque URL with zero
+        # distinguishing text — title is the ONLY place the match exists.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "covered_parking",
+            "3",
+            True,
+            "https://www.youtube.com/watch?v=OD7-4a2Cg_s",
+            "3BHK • Birla Navya Amoda 2 | Sector 63A, Golf Course Extension Road",
+        )
+        assert result == ("3", True)
+
+    def test_opaque_url_and_nonmatching_title_still_rejected(self):
+        # An opaque URL doesn't get a free pass just because a title exists —
+        # the title itself must still contain every distinguishing token.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "covered_parking",
+            "3",
+            True,
+            "https://www.youtube.com/watch?v=someOtherVideo",
+            "Birla Navya Avik | Full Home Tour",
+        )
+        assert result == (None, False)
+
+    def test_matching_url_with_no_title_still_passes(self):
+        # Backward-compatible — title is an additional OR path, not a new
+        # requirement; a caller that only ever sends source_url (every
+        # pre-§45 call site) must keep working exactly as before.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "unit_size_id",
+            "876 - 3878 sqft",
+            True,
+            "https://birlahomes.co.in/birla-navya-amoda-2-gurugram",
+            None,
+        )
+        assert result == ("876 - 3878 sqft", True)
+
+    def test_neither_url_nor_title_matching_is_rejected(self):
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "covered_parking",
+            "3",
+            True,
+            "https://sitesetu.app/rera/delhi/delhi/birla-navya",
+            "Birla Navya RERA Registration — Sector 71",
+        )
+        assert result == (None, False)
+
 
 class TestBuildLocationQueryPrefix:
     """Design doc §44 — a real, live-observed bug: locality_name and

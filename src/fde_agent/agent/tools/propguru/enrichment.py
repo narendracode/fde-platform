@@ -56,6 +56,7 @@ def propguru_save_inventory_enrichment(
     value: str | None = None,
     confidence: float | None = None,
     source_url: str = "",
+    source_title: str = "",
     source_type: str = "web_search",
     found: bool = True,
 ) -> str:
@@ -76,6 +77,16 @@ def propguru_save_inventory_enrichment(
     the enrichment record later, which defeats the purpose of recording the
     attempt at all.
 
+    IMPORTANT — the platform verifies that your source is actually about
+    the right society (not a same-brand sibling project) before trusting
+    the save, checking BOTH source_url and source_title for the society's
+    name. ALWAYS pass source_title too, not just source_url — many
+    legitimate sources (YouTube videos, forum posts, PDFs) have opaque URLs
+    that carry no distinguishing text at all, and a save that could
+    otherwise be correctly verified will be wrongly rejected if you only
+    pass the URL. Use the full title text exactly as shown in the search
+    result (e.g. the "[...]"-bracketed heading).
+
     Args:
         inventory_id: The inventory_id (e.g. 'KHFN0376'), not a UUID
         field_name: One of: toilet_id, last_registry_year, housing_listing_range,
@@ -87,6 +98,9 @@ def propguru_save_inventory_enrichment(
         confidence: Your confidence in this value, 0.0-1.0 (be honest — a guess
             from a general web search is not 0.9 confidence). Omit when found=false.
         source_url: The URL the information came from, if any
+        source_title: The page/result title exactly as shown in the search
+            result — always include this, especially for sources whose URL
+            alone doesn't identify what they're about (see IMPORTANT above)
         source_type: '99acres' | 'housing' | 'web_search' | 'mysql_native'
         found: True (default) if you found a real value. Set to False — and
             leave value/confidence unset — when you searched for this field
@@ -101,6 +115,7 @@ def propguru_save_inventory_enrichment(
                 "value": value,
                 "confidence": confidence,
                 "source_url": source_url or None,
+                "source_title": source_title or None,
                 "source_type": source_type,
                 "found": found,
             },

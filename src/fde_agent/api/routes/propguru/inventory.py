@@ -516,18 +516,28 @@ def _validate_enrichment_society_match(
     value: str | None,
     found: bool,
     source_url: str | None,
+    source_title: str | None = None,
 ) -> tuple[str | None, bool]:
-    """Pure — the code-level guardrail behind design doc §43. Requires EVERY
-    non-stopword token of the actual society name to appear in the
-    source_url before a save is trusted, for every field except `builder`
-    (see module comment above). A source describing a same-brand sibling
-    project is worse than no source at all here — it silently answers a
-    question about a DIFFERENT property, not a lower-confidence version of
-    the right answer, the same "wrong data is worse than missing data"
-    principle as _validate_enrichment_source (§42). Deliberately strict —
-    a genuinely ambiguous source (e.g. missing just one distinguishing
-    token) is rejected rather than guessed at; a caller can always retry.
-    No-op if society_name is unknown or field_name is exempt."""
+    """Pure — the code-level guardrail behind design doc §43/§45. Requires
+    EVERY non-stopword token of the actual society name to appear in EITHER
+    the source_url OR the source_title before a save is trusted, for every
+    field except `builder` (see module comment above). A source describing a
+    same-brand sibling project is worse than no source at all here — it
+    silently answers a question about a DIFFERENT property, not a
+    lower-confidence version of the right answer, the same "wrong data is
+    worse than missing data" principle as _validate_enrichment_source (§42).
+    Deliberately strict — a genuinely ambiguous source (e.g. missing just one
+    distinguishing token in BOTH url and title) is rejected rather than
+    guessed at; a caller can always retry. No-op if society_name is unknown
+    or field_name is exempt.
+
+    title is checked as a genuine OR, not just a fallback when url is empty
+    (§45) — some real, legitimate sources have opaque URLs that carry zero
+    distinguishing text at all (confirmed live: a YouTube video specifically
+    about "Birla Navya Amoda 2" with an explicit, correct answer in its
+    transcript, but a URL that's just an opaque video ID) — for those, the
+    title is the ONLY place the match can ever be found, so checking it only
+    when the URL already failed would still incorrectly reject them."""
     if not found or value is None:
         return value, found
     if field_name in _SOCIETY_MATCH_EXEMPT_FIELDS or not society_name:
@@ -536,9 +546,10 @@ def _validate_enrichment_society_match(
     if not tokens:
         return value, found
     url = (source_url or "").lower()
-    if not source_url or not all(t in url for t in tokens):
-        return None, False
-    return value, found
+    title = (source_title or "").lower()
+    if all(t in url for t in tokens) or all(t in title for t in tokens):
+        return value, found
+    return None, False
 
 
 def _build_location_query_prefix(
@@ -1419,6 +1430,7 @@ def _enrichment_out(e: PropguruInventoryEnrichment) -> dict[str, Any]:
         "value": e.value,
         "confidence": e.confidence,
         "source_url": e.source_url,
+        "source_title": e.source_title,
         "source_type": e.source_type,
         "found": e.found,
         "scraped_at": e.scraped_at.isoformat() if e.scraped_at else None,
@@ -1432,6 +1444,11 @@ class SaveEnrichmentRequest(BaseModel):
     value: str | None = None
     confidence: float | None = None
     source_url: str | None = None
+    # Design doc §45 — the page/result title, e.g. "3BHK • Birla Navya
+    # Amoda 2 | Sector 63A...". Needed alongside source_url because some
+    # legitimate sources (YouTube, forums) have opaque URLs with nothing
+    # for the society-match guardrail to check.
+    source_title: str | None = None
     source_type: str = "web_search"
     # False = "searched this field, found nothing" — a real, persisted
     # attempt, not a skip. Design doc §30.
@@ -1554,13 +1571,21 @@ async def save_inventory_enrichment(
     effective_value, effective_found = _validate_enrichment_source(
         req.field_name, effective_value, effective_found, req.source_url
     )
-    # Guardrail 3, design doc §43 — a value sourced from the right site but
-    # describing a DIFFERENT sibling project under the same shared brand
+    # Guardrail 3, design doc §43/§45 — a value sourced from the right site
+    # but describing a DIFFERENT sibling project under the same shared brand
     # (e.g. "Birla Navya Avik" instead of "Birla Navya Amoda 2") is also
-    # coerced to not-found. Runs last so all three compose correctly
-    # regardless of which invalid combination a caller sends.
+    # coerced to not-found. Checks source_title too (§45), not just
+    # source_url — some legitimate sources (YouTube, forums) have opaque
+    # URLs with no distinguishing text at all. Runs last so all three
+    # compose correctly regardless of which invalid combination a caller
+    # sends.
     effective_value, effective_found = _validate_enrichment_society_match(
-        ref.society_name, req.field_name, effective_value, effective_found, req.source_url
+        ref.society_name,
+        req.field_name,
+        effective_value,
+        effective_found,
+        req.source_url,
+        req.source_title,
     )
 
     existing = (
@@ -1602,10 +1627,12 @@ async def save_inventory_enrichment(
     # or source pointing at a search that didn't actually answer the question.
     effective_confidence = req.confidence if effective_found else None
     effective_source_url = req.source_url if effective_found else None
+    effective_source_title = req.source_title if effective_found else None
     if existing:
         existing.value = effective_value
         existing.confidence = effective_confidence
         existing.source_url = effective_source_url
+        existing.source_title = effective_source_title
         existing.source_type = req.source_type
         existing.found = effective_found
         existing.scraped_at = now
@@ -1617,6 +1644,7 @@ async def save_inventory_enrichment(
             value=effective_value,
             confidence=effective_confidence,
             source_url=effective_source_url,
+            source_title=effective_source_title,
             source_type=req.source_type,
             found=effective_found,
             scraped_at=now,

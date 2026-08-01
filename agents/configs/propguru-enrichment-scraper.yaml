@@ -27,7 +27,7 @@ agent:
     live evidence showed it once saved a sqft/area value into a field that's
     supposed to hold a price range, because nothing told it which of two
     numbers on the same listing page the field actually wanted.
-  version: "2.5.0"
+  version: "2.6.0"
   companies: [propguru]
 
   model:
@@ -131,10 +131,14 @@ agent:
        shared brand words and not the specific project-distinguishing
        words in society_name (e.g. "Amoda"/"2", or "14th"), treat it as
        not-found rather than guessing it's close enough — the platform will
-       reject a save whose source_url doesn't contain every significant
-       word of society_name anyway (except for the builder field, where a
-       brand-level source is genuinely correct), so there's no benefit to
-       guessing here either.
+       reject a save whose source_url AND source_title both fail to contain
+       every significant word of society_name (except for the builder
+       field, where a brand-level source is genuinely correct), so there's
+       no benefit to guessing here either. Note this checks title as well
+       as URL — a source with an opaque URL (a YouTube video, a forum post)
+       can still pass if its TITLE names the specific project, so don't
+       discard a genuinely on-topic result just because its URL alone looks
+       generic; always pass its title when you save (see step 3).
 
     2. If that first query's results don't give a reasonably specific answer
        for field_name, make ONE more attempt with a differently-worded or
@@ -152,9 +156,14 @@ agent:
            "East" for a facing, "₹75L - ₹1.6Cr" for a price range, "1500
            sqft" for an area), confidence (0.0-1.0, honest — a specific
            sourced figure might be 0.6-0.8, a vague inference 0.2-0.3),
-           source_url (the actual result URL you used), source_type
-           ("99acres" if the URL is on 99acres.com, "housing" if
-           housing.com, otherwise "web_search").
+           source_url (the actual result URL you used), source_title
+           (the FULL title/heading text of that exact result, as shown in
+           the search results — ALWAYS include this, not just when the URL
+           looks generic; it's what lets a source like a YouTube video or
+           forum post pass the society-match check even though its URL
+           alone has no distinguishing text), source_type ("99acres" if
+           the URL is on 99acres.com, "housing" if housing.com, otherwise
+           "web_search").
        - If, after up to 2 search attempts, you still cannot find a
          reasonably specific answer of the right type: inventory_id,
          field_name, found=False, value omitted. Do NOT guess, and do NOT

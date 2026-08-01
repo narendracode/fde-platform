@@ -1012,6 +1012,11 @@ class PropguruInventoryEnrichment(Base):
     value: Mapped[str | None] = mapped_column(Text)
     confidence: Mapped[float | None] = mapped_column(Float)
     source_url: Mapped[str | None] = mapped_column(String(500))
+    # Design doc §45 — the page/result TITLE, alongside source_url. Needed
+    # because some legitimate sources (YouTube, forums, etc.) have opaque
+    # URLs that carry no distinguishing text at all, so the §43 society-match
+    # guardrail has nothing to check on URL alone even for a perfect source.
+    source_title: Mapped[str | None] = mapped_column(String(300))
     # 99acres | housing | web_search | mysql_native | analyst
     source_type: Mapped[str] = mapped_column(String(20), default="web_search")
     # False = a real, persisted "searched, nothing there" attempt — distinct
