@@ -1393,3 +1393,77 @@ Re-synced ITRA4537 specifically (`POST /inventory/sync {"inventory_id": "ITRA453
 - `base_price` for ITRA4537's evaluation is still `0` after this fix — confirmed this is now caused by `market_rate_per_sqft: 0.0` in the seeded market comps for "Sector 16C Greater Noida West" (a separate, pre-existing market-comp data quality gap, §11 Phase 4's own documented "estimated, not real market data" caveat), NOT by `carpet_area_sqft` anymore (that's correctly `1500.0` now) — verified by checking `pre_evaluate`'s `market_summary` output directly. Not fixed here, out of scope.
 - No retroactive re-sync of every already-mirrored inventory — existing rows keep their old (missing) values for these 19 new columns until the next sync touches them (a routine re-sync, or a targeted single-inventory sync as done here for ITRA4537). No bulk "re-sync everyone now" was run as part of this fix.
 - `last_registry_month` was added as a mirrored reference field but deliberately NOT added to the 14-field enrichment taxonomy (`ALL_ENRICHMENT_FIELDS`) — it's genuinely new context, not a replacement for an existing enrichment field, and adding a 15th field to that already-established, multi-file-duplicated list was judged out of scope for this fix.
+
+---
+
+## 36. Root-caused: enrichment agent composed a different query for the same field on different runs — ✅ Fixed 2026-08-01
+
+**User report**: for ITRA4537, `toilet_id` wasn't found on one enrichment run but was found on an immediate re-run — user explicitly asked *"how it found it in immediate second enrichment run"* if the first genuinely couldn't, and asked for it to be made consistent, rather than assuming this was normal search variance.
+
+### 36.1 Diagnosis — not the field, the query text itself
+
+`toilet_id` has no MySQL-resolvable value in this dataset (§35.1 — `inventory_inventorytoilettype` has zero rows), so this genuinely is a web-search-dependent field, not a case the §35 mirror-first fix could help with directly. That made it tempting to explain this away as "search results aren't perfectly stable" (the already-documented, accepted §30/§31 behavior) — but pulling the actual `tool_calls` for both runs instead of assuming showed something more specific and more fixable:
+
+```
+Run 1: "Gaur 11th Avenue Gaur City Sector 16C Greater Noida toilet details"        -> not found
+Run 2: "Gaur 11th Avenue Gaur City Sector 16C Greater Noida West toilet details"   -> found: "2"
+```
+
+The two queries differ by exactly one word — "West," part of `locality_name` ("Sector 16C Greater Noida West") — present in run 2, dropped in run 1. Since §34 turned `propguru-enrichment-scraper` into a single-field agent invoked once per field via a fresh, independent conversation, each invocation was asked to freely recombine `society_name`/`micro_market_name`/`locality_name`/`city_name` into a query string itself, from scratch, every time. Even at `temperature: 0.0`, the model did not reliably reproduce the identical wording call to call — and that one dropped word was enough to change Tavily's results from nothing useful to a real, specific answer. This is a different, more specific root cause than "web search is inherently nondeterministic": the *search engine* wasn't given the same input to begin with.
+
+### 36.2 Fix — stop asking the LLM to recompose a string it already has no reason to vary
+
+- **`run_enrichment_fields_task`** (`queue/tasks.py`) now computes `location_query_prefix` **once, deterministically, in Python** — `" ".join(p for p in (society_name, micro_market_name, locality_name, city_name) if p)` — and passes it as a new context field alongside the existing individual name fields.
+- **`propguru-enrichment-scraper.yaml`** rewritten: step 1 now requires the first query be exactly `"<location_query_prefix> <field-specific term>"`, using the string **verbatim** — not rebuilt from the individual fields. Those individual fields (`society_name`, `micro_market_name`, `locality_name`, `city_name`) are still passed (useful as read-only context, e.g. to judge whether a search result is actually about the right property) but their input descriptions now explicitly say "already folded into location_query_prefix," never something to reassemble into a new string. Bumped to `2.1.0`.
+- This is the same underlying principle as §33.5's `micro_market_name` fix and every "move it out of LLM judgment" fix this whole document has accumulated — just applied one level earlier: the earlier fixes were about *what* to search for or *whether* to trust a result; this one is about the model not being trusted to faithfully reproduce a string it was already handed, since that reproduction turned out to have its own small, real failure rate.
+
+### 36.3 Verification — fully live
+
+Ran enrichment on **YNLQ0582**, a different, never-enriched inventory sharing the exact same `society_name`/`micro_market_name`/`locality_name`/`city_name` strings as ITRA4537 (same society, different unit) — chosen specifically so the expected `location_query_prefix` was known in advance and directly comparable. All 14 of that run's `web_search` queries used the byte-identical prefix, `"Gaur 11th Avenue Gaur City Sector 16C Greater Noida West Greater Noida"`, with zero deviation across every field, including the broader 2nd-attempt retries for fields whose first search came up empty. `toilet_id` was found on the first attempt this run (`value: "2"`) — consistent with, though not solely proof of, the fix (a single successful run doesn't prove determinism on its own; the query-text consistency across all 14 calls in one run is the actual, direct evidence the fix works as designed).
+
+`uv run ruff check --select F821` clean. `uv run pytest -q` — 278/279 both locally and re-verified inside the `api` container (same single pre-existing unrelated failure since Phase 0 — this is a prompt + one new context field, no existing logic touched). Config reloads and `build_agent()` succeeds for the updated YAML.
+
+### 36.4 What this fix does and does not guarantee
+
+Worth stating precisely, since the user's framing ("make it very much deterministic") could be read two ways:
+- **Guaranteed now**: the exact text sent to the search engine for a given inventory + field is stable across runs — the specific, verified source of variance this section fixed.
+- **Not guaranteed, and not achievable**: that a live, uncached web search API returns byte-identical results for the identical query on every call, forever — Tavily's own index, ranking, and results can genuinely change over time regardless of what this platform does. `web_search` (`src/fde_agent/agent/tools/search.py`) has no caching layer.
+- **The actual system-level consistency guarantee, unchanged since §30**: a `found=true` value can never be downgraded by a later `found=false` result (`_normalize_enrichment_write`'s anti-regression guardrail) — re-running enrichment is always safe and can only add information, never lose it. This is the property that actually matters for the platform's correctness, and it was already true before this fix; this section closes the gap in *how often* a first attempt succeeds, not a gap in safety.
+
+### 36.5 Not yet done
+
+- No equivalent `location_query_prefix`-style fix applied to the other derive agents that build their own search queries from raw location fields (`propguru-amenity-scorer`, `propguru-society-facility-scorer`, the 3 reputation scorers, §27/§32) — those have not been reported to show this specific failure mode live. If a similar "found it on retry with no code change in between" report comes in for one of those agents, pulling its `tool_calls` to compare exact query text across runs (the same diagnostic step used here) is the first thing to check.
+- No caching added to `web_search`/Tavily — deliberately out of scope; would reduce apparent variance for back-to-back runs within a cache TTL, but masks rather than reflects the live web's actual current state, and wasn't what the user's report was actually about once the real cause (query-text inconsistency, not search-engine inconsistency) was found.
+
+---
+
+## 37. Price fields (`housing_listing_range`/`acre_99_listing_range`) sometimes stored an area/sqft value instead — ✅ Fixed 2026-08-01
+
+**User report**: "the housing.com and 99acres listing range it stored in sqft, but the range refers to the amount/money, fix the bug."
+
+### 37.1 Root cause
+
+`propguru-enrichment-scraper.yaml`'s original (pre-§34) multi-field version had a numbered list of all 14 fields with a one-line description each (e.g. *"housing_listing_range — asking price range as listed on housing.com, if discoverable via search"*). When §34 rewrote the agent into a single-field-per-invocation design, that entire field-description block was removed — the rewrite reasoned that a single-field agent only ever sees one `field_name` at a time, so the giant 14-item list was no longer needed for scope/completeness purposes. What wasn't carried forward was that the list was *also* the only place the agent learned what each field's `field_name` actually **means** — with it gone, the agent had to infer meaning purely from the bare string `"acre_99_listing_range"`.
+
+That string is genuinely ambiguous without a definition: a 99acres/housing.com listing page's `Configuration | Size | Price` table places a sqft number and a Rupee number side by side for the same row, and nothing in the post-§34 prompt told the agent which column `"...listing_range"` was asking for. Confirmed live (ITRA4537, already reported for other fields in §35/§36) that the agent had saved `"890 - 1880 sq.ft."` into `acre_99_listing_range` — a real, plausible-looking number pulled from the wrong column of the same table it correctly used for `unit_size_id`.
+
+### 37.2 Fix
+
+- **`ENRICHMENT_FIELD_DESCRIPTIONS`** (new, `inventory.py`, next to `ALL_ENRICHMENT_FIELDS`) — an explicit, disambiguating one-paragraph definition for all 14 fields, stating the expected unit/format and, for the fields most likely to be confused, explicitly warning against the other type: `housing_listing_range`/`acre_99_listing_range`/`registry_maxima` are described as MONEY values that must never be confused with an area; `unit_size_id` is described as an AREA (sqft) value that must never be confused with a price.
+- **`run_enrichment_fields_task`** (`queue/tasks.py`) now looks up the matching description and injects it as a new `field_description` context value alongside `field_name` for every per-field agent call.
+- **`propguru-enrichment-scraper.yaml`** gained a new step 0 (before query composition): *"read field_description carefully... do NOT infer the field's meaning from the bare field_name string alone"* — cites the exact live incident (saving a sqft value into a price field) as a concrete example, and explicitly calls out the `housing_listing_range`/`acre_99_listing_range` vs. `unit_size_id` distinction by name. Step 3's save instruction was also tightened: *"do NOT save a value of the wrong type just because it was the only number visible on the page."* Bumped to `2.2.0`.
+- This is the third fix this session in the same family as §33.5/§36: something the agent used to be trusted to correctly infer or reconstruct turned out to have a real, live-observed failure rate, and the durable fix each time was to make the missing information explicit and Python-supplied rather than re-wording the instruction and hoping.
+
+### 37.3 Verification — fully live
+
+Ran enrichment on a fresh, never-enriched inventory (YNLQ0582) after restarting `api`+`worker`: `housing_listing_range` saved `"₹73.87 L - 1.58 Cr"` and `acre_99_listing_range` saved `"₹75 L - ₹1.6 Cr"` — both correctly money values this time. `unit_size_id` didn't even appear in this run's tool calls, correctly skipped as already mirror-backed (§35) — the two fixes compose cleanly: once a field is mirror-sourced, there's no longer even a search for the model to potentially misread.
+
+**Also corrected the already-reported bad values for ITRA4537** (the exact inventory named in the original report) via `PATCH /inventory/{id}/enrichment/{field}/verify`, using real values confirmed via a direct search against the same source pages the agent had used. **A real mistake made and caught during this correction, worth recording**: the first `PATCH` call used a body key `corrected_value`, which isn't part of `VerifyEnrichmentRequest` (the actual field is `value`) — Pydantic silently ignores unrecognized keys rather than erroring, so the call succeeded but with `value` still `None`, which the endpoint's own "omitted value verifies the scraped value as-is" behavior interpreted as confirming the *original, wrong* sqft value and locking it (`verified_by_analyst=true`) against future correction. Caught immediately by re-reading the response body (still showed the old sqft value despite a 200), fixed by re-issuing the call with the correct `value` key — the second call produced the intended correction. Final state confirmed: both fields show real price ranges, `verified_by_analyst=true`, protected from being overwritten by a future scrape.
+
+`uv run ruff check --select F821` clean (hit the recurring formatter-drops-imports bug in `queue/tasks.py` again during this fix — same established re-add-and-verify discipline). `uv run pytest -q` — 283/284 both locally and inside the `api` container (same single pre-existing unrelated failure since Phase 0). 4 new tests (`TestEnrichmentFieldDescriptions`) confirm every enrichment field has a non-empty description and that the price/area fields explicitly cross-reference each other's type to guard against re-introducing this exact confusion later.
+
+### 37.4 Not yet done
+
+- The `PATCH .../verify` correction only updates `value` — `source_url`/`source_type` on ITRA4537's corrected rows still point at the original (wrong-context) search result, a pre-existing endpoint limitation not introduced by or fixed as part of this change. The displayed price values are now correct; the audit trail's source metadata is stale for these two specific rows.
+- No systematic re-scrape/audit of every other already-enriched inventory's `housing_listing_range`/`acre_99_listing_range` for the same wrong-type-value bug — only ITRA4537 (the one named in the report) was corrected. Any other inventory enriched before this fix could have the same issue; there's no bulk "detect and re-verify" job. A structural, low-cost detection heuristic (e.g. flag any `housing_listing_range`/`acre_99_listing_range` value that doesn't contain a currency symbol/"Cr"/"Lac"/"L" as suspicious) was considered but not built — out of scope for this fix, worth a follow-up if more of these turn up.
+- `ENRICHMENT_FIELD_DESCRIPTIONS` is a second, hand-maintained copy of field semantics alongside `ENRICHMENT_FIELD_LABELS` (`inventory.html`, short display labels) and the field list itself (`ALL_ENRICHMENT_FIELDS`) — same "no single source of truth across languages/files" limitation already noted for `ALL_ENRICHMENT_FIELDS` itself; a future 15th field needs updating in all of these places, not just one.

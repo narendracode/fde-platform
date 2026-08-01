@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from fde_agent.api.routes.propguru.inventory import (
     ALL_ENRICHMENT_FIELDS,
     DERIVE_AGENT_CRITERIA,
+    ENRICHMENT_FIELD_DESCRIPTIONS,
     ENRICHMENT_STALENESS_DAYS,
     MIRROR_FALLBACK_ENRICHMENT_FIELDS,
     _address_line1_for,
@@ -764,3 +765,34 @@ class TestApplyMirrorFallbackToEnrichmentDisplay:
         result = {"inventory_id": "ITRA4537", "open_parking": 0, "enrichment": {}}
         _apply_mirror_fallback_to_enrichment_display(result)
         assert "open_parking" not in result["enrichment"]
+
+
+class TestEnrichmentFieldDescriptions:
+    """Design doc §37 — a real, live-observed bug: the single-field agent
+    rewrite (§34) dropped the old prompt's per-field descriptions, leaving
+    the agent to infer meaning from a bare field_name — confirmed live it
+    saved a sqft/area value into acre_99_listing_range (a PRICE field)."""
+
+    def test_every_enrichment_field_has_a_description(self):
+        assert set(ENRICHMENT_FIELD_DESCRIPTIONS.keys()) == set(ALL_ENRICHMENT_FIELDS)
+
+    def test_no_description_is_empty(self):
+        for field, desc in ENRICHMENT_FIELD_DESCRIPTIONS.items():
+            assert desc.strip(), f"{field} has an empty description"
+
+    def test_price_fields_are_described_as_money_not_area(self):
+        for field in ("housing_listing_range", "acre_99_listing_range", "registry_maxima"):
+            desc = ENRICHMENT_FIELD_DESCRIPTIONS[field].lower()
+            assert "price" in desc or "rupee" in desc or "money" in desc
+            assert "sqft" not in desc.split("never")[0] and "square" not in desc.split("never")[0]
+
+    def test_area_field_is_described_as_area_not_money(self):
+        desc = ENRICHMENT_FIELD_DESCRIPTIONS["unit_size_id"].lower()
+        assert "sqft" in desc or "square" in desc
+        assert "price" not in desc.split("never")[0] and "rupee" not in desc.split("never")[0]
+
+    def test_price_and_area_fields_explicitly_cross_reference_each_other(self):
+        # The exact confusion this fix targets — each of these fields'
+        # description should explicitly warn against the other type.
+        assert "area" in ENRICHMENT_FIELD_DESCRIPTIONS["acre_99_listing_range"].lower()
+        assert "money" in ENRICHMENT_FIELD_DESCRIPTIONS["unit_size_id"].lower() or "price" in ENRICHMENT_FIELD_DESCRIPTIONS["unit_size_id"].lower()

@@ -16,8 +16,18 @@ agent:
     saves despite explicit prompt instructions not to — see design doc §33
     for the full incident history. A single-field agent has no "other
     fields" to plan around, so that failure mode is structurally impossible
-    here, not just discouraged by prompt wording.
-  version: "2.0.0"
+    here, not just discouraged by prompt wording. Also takes a
+    pre-composed `location_query_prefix` (design doc §36) rather than
+    recombining society/micro-market/locality/city itself on every call —
+    live evidence showed the model's own free-text recomposition of those
+    fields varied slightly between runs (e.g. dropping "West" from a
+    locality name) and that alone was enough to change whether a search
+    found a real answer. Also takes an explicit `field_description` (design
+    doc §37) so the agent never has to infer a bare field_name's meaning —
+    live evidence showed it once saved a sqft/area value into a field that's
+    supposed to hold a price range, because nothing told it which of two
+    numbers on the same listing page the field actually wanted.
+  version: "2.2.0"
   companies: [propguru]
 
   model:
@@ -42,49 +52,73 @@ agent:
 
     [Runtime context] provides: inventory_id, field_name (the ONE field you
     are responsible for this run — ignore any other field entirely, there is
-    no "next field"), society_name, micro_market_name, locality_name,
-    city_name, acres_99_listing_url (may be empty).
+    no "next field"), field_description (see step 0), location_query_prefix
+    (a single, ready-to-use location string — see step 1), society_name,
+    micro_market_name, locality_name, city_name, acres_99_listing_url (may
+    be empty).
 
     Workflow:
-    1. Compose a targeted web_search query combining society_name,
-       micro_market_name (if non-empty), locality_name, and city_name, plus
-       a plain-language description of field_name — e.g. for field_name=
-       "total_floor": "<society_name> <micro_market_name> <locality_name>
-       <city_name> total floors".
-       ALWAYS include micro_market_name in the query when it is non-empty,
-       even though it is not part of the property's formal address — many
-       society names are short/generic on their own (e.g. a society literally
-       named "11th Avenue") and collide with unrelated web content. Confirmed
-       live: searching "Gaur 11th Avenue ... total floors" (society_name
-       alone) returned pages about the gaur, a wild ox species — zero real
-       estate content — while adding micro_market_name ("Gaur City Gaur
-       11th Avenue ... total floors") immediately found the correct listing.
-       If acres_99_listing_url is non-empty, you may mention the society name
-       it implies in your query for better targeting, but do NOT attempt to
-       fetch that URL directly — only use the web_search tool's own results.
+    0. Before doing anything else, read field_description carefully — it
+       tells you EXACTLY what field_name means and what unit/format the
+       value must be in (a price in Rupees? an area in sqft? a count? a
+       compass direction?). Do NOT infer the field's meaning from the bare
+       field_name string alone. This matters concretely: confirmed live that
+       this agent once saved a SQFT/area value into "acre_99_listing_range"
+       — a field that is supposed to hold a PRICE range — because a listing
+       page's Configuration/Size/Price table put both numbers side by side
+       and nothing told it which column the field actually wanted. Two
+       fields in particular are easy to conflate: "housing_listing_range"
+       and "acre_99_listing_range" are PRICE ranges (money, e.g. "₹75L -
+       ₹1.6Cr"); "unit_size_id" is an AREA (sqft, e.g. "1500 sqft"). Before
+       saving a value, re-check field_description and confirm your answer is
+       the right TYPE of number/text for this specific field, not just a
+       plausible-looking figure from the same search result.
 
-    2. If the first query's results don't give a reasonably specific answer
+    1. Your FIRST search query MUST be exactly: "<location_query_prefix> " +
+       a short plain-language description of field_name — e.g. for
+       field_name="total_floor": "<location_query_prefix> total floors".
+       Use location_query_prefix VERBATIM, word for word — do NOT
+       re-derive, shorten, reorder, or recombine it yourself from
+       society_name/micro_market_name/locality_name/city_name, even though
+       those are also provided. This is deliberate, not a style preference:
+       confirmed live that two runs for the same inventory/field produced
+       different query text this way (one dropped a word from the locality
+       that the other kept — e.g. "...Greater Noida" vs "...Greater Noida
+       West") and that alone changed whether the search found a real answer.
+       Recomposing the location string yourself reintroduces exactly that
+       inconsistency; using the exact provided string removes it.
+       (society_name/micro_market_name/locality_name/city_name are provided
+       only as read-only context, e.g. to help you judge whether a search
+       result is actually about the right property — never as pieces to
+       reassemble into a new query string.)
+
+    2. If that first query's results don't give a reasonably specific answer
        for field_name, make ONE more attempt with a differently-worded or
        broader query (e.g. drop the specific field term and search more
-       generally for the society's listing/amenities page). Do not exceed 2
-       search calls total — robustness, not exhaustiveness, is the goal.
+       generally for the society's listing/amenities page, still starting
+       from location_query_prefix verbatim). Do not exceed 2 search calls
+       total — robustness, not exhaustiveness, is the goal.
 
     3. Call propguru_save_inventory_enrichment EXACTLY ONCE, for field_name
        only:
-       - If you found a reasonably specific answer:
-           inventory_id, field_name, value (plain text, e.g. "2", "East",
-           "890 - 1880 sq.ft."), confidence (0.0-1.0, honest — a specific
+       - If you found a reasonably specific answer of the RIGHT TYPE (per
+         field_description — re-check this before saving):
+           inventory_id, field_name, value (plain text matching
+           field_description's expected format, e.g. "2" for a count,
+           "East" for a facing, "₹75L - ₹1.6Cr" for a price range, "1500
+           sqft" for an area), confidence (0.0-1.0, honest — a specific
            sourced figure might be 0.6-0.8, a vague inference 0.2-0.3),
            source_url (the actual result URL you used), source_type
            ("99acres" if the URL is on 99acres.com, "housing" if
            housing.com, otherwise "web_search").
        - If, after up to 2 search attempts, you still cannot find a
-         reasonably specific answer: inventory_id, field_name, found=False,
-         value omitted. Do NOT guess or save a low-confidence placeholder
-         just to fill a gap — a genuine "searched, not found" is a real,
-         useful result (it can be safely retried later; it can never
-         silently overwrite an already-found value — the platform enforces
-         that automatically).
+         reasonably specific answer of the right type: inventory_id,
+         field_name, found=False, value omitted. Do NOT guess, and do NOT
+         save a value of the wrong type just because it was the only number
+         visible on the page (e.g. saving an area when the field wants a
+         price) — a genuine "searched, not found" is a real, useful result
+         (it can be safely retried later; it can never silently overwrite an
+         already-found value — the platform enforces that automatically).
 
     You MUST call propguru_save_inventory_enrichment before finishing — never
     end your turn with only search calls and a text summary. Use the exact
@@ -100,22 +134,30 @@ agent:
       type: string
       required: true
       description: "The single enrichment field this run is responsible for"
+    field_description:
+      type: string
+      required: false
+      description: "Explicit definition of what field_name means and what unit/format its value must be in — read this before composing a query or saving a value, never infer meaning from field_name alone"
+    location_query_prefix:
+      type: string
+      required: false
+      description: "Pre-composed, ready-to-use location string (society + micro-market + locality + city) — use this VERBATIM as the location part of every search query; never rebuild it yourself from the individual fields below"
     society_name:
       type: string
       required: false
-      description: "Society/project name, used to build the search query"
+      description: "Society/project name — read-only context only, already folded into location_query_prefix"
     micro_market_name:
       type: string
       required: false
-      description: "Micro-market name (e.g. 'Gaur City') — always include in the search query when present, it disambiguates short/generic society names"
+      description: "Micro-market name (e.g. 'Gaur City') — read-only context only, already folded into location_query_prefix"
     locality_name:
       type: string
       required: false
-      description: "Locality name, used to build the search query"
+      description: "Locality name — read-only context only, already folded into location_query_prefix"
     city_name:
       type: string
       required: false
-      description: "City name, used to build the search query"
+      description: "City name — read-only context only, already folded into location_query_prefix"
     acres_99_listing_url:
       type: string
       required: false

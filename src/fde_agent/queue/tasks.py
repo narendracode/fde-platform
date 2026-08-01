@@ -154,6 +154,7 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
         # avoid a module-load-time circular import between the two.
         from fde_agent.api.routes.propguru.inventory import (
             ALL_ENRICHMENT_FIELDS,
+            ENRICHMENT_FIELD_DESCRIPTIONS,
             _apply_builder_enrichment_fallback,
             _compute_enrichment_todo,
             _enrichment_out,
@@ -185,7 +186,26 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
                 detail, detail["enrichment"].get("builder", {}).get("value")
             )
             todo = _compute_enrichment_todo(detail)
+            # Design doc §36 — built ONCE, deterministically, in Python rather
+            # than left for the agent to recombine society_name/micro_market_name/
+            # locality_name/city_name into a query prefix itself on every
+            # invocation. Live evidence: two back-to-back runs for the same
+            # inventory produced different query strings for the same field
+            # ("...Greater Noida toilet details" vs "...Greater Noida West
+            # toilet details" — the model dropped "West" from locality_name
+            # on one run but not the other), and that wording difference
+            # alone was enough to change Tavily's results from nothing useful
+            # to a real answer. A single field-scoped agent call has no other
+            # fields to vary against, but free-text recomposition of the same
+            # inputs is still a second source of run-to-run variance — this
+            # removes it by handing over one exact, ready-to-use string.
+            location_query_prefix = " ".join(
+                p
+                for p in (ref.society_name, ref.micro_market_name, ref.locality_name, ref.city_name)
+                if p
+            )
             base_field_context = {
+                "location_query_prefix": location_query_prefix,
                 "society_name": ref.society_name or "",
                 "micro_market_name": ref.micro_market_name or "",
                 "locality_name": ref.locality_name or "",
@@ -205,6 +225,13 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
             field_context = {
                 "inventory_id": inventory_id,
                 "field_name": field,
+                # Design doc §37 — explicit, disambiguating definition of what
+                # this field means and what unit/format it should be in.
+                # Without this, the agent has to guess purely from the bare
+                # field_name string — confirmed live that it once saved a
+                # SQFT value into acre_99_listing_range (a PRICE field) as a
+                # result of exactly that ambiguity.
+                "field_description": ENRICHMENT_FIELD_DESCRIPTIONS.get(field, ""),
                 **base_field_context,
             }
             try:

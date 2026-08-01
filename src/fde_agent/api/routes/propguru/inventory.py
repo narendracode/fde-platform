@@ -246,6 +246,47 @@ ALL_ENRICHMENT_FIELDS = (
     "sunlight_score",
     "builder",
 )
+
+# Design doc §37 — a real, live-observed bug: `propguru-enrichment-scraper`'s
+# single-field rewrite (§34) dropped the old multi-field prompt's per-field
+# descriptions, leaving the agent to infer what a bare field_name like
+# "housing_listing_range" means on its own. Confirmed live: the agent saved a
+# SQFT/area value ("890 - 1880 sq.ft.") into `acre_99_listing_range`, which is
+# supposed to be a PRICE range (e.g. "₹75L - ₹1.6Cr") — a listing page's
+# Configuration/Size/Price table gives it both numbers side by side, and
+# nothing told it which column this field actually wants. Injected as
+# `field_description` context per field (queue/tasks.py) so the agent reads
+# an explicit, disambiguating definition instead of guessing from the name.
+ENRICHMENT_FIELD_DESCRIPTIONS: dict[str, str] = {
+    "toilet_id": "Number of toilets/bathrooms in THIS SPECIFIC unit — a small integer count (e.g. '2'), not an area or price.",
+    "last_registry_year": "The calendar year this specific unit was last registered (a 4-digit year, e.g. '2023') — not a price, not an area.",
+    "housing_listing_range": (
+        "The ASKING PRICE range for this unit/society as listed on housing.com, in Indian Rupees "
+        "(e.g. '₹73.87 L - ₹1.58 Cr' or 'Rs. 33 Lacs to 80 Lacs'). This is a MONEY value, never a "
+        "square-footage/area value — a listing page often shows Size AND Price columns side by "
+        "side; make sure you read the PRICE column, not the Size column, even if the Size numbers "
+        "are physically closer to a 'range' heading."
+    ),
+    "acre_99_listing_range": (
+        "The ASKING PRICE range for this unit/society as listed on 99acres, in Indian Rupees "
+        "(e.g. '₹75 L - ₹1.6 Cr'). Same distinction as housing_listing_range above: this is a "
+        "MONEY value, never a square-footage/area value — do not confuse it with unit_size_id."
+    ),
+    "open_parking": "Number of open (uncovered) parking slots for this unit — a small integer count.",
+    "covered_parking": "Number of covered parking slots for this unit — a small integer count.",
+    "unit_size_id": (
+        "The carpet/built-up AREA of this unit in SQUARE FEET (e.g. '1500 sqft' or a range like "
+        "'890 - 1205 sqft' if the exact configuration isn't specified). This is an AREA value, "
+        "never a money/price value — do not confuse it with housing_listing_range/acre_99_listing_range."
+    ),
+    "registry_maxima": "The maximum registered transaction value on record for this unit/society, in Indian Rupees — a MONEY value.",
+    "registry_status_id": "The registration status of this unit — a short status word/phrase (e.g. 'Registered', 'Unregistered', 'Pending'), never a number.",
+    "exit_facing_id": "The main door/entrance facing direction of this unit (e.g. 'East', 'North-West') — a compass direction, never a number.",
+    "balcony_facing_id": "The balcony facing direction of this unit (e.g. 'South', 'North-East') — a compass direction, never a number.",
+    "total_floor": "The TOTAL number of floors in the building/tower (not this unit's own floor number) — a small integer count.",
+    "sunlight_score": "A qualitative description or rating of this unit's natural sunlight/daylight (e.g. 'excellent', '4 hours of direct sunlight') — descriptive text, not a price or area.",
+    "builder": "The name of the real-estate developer/builder company for this society (e.g. 'Gaurs Group') — a company name.",
+}
 # Design doc §35 — a user-reported bad `unit_size_id` scrape (a vague
 # society-wide size list, when the exact unit's own size was already sitting
 # in MySQL via `inventories.unit_size_id`) traced back to a much larger gap:
