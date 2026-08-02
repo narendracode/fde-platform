@@ -28,6 +28,65 @@ logger = get_task_logger(__name__)
 _sync_engine = create_engine(settings.database_url_sync, pool_pre_ping=True)
 
 
+def _find_known_page_content(
+    location_query_prefix: str, society_name: str | None
+) -> tuple[str | None, str | None]:
+    """Design doc §50 — finds and fetches the property's own exact-match
+    listing page ONCE, deterministically, before the per-field loop starts,
+    rather than leaving each field's agent call to independently
+    (re-)discover and choose whether to trust it. Confirmed live this was
+    a real gap: given the identical search results across multiple fields
+    of the same property, the model inconsistently picked between the
+    exact-match source and a weaker, non-specific one depending on the
+    field. Returns (url, page_text) — either may be None if no exact-match
+    URL was found, or a matching URL was found but couldn't be fetched
+    (bot-blocked, blocked domain, network error) — both are fail-open, the
+    per-field agent calls fall back to their own search/fetch either way.
+    """
+    try:
+        # Lazy imports — same pattern as the rest of this module's
+        # cross-package lazy imports, avoids a module-load-time circular
+        # import between queue/tasks.py and the tools packages.
+        from fde_agent.agent.tools.propguru.enrichment import (
+            _FETCH_BLOCKED_DOMAINS,
+            propguru_fetch_page_content,
+        )
+        from fde_agent.agent.tools.search import (
+            _duckduckgo_results,
+            _interleave_dedup,
+            _tavily_results,
+        )
+        from fde_agent.api.routes.propguru.inventory import _find_exact_match_url
+
+        try:
+            ddg_results = _duckduckgo_results(location_query_prefix, 10)
+        except Exception:
+            ddg_results = []
+        tavily_results: list = []
+        if settings.tavily_api_key:
+            try:
+                tavily_results = _tavily_results(location_query_prefix, 10)
+            except Exception:
+                tavily_results = []
+        combined = _interleave_dedup(ddg_results, tavily_results, 15)
+
+        url = _find_exact_match_url(society_name, combined, _FETCH_BLOCKED_DOMAINS)
+        if not url:
+            return None, None
+
+        fetched = propguru_fetch_page_content.func(url)
+        if fetched.lstrip().startswith("{"):
+            # A JSON {"error": ...} response — fetch failed (bot-blocked,
+            # network error). Still return the URL so field context at
+            # least carries it, page_content stays None so per-field agent
+            # calls know not to expect it.
+            return url, None
+        return url, fetched
+    except Exception:
+        logger.exception("known-page-content pre-fetch failed, continuing without it")
+        return None, None
+
+
 def _get_sync_session() -> Session:
     return Session(_sync_engine)
 
@@ -215,6 +274,17 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
                 "city_name": ref.city_name or "",
                 "acres_99_listing_url": ref.acres_99_listing_url or "",
             }
+
+        # Design doc §50 — found and fetched ONCE here, outside the DB
+        # session (a network call, shouldn't hold a connection open), then
+        # handed to every per-field agent call below as read-only context —
+        # see _find_known_page_content's own docstring for why this moved
+        # out of per-field LLM judgment entirely.
+        known_page_url, known_page_content = _find_known_page_content(
+            location_query_prefix, base_field_context["society_name"]
+        )
+        base_field_context["known_page_url"] = known_page_url or ""
+        base_field_context["known_page_content"] = known_page_content or ""
 
         attempt_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f) == "ATTEMPT"]
 

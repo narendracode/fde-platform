@@ -28,6 +28,7 @@ from fde_agent.api.routes.propguru.inventory import (
     _filter_inventory_by_deal_status,
     _filter_inventory_by_readiness,
     _filter_inventory_by_search,
+    _find_exact_match_url,
     _group_key,
     _mandatory_fields_missing,
     _normalize_enrichment_write,
@@ -35,6 +36,7 @@ from fde_agent.api.routes.propguru.inventory import (
     _paginate_items,
     _property_code_for,
     _society_name_tokens,
+    _token_present,
     _validate_enrichment_society_match,
     _validate_enrichment_source,
     evaluate_derive_agent_readiness,
@@ -807,6 +809,81 @@ class TestValidateEnrichmentSocietyMatch:
         )
         assert result == (None, False)
 
+    def test_excerpt_alone_can_pass_when_url_and_title_are_generic(self):
+        # Real case, design doc §49: a developer's own official project page
+        # has a generic URL/title, but its FAQ section explicitly names the
+        # sub-project (using the roman numeral "Amoda II" for "Amoda 2").
+        excerpt = (
+            "Amoda I - Superstructure completed. Amoda II - Superstructure "
+            "completed. What are the total no. of floors in each plot at "
+            "Birla Navya Gurugram? Each plot consists of Basement + Stilt + "
+            "4 Floors + Terrace"
+        )
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "total_floor",
+            "4",
+            True,
+            "https://www.birlaestates.com/birla-navya-gurugram",
+            "Birla Navya - Buy 3 BHK & 4 BHK Premium Residential Flat",
+            excerpt,
+        )
+        assert result == ("4", True)
+
+    def test_excerpt_without_distinguishing_words_is_still_rejected(self):
+        # The excerpt path is a genuine OR, not a bypass — an excerpt that
+        # still only names the shared brand must not pass.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "total_floor",
+            "4",
+            True,
+            "https://www.birlaestates.com/birla-navya-gurugram",
+            "Birla Navya - Buy 3 BHK & 4 BHK Premium Residential Flat",
+            "Birla Navya offers premium floor residences across Gurugram.",
+        )
+        assert result == (None, False)
+
+    def test_builder_field_still_exempt_regardless_of_excerpt(self):
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "builder",
+            "Birla Estates",
+            True,
+            "https://www.birlaestates.com/birla-navya-gurugram",
+            None,
+            None,
+        )
+        assert result == ("Birla Estates", True)
+
+
+class TestTokenPresent:
+    def test_plain_substring_match(self):
+        assert _token_present("amoda", "birla navya amoda 2 gurugram") is True
+
+    def test_plain_substring_no_match(self):
+        assert _token_present("avik", "birla navya amoda 2 gurugram") is False
+
+    def test_roman_numeral_matches_digit_token(self):
+        assert _token_present("2", "amoda ii superstructure completed") is True
+
+    def test_roman_numeral_four(self):
+        assert _token_present("4", "this is phase iv of the township") is True
+
+    def test_roman_numeral_uses_word_boundary_not_bare_substring(self):
+        # "ii" must not match inside unrelated words like "skiing"/"building".
+        assert _token_present("2", "we went skiing near a tall building") is False
+
+    def test_roman_numeral_word_boundary_avoids_iv_inside_drive(self):
+        assert _token_present("4", "a long drive through the city") is False
+
+    def test_digit_token_still_matches_plain_digit(self):
+        assert _token_present("2", "amoda 2 sector 63a") is True
+
+    def test_non_numeric_token_has_no_roman_fallback(self):
+        assert _token_present("amoda", "amoda ii project") is True  # substring still matches
+        assert _token_present("avik", "amoda ii project") is False
+
 
 class TestBuildLocationQueryPrefix:
     """Design doc §44 — a real, live-observed bug: locality_name and
@@ -1076,3 +1153,49 @@ class TestEnrichmentFieldDescriptions:
         # description should explicitly warn against the other type.
         assert "area" in ENRICHMENT_FIELD_DESCRIPTIONS["acre_99_listing_range"].lower()
         assert "money" in ENRICHMENT_FIELD_DESCRIPTIONS["unit_size_id"].lower() or "price" in ENRICHMENT_FIELD_DESCRIPTIONS["unit_size_id"].lower()
+
+
+class TestFindExactMatchUrl:
+    SOCIETY = "Birla Navya Amoda 2"
+
+    def test_returns_first_matching_url(self):
+        results = [
+            {"title": "Birla Navya Sector 63A", "url": "https://www.birlaproject.com/birla-navya-sector-63a"},
+            {"title": "Birla Navya Amoda 2 Details", "url": "https://birlahomes.co.in/birla-navya-amoda-2-gurugram"},
+        ]
+        assert _find_exact_match_url(self.SOCIETY, results) == "https://birlahomes.co.in/birla-navya-amoda-2-gurugram"
+
+    def test_no_match_returns_none(self):
+        results = [
+            {"title": "Birla Navya Avik", "url": "https://www.99acres.com/birla-navya-avik-r409743"},
+            {"title": "Birla Navya Sector 63A", "url": "https://www.birlaproject.com/birla-navya-sector-63a"},
+        ]
+        assert _find_exact_match_url(self.SOCIETY, results) is None
+
+    def test_skips_blocked_domains_even_if_matching(self):
+        results = [
+            {"title": "Amoda 2", "url": "https://www.99acres.com/birla-navya-amoda-2-npxid"},
+            {"title": "Amoda 2 official", "url": "https://birlahomes.co.in/birla-navya-amoda-2-gurugram"},
+        ]
+        result = _find_exact_match_url(self.SOCIETY, results, blocked_domains=("99acres.com",))
+        assert result == "https://birlahomes.co.in/birla-navya-amoda-2-gurugram"
+
+    def test_all_blocked_returns_none(self):
+        results = [{"title": "Amoda 2", "url": "https://www.99acres.com/birla-navya-amoda-2-npxid"}]
+        result = _find_exact_match_url(self.SOCIETY, results, blocked_domains=("99acres.com",))
+        assert result is None
+
+    def test_roman_numeral_match_also_works_here(self):
+        results = [{"title": "Amoda II", "url": "https://example.com/birla-navya-amoda-ii-project"}]
+        assert _find_exact_match_url(self.SOCIETY, results) == "https://example.com/birla-navya-amoda-ii-project"
+
+    def test_empty_society_name_returns_none(self):
+        results = [{"title": "x", "url": "https://example.com/anything"}]
+        assert _find_exact_match_url("", results) is None
+
+    def test_empty_results_returns_none(self):
+        assert _find_exact_match_url(self.SOCIETY, []) is None
+
+    def test_result_missing_url_key_skipped_not_crashed(self):
+        results = [{"title": "no url here"}, {"title": "Amoda 2", "url": "https://example.com/birla-navya-amoda-2"}]
+        assert _find_exact_match_url(self.SOCIETY, results) == "https://example.com/birla-navya-amoda-2"

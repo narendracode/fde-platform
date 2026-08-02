@@ -32,10 +32,13 @@ dependencies = [
     # Queue
     "celery[redis]>=5.4.0",
     "redis>=5.2.1",
-    # Search (optional — graceful fallback if key absent)
+    # Search — DuckDuckGo (ddgs) is keyless and tried first; Tavily is an
+    # optional fallback if configured.
+    "ddgs>=9.0.0",
     "tavily-python>=0.5.0",
-    # HTTP client
-    "httpx>=0.27.2",
+    # HTTP client — [http2] is a declared dep, not an accidental transitive
+    # pull, since propguru_fetch_page_content relies on it (design doc §50).
+    "httpx[http2]>=0.27.2",
     # Memory / RAG
     "pgvector>=0.3.0",
     "pypdf>=4.0.0",

@@ -1017,6 +1017,17 @@ class PropguruInventoryEnrichment(Base):
     # URLs that carry no distinguishing text at all, so the §43 society-match
     # guardrail has nothing to check on URL alone even for a perfect source.
     source_title: Mapped[str | None] = mapped_column(String(300))
+    # Design doc §49 — a literal, verbatim excerpt of the text that actually
+    # supports the value, from the search snippet or a fetched page. Needed
+    # because some legitimate sources' URL AND title carry the shared-brand
+    # name only, with the distinguishing sub-project name appearing deeper in
+    # the page body — confirmed live on a real listing page (an FAQ answer
+    # naming the exact sub-project sat ~4700 characters into the page, well
+    # past both the URL and the <title>). The §43 society-match guardrail now
+    # also accepts this field as a third place to find every distinguishing
+    # word — always a real excerpt, never a paraphrase, so it stays audit-
+    # able (an analyst can check it genuinely appears at source_url).
+    source_excerpt: Mapped[str | None] = mapped_column(Text)
     # 99acres | housing | web_search | mysql_native | analyst
     source_type: Mapped[str] = mapped_column(String(20), default="web_search")
     # False = a real, persisted "searched, nothing there" attempt — distinct

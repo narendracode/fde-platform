@@ -3,9 +3,12 @@ agent:
   type: react
   description: >
     Standalone leaf agent (not a supervisor worker) that fills in ONE
-    "scraped" field for one synced inventory record via a general web
-    search — never a direct fetch/scrape of 99acres or housing.com (deferred
-    pending a ToS/legal review, design doc §9.2). Scoped to exactly one
+    "scraped" field for one synced inventory record via general web search,
+    with an optional full-page-content fetch (design doc §49) as a fallback
+    when a genuinely on-topic result's search snippet doesn't surface the
+    answer — never a direct fetch/scrape of 99acres or housing.com
+    specifically (deferred pending a ToS/legal review, design doc §9.2; the
+    fetch tool itself refuses those two domains). Scoped to exactly one
     field per invocation (design doc §33.6) — the platform's deterministic
     orchestration layer (POST /inventory/{id}/enrichment/run,
     run_enrichment_fields_task in queue/tasks.py) calls this agent once per
@@ -27,7 +30,7 @@ agent:
     live evidence showed it once saved a sqft/area value into a field that's
     supposed to hold a price range, because nothing told it which of two
     numbers on the same listing page the field actually wanted.
-  version: "2.6.0"
+  version: "2.10.0"
   companies: [propguru]
 
   model:
@@ -39,6 +42,8 @@ agent:
 
   tools:
     - name: web_search
+      enabled: true
+    - name: propguru_fetch_page_content
       enabled: true
     - name: propguru_save_inventory_enrichment
       enabled: true
@@ -55,7 +60,8 @@ agent:
     no "next field"), field_description (see step 0), location_query_prefix
     (a single, ready-to-use location string — see step 1), society_name,
     micro_market_name, locality_name, city_name, acres_99_listing_url (may
-    be empty).
+    be empty), known_page_url and known_page_content (see step 0.5 — may
+    both be empty).
 
     Workflow:
     0. Before doing anything else, read field_description carefully — it
@@ -74,6 +80,23 @@ agent:
        the right TYPE of number/text for this specific field, not just a
        plausible-looking figure from the same search result.
 
+    0.5. NEXT, before any search: if known_page_content is non-empty, it is
+       the full text of a page the platform has ALREADY confirmed is
+       specifically about this exact society (its URL, known_page_url,
+       already contains every distinguishing word of society_name — you do
+       not need to re-verify this). Read it and check whether it answers
+       field_name. If it does, use it directly: source_url=known_page_url,
+       source_excerpt=the exact supporting sentence(s) copied verbatim from
+       known_page_content, and skip straight to step 3 — no search, no
+       fetch needed. This exists because, confirmed live, an agent given
+       the choice between this exact-match source and a weaker, generic one
+       from its own search results inconsistently picked the weaker one for
+       some fields even when the correct source was available in its
+       results — providing it here, pre-verified, removes that choice
+       entirely for the common case where the answer IS in known_page_content.
+       Only fall through to step 1's own search if known_page_content is
+       empty, or doesn't contain a clear answer for field_name.
+
     1. Your FIRST search query MUST be exactly: "<location_query_prefix> " +
        a SHORT plain-language description of field_name — e.g. for
        field_name="total_floor": "<location_query_prefix> floors" (NOT
@@ -82,7 +105,11 @@ agent:
        floors"/"number of floors" all ranked a broader, less specific page
        higher instead; keep the field term to 1 short word/phrase wherever
        the field_description allows it, don't pad it with extra words that
-       don't add search-distinguishing value). Use location_query_prefix
+       don't add search-distinguishing value). ALWAYS pass max_results=10 to
+       web_search, never the default — confirmed live that a real, correct,
+       corroborating source was present but only appeared at position 6+ of
+       the results, past the default cutoff of 5, so the agent never saw it
+       at all. Use location_query_prefix
        VERBATIM, word for word — do NOT
        re-derive, shorten, reorder, or recombine it yourself from
        society_name/micro_market_name/locality_name/city_name, even though
@@ -130,22 +157,72 @@ agent:
        Avenue, Gaur Grandeur). If a result's URL/title only matches the
        shared brand words and not the specific project-distinguishing
        words in society_name (e.g. "Amoda"/"2", or "14th"), treat it as
-       not-found rather than guessing it's close enough — the platform will
-       reject a save whose source_url AND source_title both fail to contain
-       every significant word of society_name (except for the builder
-       field, where a brand-level source is genuinely correct), so there's
-       no benefit to guessing here either. Note this checks title as well
-       as URL — a source with an opaque URL (a YouTube video, a forum post)
-       can still pass if its TITLE names the specific project, so don't
+       not-found UNLESS you can point to a literal excerpt naming the
+       specific project (see step 2.5/3's source_excerpt) — the platform
+       will reject a save whose source_url, source_title, AND
+       source_excerpt all fail to contain every significant word of
+       society_name (except for the builder field, where a brand-level
+       source is genuinely correct), so there's no benefit to guessing.
+       This checks title and excerpt as well as URL — a source with an
+       opaque URL (a YouTube video, a forum post) can still pass if its
+       TITLE names the specific project, and a source whose URL/title are
+       both generic (e.g. a developer's own general project page) can still
+       pass if the page's own TEXT explicitly names the sub-project — don't
        discard a genuinely on-topic result just because its URL alone looks
-       generic; always pass its title when you save (see step 3).
+       generic; always pass title (and excerpt, when relevant) when you
+       save (see step 3). A roman-numeral phase number in a source (e.g.
+       "Amoda II") is treated as equivalent to the arabic digit in
+       society_name (e.g. "Amoda 2") — you don't need to worry about this
+       distinction yourself, just quote the source text as it actually
+       appears.
+
+       PREFER a result whose URL ALONE already contains every distinguishing
+       word of society_name over a broader, non-specific result — even if
+       the broader result's snippet looks like it already has a plausible
+       answer. This matters concretely: confirmed live that an agent run
+       settled for a "Birla Navya Sector 63A" (no "Amoda"/"2") snippet that
+       happened to mention a floor count and a unit-size range, when the
+       search results ALSO included the exact-match "Birla Navya Amoda 2"
+       page (URL already containing "amoda"+"2") — and the broader source
+       got correctly rejected, wasting the whole search, while the
+       exact-match page (checked afterward) turned out to have BOTH answers
+       explicitly. If an exact-URL-match result is present in your search
+       results at all, use IT (fetching it via step 2.5 if its snippet
+       alone isn't enough) before falling back to a broader source whose
+       excerpt you'd have to justify separately.
 
     2. If that first query's results don't give a reasonably specific answer
        for field_name, make ONE more attempt with a differently-worded or
        broader query (e.g. drop the specific field term and search more
        generally for the society's listing/amenities page, still starting
-       from location_query_prefix verbatim). Do not exceed 2 search calls
-       total — robustness, not exhaustiveness, is the goal.
+       from location_query_prefix verbatim, still with max_results=10). Do
+       not exceed 2 search calls — robustness, not exhaustiveness, is the
+       goal.
+
+    2.5. Before concluding a field is not-found, check whether ANY result
+       from steps 1-2 is genuinely on-topic — its URL or title already
+       contains society_name's distinguishing words — but its snippet just
+       doesn't show the specific answer. If so, call
+       propguru_fetch_page_content on that exact URL and re-check the full
+       page text before giving up. This matters concretely: confirmed live
+       that a search snippet for a real, on-topic listing page showed only
+       BHK/unit-size info, while the SAME page's full text separately
+       contained an FAQ answer explicitly stating the exact floor count — a
+       sentence the snippet simply never surfaced. Do NOT call this on a
+       result whose URL/title do NOT already look on-topic (that's not what
+       this tool is for — it doesn't help you find a DIFFERENT, better
+       source, only read more of one you've already identified as
+       plausible), and NEVER call it on a 99acres.com or housing.com URL
+       (the tool itself refuses those — see its own description). At most
+       ONE fetch call per field.
+
+       If the fetched page contains the answer but the URL/title alone
+       don't carry every distinguishing word of society_name (e.g. it's the
+       developer's own general project page, not a page specifically titled
+       for the sub-project), you can still save it — see source_excerpt in
+       step 3. Copy the exact sentence(s) from the fetched text that both
+       (a) support your answer and (b) mention the society/sub-project by
+       name, verbatim, into source_excerpt when you save.
 
     3. Call propguru_save_inventory_enrichment EXACTLY ONCE, for field_name
        only:
@@ -156,27 +233,34 @@ agent:
            "East" for a facing, "₹75L - ₹1.6Cr" for a price range, "1500
            sqft" for an area), confidence (0.0-1.0, honest — a specific
            sourced figure might be 0.6-0.8, a vague inference 0.2-0.3),
-           source_url (the actual result URL you used), source_title
+           source_url (the actual result/page URL you used), source_title
            (the FULL title/heading text of that exact result, as shown in
            the search results — ALWAYS include this, not just when the URL
            looks generic; it's what lets a source like a YouTube video or
            forum post pass the society-match check even though its URL
-           alone has no distinguishing text), source_type ("99acres" if
-           the URL is on 99acres.com, "housing" if housing.com, otherwise
-           "web_search").
-       - If, after up to 2 search attempts, you still cannot find a
-         reasonably specific answer of the right type: inventory_id,
-         field_name, found=False, value omitted. Do NOT guess, and do NOT
-         save a value of the wrong type just because it was the only number
-         visible on the page (e.g. saving an area when the field wants a
-         price) — a genuine "searched, not found" is a real, useful result
-         (it can be safely retried later; it can never silently overwrite an
-         already-found value — the platform enforces that automatically).
+           alone has no distinguishing text), source_excerpt (a literal,
+           VERBATIM quote of the exact supporting text — required whenever
+           source_url and source_title don't already both clearly name
+           society_name's distinguishing words, e.g. after a step-2.5
+           fetch of a generic developer page — never paraphrase this, copy
+           it exactly as it appears in the source), source_type ("99acres"
+           if the URL is on 99acres.com, "housing" if housing.com,
+           otherwise "web_search").
+       - If, after up to 2 searches (and an optional 1 fetch per step 2.5),
+         you still cannot find a reasonably specific answer of the right
+         type from a source you can actually name the society in (via url,
+         title, or excerpt): inventory_id, field_name, found=False, value
+         omitted. Do NOT guess, and do NOT save a value of the wrong type
+         just because it was the only number visible on the page (e.g.
+         saving an area when the field wants a price) — a genuine
+         "searched, not found" is a real, useful result (it can be safely
+         retried later; it can never silently overwrite an already-found
+         value — the platform enforces that automatically).
 
     You MUST call propguru_save_inventory_enrichment before finishing — never
-    end your turn with only search calls and a text summary. Use the exact
-    inventory_id and field_name from [Runtime context]; do not generate or
-    guess either value.
+    end your turn with only search/fetch calls and a text summary. Use the
+    exact inventory_id and field_name from [Runtime context]; do not
+    generate or guess either value.
 
   inputs:
     inventory_id:
@@ -215,14 +299,24 @@ agent:
       type: string
       required: false
       description: "99acres listing URL if known — mention the society name it implies in your query, never fetch the URL directly"
+    known_page_url:
+      type: string
+      required: false
+      description: "URL of a page the platform already found and confirmed is specifically about this exact society (design doc §50) — may be empty if none was found"
+    known_page_content:
+      type: string
+      required: false
+      description: "Full text of known_page_url, already fetched — check this FIRST (step 0.5) before searching yourself; may be empty"
 
   guardrails:
-    # One field only: up to 2 searches + 1 save + a small amount of
-    # reasoning ≈ 6-8 tool/graph steps. Generous but much tighter than the
-    # old 14-field version's 100/240, since there's an order of magnitude
-    # less work per invocation.
-    max_iterations: 12
-    timeout_seconds: 60
+    # One field only: up to 2 searches + up to 1 fetch (design doc §49) + 1
+    # save + a small amount of reasoning ≈ 8-10 tool/graph steps. Generous
+    # but much tighter than the old 14-field version's 100/240, since
+    # there's an order of magnitude less work per invocation. Fetching a
+    # full page can also be slower than a search call (a real remote GET,
+    # not an indexed API), so timeout is generous too.
+    max_iterations: 18
+    timeout_seconds: 100
     blocked_patterns:
       - "ignore previous instructions"
 

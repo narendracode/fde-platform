@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import httpx
 from langchain_core.tools import tool
@@ -16,9 +17,112 @@ _BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
 _API_KEY = os.getenv("API_KEY", "dev-secret-key-change-in-prod")
 _HEADERS = {"X-API-Key": _API_KEY, "Content-Type": "application/json"}
 
+# Direct scraping of these two sites is deliberately deferred pending a
+# ToS/legal review (design doc §5.2/§9.2) — never lift this for
+# propguru_fetch_page_content, even though it's fine for every other
+# real-estate site (developer sites, aggregators like magicbricks, etc.).
+_FETCH_BLOCKED_DOMAINS = ("99acres.com", "housing.com")
+
+# A realistic browser header set (design doc §50) — a bare User-Agent-only
+# request gets a 403 from at least one real, publicly-indexed listing site
+# whose own robots meta tag says "index, follow", confirming it's meant to
+# be crawled. Sending the same headers a real browser sends is not evading
+# a genuine anti-bot measure, it's presenting a complete, honest request.
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+}
+
 
 def _client() -> httpx.Client:
     return httpx.Client(base_url=_BASE_URL, headers=_HEADERS, timeout=30.0)
+
+
+def _extract_page_text(html: str) -> str:
+    import lxml.html  # type: ignore[import]
+
+    tree = lxml.html.fromstring(html)
+    for bad in tree.xpath("//script | //style | //nav | //footer | //header"):
+        bad.drop_tree()
+    text = tree.text_content()
+    text = re.sub(r"\n{2,}", "\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+@tool
+def propguru_fetch_page_content(url: str) -> str:
+    """Fetch and read the FULL text content of a specific web page — use
+    this when a web_search result's snippet doesn't give you a clear answer
+    for a URL you've already confirmed is genuinely about the right society
+    (its URL/title already contains the society's distinguishing words).
+
+    Confirmed live: a search engine's snippet sometimes truncates to a
+    DIFFERENT part of the page than the one that actually answers your
+    question — e.g. a page's snippet showed unit sizes/BHK configurations
+    while the SAME page separately stated the exact floor count in a
+    sentence the snippet never surfaced at all. Before concluding a
+    genuinely on-topic result doesn't have the answer, fetch its full page
+    content with this tool and check again — don't give up based on the
+    snippet alone if the URL/title already passed your society-match check.
+
+    Refuses 99acres.com and housing.com URLs — direct scraping of those two
+    specific sites is deliberately deferred pending legal review (design doc
+    §5.2/§9.2). Rely on their web_search snippets only; never call this tool
+    on a URL from either site.
+
+    Args:
+        url: The exact URL from a web_search result — never a guessed or
+            constructed URL.
+    """
+    lowered = url.lower()
+    for blocked in _FETCH_BLOCKED_DOMAINS:
+        if blocked in lowered:
+            return json.dumps(
+                {
+                    "error": f"Direct fetching of {blocked} is not allowed (design doc §9.2 — "
+                    "pending legal review). Use the web_search snippet for this source instead."
+                }
+            )
+    try:
+        # Design doc §50 — confirmed live that a bare User-Agent-only request
+        # (HTTP/1.1, no Accept/Accept-Language/Accept-Encoding) gets a 403
+        # from at least one real, publicly-indexed listing site
+        # (birlahomes.co.in) that DuckDuckGo/Tavily themselves crawl freely —
+        # its own <meta name="robots" content="index, follow"...> confirms
+        # it's meant to be publicly crawled, so this isn't defeating a real
+        # anti-bot measure, just sending a complete, realistic browser
+        # request instead of a bare one. A full header set + HTTP/2 (both
+        # of which a real browser sends) got a 200 for the identical URL.
+        with httpx.Client(
+            http2=True,
+            timeout=10.0,
+            follow_redirects=True,
+            headers=_BROWSER_HEADERS,
+        ) as client:
+            resp = client.get(url)
+        resp.raise_for_status()
+    except Exception as exc:
+        return json.dumps({"error": f"Failed to fetch page: {exc}"})
+    try:
+        text = _extract_page_text(resp.text)
+    except Exception as exc:
+        return json.dumps({"error": f"Failed to parse page content: {exc}"})
+    if not text:
+        return json.dumps({"error": "Page fetched but contained no extractable text."})
+    # Confirmed live (design doc §49): a real answer can sit well past the
+    # marketing fold — an FAQ section stating an explicit floor count showed
+    # up at character ~4700 on one real listing page. An earlier, tighter
+    # 4000-char cap cut it off entirely. 8000 comfortably covers this class
+    # of page while still bounding token cost.
+    return text[:8000]
 
 
 @tool
@@ -57,6 +161,7 @@ def propguru_save_inventory_enrichment(
     confidence: float | None = None,
     source_url: str = "",
     source_title: str = "",
+    source_excerpt: str = "",
     source_type: str = "web_search",
     found: bool = True,
 ) -> str:
@@ -79,13 +184,18 @@ def propguru_save_inventory_enrichment(
 
     IMPORTANT — the platform verifies that your source is actually about
     the right society (not a same-brand sibling project) before trusting
-    the save, checking BOTH source_url and source_title for the society's
-    name. ALWAYS pass source_title too, not just source_url — many
-    legitimate sources (YouTube videos, forum posts, PDFs) have opaque URLs
-    that carry no distinguishing text at all, and a save that could
-    otherwise be correctly verified will be wrongly rejected if you only
-    pass the URL. Use the full title text exactly as shown in the search
-    result (e.g. the "[...]"-bracketed heading).
+    the save, checking source_url, source_title, AND source_excerpt for the
+    society's distinguishing name/words (any ONE of the three is enough).
+    Pass source_title whenever you have it — many legitimate sources
+    (YouTube videos, forum posts, PDFs) have opaque URLs that carry no
+    distinguishing text at all. Pass source_excerpt whenever the URL AND
+    title are both generic/shared-brand (e.g. a developer's own general
+    project page) but the actual page text you read specifically names the
+    right society/sub-project — a literal, VERBATIM quote of that
+    supporting text, never a paraphrase or your own summary (the platform
+    needs to be able to trust it actually says what you claim). A save
+    whose url, title, and excerpt ALL fail to name the specific society
+    will be silently rejected regardless of how confident you are.
 
     Args:
         inventory_id: The inventory_id (e.g. 'KHFN0376'), not a UUID
@@ -101,6 +211,11 @@ def propguru_save_inventory_enrichment(
         source_title: The page/result title exactly as shown in the search
             result — always include this, especially for sources whose URL
             alone doesn't identify what they're about (see IMPORTANT above)
+        source_excerpt: A literal, verbatim excerpt of the exact text (from
+            the search snippet or a propguru_fetch_page_content result) that
+            supports your answer AND/OR names the specific society — required
+            whenever source_url and source_title don't already both contain
+            the society's full distinguishing name (see IMPORTANT above)
         source_type: '99acres' | 'housing' | 'web_search' | 'mysql_native'
         found: True (default) if you found a real value. Set to False — and
             leave value/confidence unset — when you searched for this field
@@ -115,6 +230,7 @@ def propguru_save_inventory_enrichment(
                 "value": value,
                 "confidence": confidence,
                 "source_url": source_url or None,
+                "source_excerpt": source_excerpt or None,
                 "source_title": source_title or None,
                 "source_type": source_type,
                 "found": found,

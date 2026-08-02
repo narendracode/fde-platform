@@ -217,6 +217,8 @@ def _apply_mirror_fallback_to_enrichment_display(result: dict[str, Any]) -> None
             "value": str(mirror_value),
             "confidence": 1.0,
             "source_url": None,
+            "source_title": None,
+            "source_excerpt": None,
             "source_type": "mysql_mirror",
             "found": True,
             "scraped_at": None,
@@ -497,6 +499,22 @@ def _validate_enrichment_source(
 # field here, which is a fact specific to the one unit/society being enriched.
 _ENRICHMENT_STOPWORDS = frozenset({"the", "a", "an", "of", "by", "in", "at", "and", "phase"})
 _SOCIETY_MATCH_EXEMPT_FIELDS = frozenset({"builder"})
+# Design doc §49 — a plain digit token in the society name (e.g. the "2" in
+# "Amoda 2") may appear in a real source as a roman numeral instead (e.g.
+# "Amoda II") — a notation difference, not a different project. Only 1-10;
+# Indian real-estate phase numbering essentially never goes past this.
+_ROMAN_NUMERAL_FOR_DIGIT = {
+    "1": "i",
+    "2": "ii",
+    "3": "iii",
+    "4": "iv",
+    "5": "v",
+    "6": "vi",
+    "7": "vii",
+    "8": "viii",
+    "9": "ix",
+    "10": "x",
+}
 
 
 def _society_name_tokens(society_name: str) -> list[str]:
@@ -510,6 +528,21 @@ def _society_name_tokens(society_name: str) -> list[str]:
     return [t for t in raw if t and (t.isdigit() or len(t) >= 2) and t not in _ENRICHMENT_STOPWORDS]
 
 
+def _token_present(token: str, text: str) -> bool:
+    """Pure — is `token` present in `text`? A plain substring check, except
+    for numeric tokens (design doc §49) where a roman-numeral spelling also
+    counts (e.g. society token "2" matches a source's "amoda ii"). The roman
+    form is matched with a word boundary, not plain substring — "ii"/"iv"
+    etc. are short enough to appear inside unrelated words (e.g. "skiing")
+    otherwise, which plain digits like "2" aren't at meaningful risk of."""
+    if token in text:
+        return True
+    roman = _ROMAN_NUMERAL_FOR_DIGIT.get(token)
+    if roman and re.search(rf"\b{roman}\b", text):
+        return True
+    return False
+
+
 def _validate_enrichment_society_match(
     society_name: str | None,
     field_name: str,
@@ -517,27 +550,36 @@ def _validate_enrichment_society_match(
     found: bool,
     source_url: str | None,
     source_title: str | None = None,
+    source_excerpt: str | None = None,
 ) -> tuple[str | None, bool]:
-    """Pure — the code-level guardrail behind design doc §43/§45. Requires
-    EVERY non-stopword token of the actual society name to appear in EITHER
-    the source_url OR the source_title before a save is trusted, for every
-    field except `builder` (see module comment above). A source describing a
-    same-brand sibling project is worse than no source at all here — it
-    silently answers a question about a DIFFERENT property, not a
+    """Pure — the code-level guardrail behind design doc §43/§45/§49. Requires
+    EVERY non-stopword token of the actual society name to appear in ANY ONE
+    of source_url, source_title, OR source_excerpt before a save is trusted,
+    for every field except `builder` (see module comment above). A source
+    describing a same-brand sibling project is worse than no source at all
+    here — it silently answers a question about a DIFFERENT property, not a
     lower-confidence version of the right answer, the same "wrong data is
     worse than missing data" principle as _validate_enrichment_source (§42).
     Deliberately strict — a genuinely ambiguous source (e.g. missing just one
-    distinguishing token in BOTH url and title) is rejected rather than
+    distinguishing token in url, title, AND excerpt) is rejected rather than
     guessed at; a caller can always retry. No-op if society_name is unknown
     or field_name is exempt.
 
-    title is checked as a genuine OR, not just a fallback when url is empty
-    (§45) — some real, legitimate sources have opaque URLs that carry zero
-    distinguishing text at all (confirmed live: a YouTube video specifically
-    about "Birla Navya Amoda 2" with an explicit, correct answer in its
-    transcript, but a URL that's just an opaque video ID) — for those, the
-    title is the ONLY place the match can ever be found, so checking it only
-    when the URL already failed would still incorrectly reject them."""
+    title and excerpt are each checked as a genuine OR, not just a fallback
+    when url is empty (§45/§49) — some real, legitimate sources have opaque
+    URLs that carry zero distinguishing text at all (confirmed live: a
+    YouTube video specifically about "Birla Navya Amoda 2" with an explicit,
+    correct answer in its transcript, but a URL that's just an opaque video
+    ID) — for those, the title may be the only place a match can be found.
+    Separately, some sources' URL AND title carry only the shared-brand name,
+    with the distinguishing fact sitting deep in the page body (confirmed
+    live: a developer's own official listing page whose FAQ section, ~4700
+    characters in, explicitly named the specific sub-project while the
+    URL/title stayed generic) — excerpt is what lets THAT class of source
+    pass. source_excerpt must be a literal, verbatim quote of supporting
+    text (from a search snippet or a fetched page), never a paraphrase — this
+    keeps it independently auditable against source_url, unlike trusting the
+    caller's own summary of what a source says."""
     if not found or value is None:
         return value, found
     if field_name in _SOCIETY_MATCH_EXEMPT_FIELDS or not society_name:
@@ -547,9 +589,49 @@ def _validate_enrichment_society_match(
         return value, found
     url = (source_url or "").lower()
     title = (source_title or "").lower()
-    if all(t in url for t in tokens) or all(t in title for t in tokens):
+    excerpt = (source_excerpt or "").lower()
+    if (
+        all(_token_present(t, url) for t in tokens)
+        or all(_token_present(t, title) for t in tokens)
+        or all(_token_present(t, excerpt) for t in tokens)
+    ):
         return value, found
     return None, False
+
+
+def _find_exact_match_url(
+    society_name: str | None, search_results: list[dict], blocked_domains: tuple[str, ...] = ()
+) -> str | None:
+    """Pure — design doc §50. Given a list of {"title","url",...} search
+    results, returns the first URL that already contains EVERY
+    distinguishing token of society_name (reusing the same
+    _society_name_tokens/_token_present matching the save-time guardrail
+    itself trusts, so a URL this picks is exactly as strict as what would
+    ultimately be accepted downstream). Skips any URL on a blocked domain
+    (99acres.com/housing.com — §9.2's direct-fetch deferral) even if it
+    would otherwise match, since it could never actually be fetched.
+
+    Exists because an LLM, given the same search results across multiple
+    per-field calls for the same property, inconsistently chose between
+    this exact-match source and a weaker, non-specific one depending on the
+    field — confirmed live (§50) it settled for a generic "Birla Navya
+    Sector 63A" source for total_floor/unit_size_id in the same run where
+    it correctly used the exact "Birla Navya Amoda 2" URL for other fields.
+    Finding this URL ONCE, deterministically, before the per-field loop
+    starts (see run_enrichment_fields_task) removes that inconsistency
+    rather than trying to prompt the model into it more forcefully."""
+    tokens = _society_name_tokens(society_name or "")
+    if not tokens:
+        return None
+    for r in search_results:
+        url = (r.get("url") or "").lower()
+        if not url:
+            continue
+        if any(b in url for b in blocked_domains):
+            continue
+        if all(_token_present(t, url) for t in tokens):
+            return r.get("url")
+    return None
 
 
 def _build_location_query_prefix(
@@ -1431,6 +1513,7 @@ def _enrichment_out(e: PropguruInventoryEnrichment) -> dict[str, Any]:
         "confidence": e.confidence,
         "source_url": e.source_url,
         "source_title": e.source_title,
+        "source_excerpt": e.source_excerpt,
         "source_type": e.source_type,
         "found": e.found,
         "scraped_at": e.scraped_at.isoformat() if e.scraped_at else None,
@@ -1449,6 +1532,10 @@ class SaveEnrichmentRequest(BaseModel):
     # legitimate sources (YouTube, forums) have opaque URLs with nothing
     # for the society-match guardrail to check.
     source_title: str | None = None
+    # Design doc §49 — a literal, verbatim excerpt of supporting text.
+    # Needed when a source's URL AND title carry only the shared-brand name,
+    # with the distinguishing fact sitting deeper in the page body.
+    source_excerpt: str | None = None
     source_type: str = "web_search"
     # False = "searched this field, found nothing" — a real, persisted
     # attempt, not a skip. Design doc §30.
@@ -1571,14 +1658,15 @@ async def save_inventory_enrichment(
     effective_value, effective_found = _validate_enrichment_source(
         req.field_name, effective_value, effective_found, req.source_url
     )
-    # Guardrail 3, design doc §43/§45 — a value sourced from the right site
-    # but describing a DIFFERENT sibling project under the same shared brand
-    # (e.g. "Birla Navya Avik" instead of "Birla Navya Amoda 2") is also
-    # coerced to not-found. Checks source_title too (§45), not just
-    # source_url — some legitimate sources (YouTube, forums) have opaque
-    # URLs with no distinguishing text at all. Runs last so all three
-    # compose correctly regardless of which invalid combination a caller
-    # sends.
+    # Guardrail 3, design doc §43/§45/§49 — a value sourced from the right
+    # site but describing a DIFFERENT sibling project under the same shared
+    # brand (e.g. "Birla Navya Avik" instead of "Birla Navya Amoda 2") is
+    # also coerced to not-found. Checks source_title (§45) and source_excerpt
+    # (§49) too, not just source_url — some legitimate sources have opaque
+    # URLs/titles with no distinguishing text at all, but a literal, quoted
+    # excerpt from deeper in the page can still carry it. Runs last so all
+    # three compose correctly regardless of which invalid combination a
+    # caller sends.
     effective_value, effective_found = _validate_enrichment_society_match(
         ref.society_name,
         req.field_name,
@@ -1586,6 +1674,7 @@ async def save_inventory_enrichment(
         effective_found,
         req.source_url,
         req.source_title,
+        req.source_excerpt,
     )
 
     existing = (
@@ -1628,11 +1717,13 @@ async def save_inventory_enrichment(
     effective_confidence = req.confidence if effective_found else None
     effective_source_url = req.source_url if effective_found else None
     effective_source_title = req.source_title if effective_found else None
+    effective_source_excerpt = req.source_excerpt if effective_found else None
     if existing:
         existing.value = effective_value
         existing.confidence = effective_confidence
         existing.source_url = effective_source_url
         existing.source_title = effective_source_title
+        existing.source_excerpt = effective_source_excerpt
         existing.source_type = req.source_type
         existing.found = effective_found
         existing.scraped_at = now
@@ -1645,6 +1736,7 @@ async def save_inventory_enrichment(
             confidence=effective_confidence,
             source_url=effective_source_url,
             source_title=effective_source_title,
+            source_excerpt=effective_source_excerpt,
             source_type=req.source_type,
             found=effective_found,
             scraped_at=now,

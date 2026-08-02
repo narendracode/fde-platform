@@ -19,6 +19,7 @@ from fde_agent.agent.tools.propguru.deals import (
     propguru_list_deals,
 )
 from fde_agent.agent.tools.propguru.enrichment import (
+    propguru_fetch_page_content,
     propguru_get_inventory_details,
     propguru_save_inventory_enrichment,
 )
@@ -126,6 +127,7 @@ _TOOL_REGISTRY: dict[str, BaseTool] = {
     "propguru_update_score": propguru_update_score,
     "propguru_get_inventory_details": propguru_get_inventory_details,
     "propguru_save_inventory_enrichment": propguru_save_inventory_enrichment,
+    "propguru_fetch_page_content": propguru_fetch_page_content,
     # ── Platform Memory ───────────────────────────────────────────────────────
     "query_semantic_store": query_semantic_store,
 }
