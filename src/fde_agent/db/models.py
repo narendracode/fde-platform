@@ -1038,6 +1038,28 @@ class PropguruInventoryEnrichment(Base):
     # a later scrape — same HITL discipline as source="analyst" scores elsewhere.
     verified_by_analyst: Mapped[bool] = mapped_column(Boolean, default=False)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Design doc §51 — a proposal a code-level guardrail rejected (§42/§43/
+    # §45/§49) is no longer just discarded to found=false; if it was a real,
+    # non-empty candidate, it's parked here for an analyst to explicitly
+    # approve or reject, rather than silently lost. Non-null pending_value
+    # means "awaiting review" — mutually exclusive with a real found=true
+    # value (a field is either confirmed or has an open question, not both).
+    pending_value: Mapped[str | None] = mapped_column(Text)
+    pending_confidence: Mapped[float | None] = mapped_column(Float)
+    pending_source_url: Mapped[str | None] = mapped_column(String(500))
+    pending_source_title: Mapped[str | None] = mapped_column(String(300))
+    pending_source_excerpt: Mapped[str | None] = mapped_column(Text)
+    # Human-readable reason a guardrail rejected this proposal, shown to the
+    # analyst so they know what to check (e.g. "source doesn't explicitly
+    # name your specific sub-project — verify this is really your unit").
+    pending_reason: Mapped[str | None] = mapped_column(String(300))
+    pending_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # List of source_urls an analyst has explicitly REJECTED for this field —
+    # a future re-enrichment proposing the identical URL again is
+    # auto-suppressed (found=false, no re-queue) rather than asking the same
+    # question twice. This is the "system re-enriches with that feedback"
+    # half of §51 — a rejection decision persists across runs.
+    rejected_source_urls: Mapped[list[str] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

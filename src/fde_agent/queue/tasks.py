@@ -242,6 +242,17 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
             )
             detail = _reference_out(ref)
             detail["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
+            # Design doc §51 — a per-field list of source URLs an analyst has
+            # already explicitly REJECTED, so the agent doesn't waste a
+            # search+guardrail cycle re-proposing the identical source (the
+            # save endpoint would silently re-reject it anyway, but avoiding
+            # the wasted call is worth doing here since the data's already
+            # in hand).
+            rejected_urls_by_field = {
+                e.field_name: e.rejected_source_urls
+                for e in enrichment_rows
+                if e.rejected_source_urls
+            }
             _apply_builder_enrichment_fallback(
                 detail, detail["enrichment"].get("builder", {}).get("value")
             )
@@ -305,6 +316,7 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
                 # SQFT value into acre_99_listing_range (a PRICE field) as a
                 # result of exactly that ambiguity.
                 "field_description": ENRICHMENT_FIELD_DESCRIPTIONS.get(field, ""),
+                "rejected_source_urls": ", ".join(rejected_urls_by_field.get(field, [])),
                 **base_field_context,
             }
             try:

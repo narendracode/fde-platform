@@ -35,6 +35,7 @@ from fde_agent.api.routes.propguru.inventory import (
     _normalize_facing,
     _paginate_items,
     _property_code_for,
+    _should_queue_for_review,
     _society_name_tokens,
     _token_present,
     _validate_enrichment_society_match,
@@ -1199,3 +1200,54 @@ class TestFindExactMatchUrl:
     def test_result_missing_url_key_skipped_not_crashed(self):
         results = [{"title": "no url here"}, {"title": "Amoda 2", "url": "https://example.com/birla-navya-amoda-2"}]
         assert _find_exact_match_url(self.SOCIETY, results) == "https://example.com/birla-navya-amoda-2"
+
+
+class TestShouldQueueForReview:
+    def test_guardrail_rejected_real_value_queues(self):
+        assert _should_queue_for_review(
+            guardrail_rejected=True, original_found=True, original_value="4",
+            already_rejected_url=False, existing_found=False,
+        ) is True
+
+    def test_agent_itself_said_not_found_does_not_queue(self):
+        # Nothing to review — the agent genuinely found nothing, no proposal exists.
+        assert _should_queue_for_review(
+            guardrail_rejected=False, original_found=False, original_value=None,
+            already_rejected_url=False, existing_found=False,
+        ) is False
+
+    def test_no_guardrail_rejection_does_not_queue(self):
+        # A save that passed the guardrails cleanly isn't a "doubtful case."
+        assert _should_queue_for_review(
+            guardrail_rejected=False, original_found=True, original_value="4",
+            already_rejected_url=False, existing_found=False,
+        ) is False
+
+    def test_already_rejected_url_does_not_requeue(self):
+        # design doc §51 — an analyst's reject decision must stick.
+        assert _should_queue_for_review(
+            guardrail_rejected=True, original_found=True, original_value="4",
+            already_rejected_url=True, existing_found=False,
+        ) is False
+
+    def test_field_already_confirmed_does_not_queue(self):
+        # Nothing to review once a field has a real, confirmed answer.
+        assert _should_queue_for_review(
+            guardrail_rejected=True, original_found=True, original_value="4",
+            already_rejected_url=False, existing_found=True,
+        ) is False
+
+    def test_empty_value_does_not_queue(self):
+        # A guardrail "rejection" of an already-empty value isn't a real
+        # candidate to review — _normalize_enrichment_write already turns
+        # this into found=false before the society-match check even runs.
+        assert _should_queue_for_review(
+            guardrail_rejected=True, original_found=True, original_value="",
+            already_rejected_url=False, existing_found=False,
+        ) is False
+
+    def test_none_value_does_not_queue(self):
+        assert _should_queue_for_review(
+            guardrail_rejected=True, original_found=True, original_value=None,
+            already_rejected_url=False, existing_found=False,
+        ) is False

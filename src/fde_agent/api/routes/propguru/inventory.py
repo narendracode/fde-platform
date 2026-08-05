@@ -224,6 +224,13 @@ def _apply_mirror_fallback_to_enrichment_display(result: dict[str, Any]) -> None
             "scraped_at": None,
             "verified_by_analyst": False,
             "verified_at": None,
+            "pending_value": None,
+            "pending_confidence": None,
+            "pending_source_url": None,
+            "pending_source_title": None,
+            "pending_source_excerpt": None,
+            "pending_reason": None,
+            "pending_since": None,
         }
 
 
@@ -349,6 +356,14 @@ def _compute_enrichment_todo(detail: dict[str, Any]) -> dict[str, str]:
         entry = enrichment.get(field)
         if entry and entry.get("found"):
             todo[field] = f"SKIP — already known from enrichment: {entry.get('value')!r}"
+        elif entry and entry.get("pending_value"):
+            # Design doc §51 — a guardrail-flagged proposal is awaiting an
+            # explicit analyst approve/reject; re-attempting it would just
+            # waste a search/LLM call on a question already answered
+            # (pending), not yet resolved (found either way).
+            todo[field] = (
+                f"PENDING — awaiting analyst review: proposed {entry.get('pending_value')!r}"
+            )
         else:
             todo[field] = "ATTEMPT"
     return todo
@@ -632,6 +647,32 @@ def _find_exact_match_url(
         if all(_token_present(t, url) for t in tokens):
             return r.get("url")
     return None
+
+
+def _should_queue_for_review(
+    guardrail_rejected: bool,
+    original_found: bool,
+    original_value: str | None,
+    already_rejected_url: bool,
+    existing_found: bool,
+) -> bool:
+    """Pure — design doc §51's decision of whether a rejected proposal is
+    worth surfacing to an analyst, vs. silently discarding as before.
+    Requires ALL of: a code-level guardrail (not the agent itself) is what
+    caused the rejection; the agent honestly reported found=True with a
+    real, non-empty value (nothing to review if it already said "not
+    found"); the exact source hasn't already been explicitly rejected once
+    before (§51's "remembers the feedback" half); and the field doesn't
+    already have a confirmed found=True answer (nothing to review once
+    settled — a confirmed field is done, a later rejected proposal for it
+    is simply discarded, same as before §51)."""
+    return bool(
+        guardrail_rejected
+        and original_found
+        and original_value
+        and not already_rejected_url
+        and not existing_found
+    )
 
 
 def _build_location_query_prefix(
@@ -1407,6 +1448,16 @@ async def list_inventory(
     )
     enrichment_stats = {row[0]: (row[1], row[2]) for row in enrichment_stats_result.all()}
 
+    # Pending-review counts (design doc §51) — powers a "N need review" badge
+    # on the Inventory list without a separate call per row, same pattern as
+    # enrichment_stats above.
+    pending_review_result = await session.execute(
+        select(PropguruInventoryEnrichment.inventory_id, func.count())
+        .where(PropguruInventoryEnrichment.pending_value.isnot(None))
+        .group_by(PropguruInventoryEnrichment.inventory_id)
+    )
+    pending_review_counts = dict(pending_review_result.all())
+
     # Duplicate-group sizes (Phase 2, §3.5) — across ALL rows, not just the
     # canonical ones fetched above, so the list page knows whether a "N
     # duplicates — show" link is even worth rendering without a separate
@@ -1439,6 +1490,7 @@ async def list_inventory(
         count, most_recent_scraped_at = enrichment_stats.get(r.inventory_id, (0, None))
         item["enrichment_count"] = count
         item["readiness"] = evaluate_inventory_readiness(count, most_recent_scraped_at)
+        item["pending_review_count"] = pending_review_counts.get(r.inventory_id, 0)
         item["duplicate_count"] = max(0, group_sizes.get(r.duplicate_group_key, 1) - 1)
         _apply_builder_enrichment_fallback(item, builder_enrichment.get(r.inventory_id))
         out.append(item)
@@ -1519,6 +1571,15 @@ def _enrichment_out(e: PropguruInventoryEnrichment) -> dict[str, Any]:
         "scraped_at": e.scraped_at.isoformat() if e.scraped_at else None,
         "verified_by_analyst": e.verified_by_analyst,
         "verified_at": e.verified_at.isoformat() if e.verified_at else None,
+        # Design doc §51 — non-null pending_value means this field has a
+        # guardrail-flagged proposal awaiting an explicit analyst decision.
+        "pending_value": e.pending_value,
+        "pending_confidence": e.pending_confidence,
+        "pending_source_url": e.pending_source_url,
+        "pending_source_title": e.pending_source_title,
+        "pending_source_excerpt": e.pending_source_excerpt,
+        "pending_reason": e.pending_reason,
+        "pending_since": e.pending_since.isoformat() if e.pending_since else None,
     }
 
 
@@ -1544,6 +1605,13 @@ class SaveEnrichmentRequest(BaseModel):
 
 class VerifyEnrichmentRequest(BaseModel):
     value: str | None = None  # optional correction — if omitted, verifies the scraped value as-is
+
+
+class ResolvePendingEnrichmentRequest(BaseModel):
+    # "approve": promotes the pending proposal to a real, locked value
+    # (design doc §51). "reject": discards it and remembers the source_url
+    # so it's never re-proposed for review again.
+    decision: str
 
 
 @router.get("/{inventory_id}")
@@ -1646,37 +1714,6 @@ async def save_inventory_enrichment(
             status_code=404, detail=f"Inventory '{inventory_id}' not found in the synced mirror"
         )
 
-    # Guardrail 1, design doc §30 — caught live: the enrichment agent, told
-    # to call this with found=false and value omitted when nothing was
-    # found, instead sometimes called it with found=true (the default) and
-    # value="" for the same case. Trusting the agent to always pass `found`
-    # correctly isn't robust enough on its own — see _normalize_enrichment_write.
-    effective_value, effective_found = _normalize_enrichment_write(req.value, req.found)
-    # Guardrail 2, design doc §42 — a value sourced from the wrong SITE for a
-    # site-specific field (housing_listing_range/acre_99_listing_range) is
-    # coerced to not-found rather than accepted as-is.
-    effective_value, effective_found = _validate_enrichment_source(
-        req.field_name, effective_value, effective_found, req.source_url
-    )
-    # Guardrail 3, design doc §43/§45/§49 — a value sourced from the right
-    # site but describing a DIFFERENT sibling project under the same shared
-    # brand (e.g. "Birla Navya Avik" instead of "Birla Navya Amoda 2") is
-    # also coerced to not-found. Checks source_title (§45) and source_excerpt
-    # (§49) too, not just source_url — some legitimate sources have opaque
-    # URLs/titles with no distinguishing text at all, but a literal, quoted
-    # excerpt from deeper in the page can still carry it. Runs last so all
-    # three compose correctly regardless of which invalid combination a
-    # caller sends.
-    effective_value, effective_found = _validate_enrichment_society_match(
-        ref.society_name,
-        req.field_name,
-        effective_value,
-        effective_found,
-        req.source_url,
-        req.source_title,
-        req.source_excerpt,
-    )
-
     existing = (
         await session.execute(
             select(PropguruInventoryEnrichment).where(
@@ -1702,6 +1739,55 @@ async def save_inventory_enrichment(
         await session.commit()
         return _enrichment_out(existing)
 
+    # Design doc §51 — a source URL an analyst has already EXPLICITLY
+    # rejected for this field is never re-surfaced for review again; the
+    # guardrails below will naturally re-reject it too (deterministic given
+    # the same url/title/excerpt), this just skips re-queuing it as pending.
+    already_rejected_url = bool(
+        req.source_url
+        and existing
+        and existing.rejected_source_urls
+        and req.source_url in existing.rejected_source_urls
+    )
+
+    original_proposed_found = req.found
+    original_proposed_value = req.value
+
+    # Guardrail 1, design doc §30 — caught live: the enrichment agent, told
+    # to call this with found=false and value omitted when nothing was
+    # found, instead sometimes called it with found=true (the default) and
+    # value="" for the same case. Trusting the agent to always pass `found`
+    # correctly isn't robust enough on its own — see _normalize_enrichment_write.
+    effective_value, effective_found = _normalize_enrichment_write(req.value, req.found)
+    # Guardrail 2, design doc §42 — a value sourced from the wrong SITE for a
+    # site-specific field (housing_listing_range/acre_99_listing_range) is
+    # coerced to not-found rather than accepted as-is.
+    before_domain_check = effective_found
+    effective_value, effective_found = _validate_enrichment_source(
+        req.field_name, effective_value, effective_found, req.source_url
+    )
+    rejected_by_domain_check = before_domain_check and not effective_found
+    # Guardrail 3, design doc §43/§45/§49 — a value sourced from the right
+    # site but describing a DIFFERENT sibling project under the same shared
+    # brand (e.g. "Birla Navya Avik" instead of "Birla Navya Amoda 2") is
+    # also coerced to not-found. Checks source_title (§45) and source_excerpt
+    # (§49) too, not just source_url — some legitimate sources have opaque
+    # URLs/titles with no distinguishing text at all, but a literal, quoted
+    # excerpt from deeper in the page can still carry it. Runs last so all
+    # three compose correctly regardless of which invalid combination a
+    # caller sends.
+    before_society_check = effective_found
+    effective_value, effective_found = _validate_enrichment_society_match(
+        ref.society_name,
+        req.field_name,
+        effective_value,
+        effective_found,
+        req.source_url,
+        req.source_title,
+        req.source_excerpt,
+    )
+    rejected_by_society_check = before_society_check and not effective_found
+
     if not effective_found and existing and existing.found:
         # Never let a "not found this time" attempt downgrade a field that
         # was already genuinely found — a flaky search on a re-run must not
@@ -1709,6 +1795,54 @@ async def save_inventory_enrichment(
         # re-run can only add/confirm information, never regress it.
         await session.commit()  # no-op, but keeps behavior consistent with the branch above
         return _enrichment_out(existing)
+
+    # Design doc §51 — a guardrail (not the agent itself) rejected an
+    # honestly-proposed, real value: instead of silently discarding it,
+    # park it for an analyst to explicitly approve or reject. Real example
+    # that prompted this: a genuine 99acres listing for the user's own unit
+    # whose page just says "Birla Navya 63A" rather than "Birla Navya Amoda
+    # 2, 63A" — the guardrail correctly can't tell this apart from a listing
+    # for a genuinely different property, but the actual owner can. Only
+    # queues when there's a REAL candidate to review (a guardrail rejected
+    # it, not the agent itself reporting found=false) and it isn't a source
+    # already explicitly rejected before, and the field doesn't already have
+    # a confirmed found=true answer (nothing to review once settled).
+    guardrail_rejected = rejected_by_domain_check or rejected_by_society_check
+    should_queue_for_review = _should_queue_for_review(
+        guardrail_rejected=guardrail_rejected,
+        original_found=original_proposed_found,
+        original_value=original_proposed_value,
+        already_rejected_url=already_rejected_url,
+        existing_found=bool(existing and existing.found),
+    )
+    if should_queue_for_review:
+        pending_reason = (
+            f"Source URL doesn't appear to be from "
+            f"{_ENRICHMENT_FIELD_REQUIRED_SOURCE_DOMAIN.get(req.field_name, 'the required site')}, "
+            "which this field specifically requires."
+            if rejected_by_domain_check
+            else (
+                f'Source doesn\'t explicitly name "{ref.society_name}" in its URL, title, or '
+                "excerpt — it may describe a different building/phase under the same shared "
+                "name. Please confirm this is genuinely about your specific unit before approving."
+            )
+        )
+        now = datetime.now(UTC)
+        row = existing or PropguruInventoryEnrichment(
+            inventory_id=inventory_id, field_name=req.field_name, found=False
+        )
+        row.pending_value = original_proposed_value
+        row.pending_confidence = req.confidence
+        row.pending_source_url = req.source_url
+        row.pending_source_title = req.source_title
+        row.pending_source_excerpt = req.source_excerpt
+        row.pending_reason = pending_reason
+        row.pending_since = now
+        if not existing:
+            session.add(row)
+        await session.commit()
+        await session.refresh(row)
+        return _enrichment_out(row)
 
     now = datetime.now(UTC)
     # Confidence/source only mean anything for a genuinely found value — a
@@ -1749,6 +1883,68 @@ async def save_inventory_enrichment(
     # other half (enrichment ran BEFORE deal creation) is handled in
     # create_deal_from_inventory.
     await _backfill_property_from_enrichment(session, inventory_id, req.field_name, effective_value)
+
+    await session.commit()
+    await session.refresh(row)
+    return _enrichment_out(row)
+
+
+@router.patch("/{inventory_id}/enrichment/{field_name}/resolve-pending")
+async def resolve_pending_enrichment(
+    inventory_id: str,
+    field_name: str,
+    req: ResolvePendingEnrichmentRequest,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Design doc §51 — an analyst's explicit approve/reject decision on a
+    proposal a code-level guardrail flagged as doubtful (§42/§43/§45/§49),
+    rather than silently discarding it. Approve promotes it to a real,
+    permanently-locked value (found=true, verified_by_analyst=true) — the
+    exact same protection an explicit /verify call gets. Reject remembers
+    the source_url so a future re-enrichment run never re-proposes the
+    identical source for another round of review (`rejected_source_urls`)."""
+    row = (
+        await session.execute(
+            select(PropguruInventoryEnrichment).where(
+                PropguruInventoryEnrichment.inventory_id == inventory_id,
+                PropguruInventoryEnrichment.field_name == field_name,
+            )
+        )
+    ).scalar_one_or_none()
+    if not row or not row.pending_value:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No pending review item for field '{field_name}' on inventory '{inventory_id}'.",
+        )
+
+    if req.decision == "approve":
+        row.value = row.pending_value
+        row.confidence = row.pending_confidence
+        row.source_url = row.pending_source_url
+        row.source_title = row.pending_source_title
+        row.source_excerpt = row.pending_source_excerpt
+        row.source_type = "analyst"
+        row.found = True
+        row.verified_by_analyst = True
+        row.verified_at = datetime.now(UTC)
+        await _backfill_property_from_enrichment(session, inventory_id, field_name, row.value)
+    elif req.decision == "reject":
+        if row.pending_source_url:
+            existing_rejected = list(row.rejected_source_urls or [])
+            if row.pending_source_url not in existing_rejected:
+                existing_rejected.append(row.pending_source_url)
+            row.rejected_source_urls = existing_rejected
+    else:
+        raise HTTPException(status_code=422, detail="decision must be 'approve' or 'reject'")
+
+    row.pending_value = None
+    row.pending_confidence = None
+    row.pending_source_url = None
+    row.pending_source_title = None
+    row.pending_source_excerpt = None
+    row.pending_reason = None
+    row.pending_since = None
 
     await session.commit()
     await session.refresh(row)

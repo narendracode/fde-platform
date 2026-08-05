@@ -30,7 +30,7 @@ agent:
     live evidence showed it once saved a sqft/area value into a field that's
     supposed to hold a price range, because nothing told it which of two
     numbers on the same listing page the field actually wanted.
-  version: "2.10.0"
+  version: "2.11.0"
   companies: [propguru]
 
   model:
@@ -61,7 +61,10 @@ agent:
     (a single, ready-to-use location string — see step 1), society_name,
     micro_market_name, locality_name, city_name, acres_99_listing_url (may
     be empty), known_page_url and known_page_content (see step 0.5 — may
-    both be empty).
+    both be empty), rejected_source_urls (see step 1 — a comma-separated
+    list of URLs an analyst already explicitly rejected for this field;
+    NEVER propose one of these again even if it reappears in your search
+    results — treat it exactly as if that source doesn't exist).
 
     Workflow:
     0. Before doing anything else, read field_description carefully — it
@@ -307,6 +310,10 @@ agent:
       type: string
       required: false
       description: "Full text of known_page_url, already fetched — check this FIRST (step 0.5) before searching yourself; may be empty"
+    rejected_source_urls:
+      type: string
+      required: false
+      description: "Comma-separated URLs an analyst already explicitly REJECTED for this exact field (design doc §51) — never propose one of these again, even if your search surfaces it; may be empty"
 
   guardrails:
     # One field only: up to 2 searches + up to 1 fetch (design doc §49) + 1

@@ -90,6 +90,11 @@
                      padding: 1px 6px; border-radius: 8px; white-space: nowrap; }
   .enrich-row-empty td { color: #9ca3af; }
   .enrich-value-empty { font-weight: 500; font-style: italic; color: #b0b5bd; }
+  .enrich-row-pending { background: #fffbeb; }
+  .enrich-row-pending td { color: #92400e; }
+  .enrich-value-pending { font-weight: 600; color: #92400e; }
+  .badge-pending { background: #fde68a; color: #78350f; }
+  .pending-reason { font-size: 10px; color: #92400e; margin-top: 4px; line-height: 1.4; }
 </style>
 {% endblock %}
 
@@ -308,10 +313,17 @@ function rowHtml(i, isCanonical) {
     stale:  '<span title="Enrichment is stale — consider re-running">🟡</span>',
     ready:  '<span title="Enrichment ready">🟢</span>',
   }[(i.readiness && i.readiness.status) || 'synced'];
+  // Design doc §51 — surfaces guardrail-flagged proposals awaiting an
+  // explicit approve/reject decision, so an analyst can spot them without
+  // opening every inventory's detail modal.
+  const pendingBadge = i.pending_review_count
+    ? `<span class="badge badge-pending" style="font-size:10px" title="${i.pending_review_count} field(s) need review — open the detail modal">⚠ ${i.pending_review_count} review</span>`
+    : '';
   const enrichmentCell = !isCanonical ? '<span style="color:#d1d5db">—</span>'
     : `<div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
          ${readinessBadge}
          <span style="font-size:11px;color:#6b7280">${i.enrichment_count || 0} field${i.enrichment_count === 1 ? '' : 's'}</span>
+         ${pendingBadge}
          <button class="btn btn-outline" style="font-size:10px;padding:3px 8px"
                  onclick="runEnrichment('${i.inventory_id}', this)">▶ Enrich</button>
        </div>`;
@@ -654,10 +666,34 @@ function renderInventoryDetail(d) {
   // came up empty unless both states are rendered explicitly.
   const enrichment = d.enrichment || {};
   const allFieldNames = Object.keys(ENRICHMENT_FIELD_LABELS).sort();
-  let foundCount = 0, notFoundCount = 0, neverCount = 0;
+  let foundCount = 0, notFoundCount = 0, neverCount = 0, pendingCount = 0;
   const enrichRows = allFieldNames.map(fn => {
     const e = enrichment[fn];
     const label = ENRICHMENT_FIELD_LABELS[fn] || fn;
+
+    // Design doc §51 — a guardrail-flagged proposal awaiting an explicit
+    // analyst decision. Checked BEFORE the found/not-found branches below,
+    // since a pending item still has found=false underneath but needs a
+    // distinct "review this" treatment, not the plain "not found" one.
+    if (e && e.pending_value) {
+      pendingCount++;
+      return `<tr class="enrich-row-pending">
+        <td>${label} <span class="badge badge-pending" style="font-size:9px">needs review</span></td>
+        <td>
+          <div class="enrich-value-pending">${e.pending_value}</div>
+          <div class="enrich-meta">
+            proposed · confidence ${e.pending_confidence != null ? Math.round(e.pending_confidence * 100) + '%' : '—'}
+            ${e.pending_source_url ? ` · <a href="${e.pending_source_url}" target="_blank" rel="noopener">source ↗</a>` : ''}
+          </div>
+          <div class="pending-reason">⚠ ${e.pending_reason || 'Source could not be automatically confirmed.'}</div>
+          ${e.pending_source_excerpt ? `<div class="pending-reason" style="font-style:italic">"${e.pending_source_excerpt}"</div>` : ''}
+        </td>
+        <td style="white-space:nowrap">
+          <button class="btn btn-outline" style="font-size:10px;padding:3px 8px" onclick="resolvePendingEnrichment('${fn}', 'approve')">✓ Approve</button>
+          <button class="link-btn" style="font-size:10px;margin-left:4px;color:#dc2626" onclick="resolvePendingEnrichment('${fn}', 'reject')">✗ Reject</button>
+        </td>
+      </tr>`;
+    }
 
     if (e && e.found) {
       foundCount++;
@@ -715,7 +751,7 @@ function renderInventoryDetail(d) {
 
   html += `
     <div class="detail-section">
-      <div class="detail-section-title">Enrichment (${foundCount} found · ${notFoundCount} not found · ${neverCount} not yet searched)</div>
+      <div class="detail-section-title">Enrichment (${foundCount} found · ${notFoundCount} not found · ${neverCount} not yet searched${pendingCount ? ` · <span style="color:#92400e">${pendingCount} needs review</span>` : ''})</div>
       <table class="enrich-table"><tbody>${enrichRows}</tbody></table>
       <div class="detail-actions">
         <button class="btn btn-outline" id="detail-enrich-btn" onclick="runEnrichment('${d.inventory_id}', this, refreshInventoryDetail)">▶ Run Enrichment</button>
@@ -756,6 +792,27 @@ async function verifyEnrichmentField(fieldName, withCorrection) {
     return;
   }
   toast(`${ENRICHMENT_FIELD_LABELS[fieldName] || fieldName} saved — protected from future scrapes`);
+  await refreshInventoryDetail();
+}
+
+// Design doc §51 — an analyst's explicit decision on a guardrail-flagged
+// proposal. Approve locks it in exactly like verifyEnrichmentField's
+// "Verify" action (found=true, verified_by_analyst=true). Reject remembers
+// the source_url server-side so a future "▶ Run Enrichment" never
+// re-surfaces the identical source for another round of review.
+async function resolvePendingEnrichment(fieldName, decision) {
+  const label = ENRICHMENT_FIELD_LABELS[fieldName] || fieldName;
+  if (decision === 'approve' && !confirm(`Approve the proposed value for ${label}? This will lock it in as confirmed.`)) return;
+  if (decision === 'reject' && !confirm(`Reject this source for ${label}? It will never be proposed again for this field.`)) return;
+  const r = await fetch(`/api/v1/propguru/inventory/${_detailInventoryId}/enrichment/${fieldName}/resolve-pending`, {
+    method: 'PATCH', headers: H, body: JSON.stringify({ decision }),
+  });
+  if (!r.ok) {
+    const e = await r.json().catch(() => ({}));
+    toast(e.detail || 'Failed to resolve pending review', false);
+    return;
+  }
+  toast(decision === 'approve' ? `${label} approved and locked in` : `${label} rejected — source will not be proposed again`);
   await refreshInventoryDetail();
 }
 

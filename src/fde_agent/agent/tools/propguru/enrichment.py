@@ -194,8 +194,12 @@ def propguru_save_inventory_enrichment(
     right society/sub-project — a literal, VERBATIM quote of that
     supporting text, never a paraphrase or your own summary (the platform
     needs to be able to trust it actually says what you claim). A save
-    whose url, title, and excerpt ALL fail to name the specific society
-    will be silently rejected regardless of how confident you are.
+    whose url, title, and excerpt ALL fail to name the specific society is
+    NOT silently discarded (design doc §51) — if you reported found=True
+    with a real value, it's queued for a human analyst to explicitly
+    approve or reject (the platform's records will show found=False either
+    way until that decision is made) — you don't need to do anything
+    differently, just report honestly what you found and why.
 
     Args:
         inventory_id: The inventory_id (e.g. 'KHFN0376'), not a UUID
