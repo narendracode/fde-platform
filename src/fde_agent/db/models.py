@@ -1066,6 +1066,86 @@ class PropguruInventoryEnrichment(Base):
     )
 
 
+class PropguruUnitFloorPlan(Base):
+    """One row per unit — a floor plan (layout) document, design doc §54.
+    inventory_id is a soft reference (no FK) to
+    propguru_inventory.reference.inventory_id, same discipline as
+    propguru_properties.source_inventory_id (§3.4) — this table lives in
+    `public` (authored Propguru data), not `propguru_inventory` (a MySQL
+    mirror), so a hard cross-schema FK would be the wrong coupling."""
+
+    __tablename__ = "propguru_unit_floor_plans"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    inventory_id: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    document_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    document_type: Mapped[str] = mapped_column(String(20), default="image")
+    orientation_hint: Mapped[str | None] = mapped_column(Text)
+    extracted_balcony_facing: Mapped[str | None] = mapped_column(String(30))
+    extracted_sunlight_direction: Mapped[str | None] = mapped_column(Text)
+    extraction_confidence: Mapped[float | None] = mapped_column(Float)
+    extraction_notes: Mapped[str | None] = mapped_column(Text)
+    extracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PropguruSocietyLayoutPlan(Base):
+    """One row per SOCIETY (not per unit) — a society/site layout plan
+    document, design doc §54. Looked up by society_name (string match,
+    same discipline as propguru_city_scores/propguru_locality_scores) since
+    a layout plan is a property of the society, not any individual unit."""
+
+    __tablename__ = "propguru_society_layout_plans"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    society_name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True, index=True)
+    micro_market_name: Mapped[str | None] = mapped_column(String(200))
+    locality_name: Mapped[str | None] = mapped_column(String(200))
+    city_name: Mapped[str | None] = mapped_column(String(100))
+    document_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    document_type: Mapped[str] = mapped_column(String(20), default="image")
+    extracted_exit_facing: Mapped[str | None] = mapped_column(String(30))
+    extraction_confidence: Mapped[float | None] = mapped_column(Float)
+    extraction_notes: Mapped[str | None] = mapped_column(Text)
+    extracted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PropguruRegistryRecord(Base):
+    """One row per unit/address — registry data (status, maxima, last
+    registered year/month), design doc §54. Deliberately nullable on every
+    data column beyond the identifying ones — the user's own note: some
+    columns genuinely don't apply to every unit (e.g. a never-registered
+    new-construction unit has no registry_maxima/last_registry_year at
+    all — that's a real state, not missing data)."""
+
+    __tablename__ = "propguru_registry_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    inventory_id: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    unit_number: Mapped[str | None] = mapped_column(String(50))
+    society_name: Mapped[str | None] = mapped_column(String(200))
+    sector: Mapped[str | None] = mapped_column(String(100))
+    full_address: Mapped[str | None] = mapped_column(Text)
+    # The registry's own status for this unit — Registered / Not Registered
+    # / Pending / Not Applicable.
+    status: Mapped[str | None] = mapped_column(String(50))
+    registry_maxima: Mapped[float | None] = mapped_column(Float)
+    last_registry_year: Mapped[int | None] = mapped_column(Integer)
+    last_registry_month: Mapped[int | None] = mapped_column(Integer)
+    source: Mapped[str] = mapped_column(String(20), default="synthetic")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 # ── Platform Memory / Stores (semantic RAG) ───────────────────────────────────
 
 

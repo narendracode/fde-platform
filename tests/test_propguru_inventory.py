@@ -888,6 +888,66 @@ class TestValidateEnrichmentSocietyMatch:
         )
         assert result == ("Birla Estates", True)
 
+    def test_registry_database_source_type_exempt_even_with_no_matching_text(self):
+        # Design doc §54 — a THIRD kind of exemption: these source_types
+        # come from a direct DB lookup keyed by inventory_id, never a search
+        # result, so there's nothing to text-match — url/title carry zero
+        # society-name tokens on purpose (they describe the DB record, not
+        # a web page) and must still pass.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "registry_status_id",
+            "Registered",
+            True,
+            None,
+            "Registry database record for unit D4E",
+            None,
+            "registry_database",
+        )
+        assert result == ("Registered", True)
+
+    def test_floor_plan_vision_source_type_exempt(self):
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "balcony_facing_id",
+            "East",
+            True,
+            None,
+            "Unit floor plan document (unit OWNER2403)",
+            None,
+            "floor_plan_vision",
+        )
+        assert result == ("East", True)
+
+    def test_society_plan_vision_source_type_exempt(self):
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "exit_facing_id",
+            "South-East",
+            True,
+            None,
+            f"Society layout plan document ({self.SOCIETY})",
+            None,
+            "society_plan_vision",
+        )
+        assert result == ("South-East", True)
+
+    def test_unrelated_source_type_still_enforces_the_check(self):
+        # The exemption is scoped to specific source_types only — a normal
+        # web_search source for the same field must still be rejected on a
+        # sibling-project mismatch exactly as before this change.
+        result = _validate_enrichment_society_match(
+            self.SOCIETY,
+            "registry_status_id",
+            "Registered",
+            True,
+            "https://sitesetu.app/rera/delhi/delhi/birla-navya",
+            None,
+            None,
+            "web_search",
+        )
+        assert result == (None, False)
+
 
 class TestTokenPresent:
     def test_plain_substring_match(self):
@@ -1080,6 +1140,88 @@ class TestComputeEnrichmentTodo:
         # this is a regression guard against silently losing the mapping for
         # one of the 14 in a future edit.
         assert set(MIRROR_FALLBACK_ENRICHMENT_FIELDS.keys()) == set(ALL_ENRICHMENT_FIELDS)
+
+    def test_registry_database_found_false_is_a_terminal_skip_not_attempt(self):
+        # Design doc §54 — a found=false row from the registry database is a
+        # CONCLUSIVE determination (e.g. status=Not Registered, so no maxima
+        # applies) — unlike a flaky web search, retrying it can't produce a
+        # different answer, so this must be SKIP, not ATTEMPT (confirmed
+        # live: without this, registry_maxima/last_registry_year were being
+        # needlessly re-attempted by grounding/web-search on every run).
+        todo = _compute_enrichment_todo(
+            {
+                "enrichment": {
+                    "registry_maxima": {
+                        "found": False,
+                        "source_type": "registry_database",
+                        "value": None,
+                    }
+                }
+            }
+        )
+        assert todo["registry_maxima"].startswith("SKIP")
+
+    def test_floor_plan_vision_found_false_is_a_terminal_skip(self):
+        todo = _compute_enrichment_todo(
+            {
+                "enrichment": {
+                    "balcony_facing_id": {
+                        "found": False,
+                        "source_type": "floor_plan_vision",
+                        "value": None,
+                    }
+                }
+            }
+        )
+        assert todo["balcony_facing_id"].startswith("SKIP")
+
+    def test_society_plan_vision_found_false_is_a_terminal_skip(self):
+        todo = _compute_enrichment_todo(
+            {
+                "enrichment": {
+                    "exit_facing_id": {
+                        "found": False,
+                        "source_type": "society_plan_vision",
+                        "value": None,
+                    }
+                }
+            }
+        )
+        assert todo["exit_facing_id"].startswith("SKIP")
+
+    def test_web_search_found_false_still_retries_as_before(self):
+        # The terminal-skip behavior is scoped to the 3 new deterministic
+        # source_types only — a normal web_search found=false row must keep
+        # retrying on every run exactly as it always has (design doc §31).
+        todo = _compute_enrichment_todo(
+            {
+                "enrichment": {
+                    "toilet_id": {
+                        "found": False,
+                        "source_type": "web_search",
+                        "value": None,
+                    }
+                }
+            }
+        )
+        assert todo["toilet_id"] == "ATTEMPT"
+
+    def test_found_true_from_document_source_is_a_normal_skip(self):
+        # found=true always takes the ordinary "already known" branch,
+        # regardless of source_type — this test just confirms the new
+        # source_type check doesn't accidentally short-circuit that.
+        todo = _compute_enrichment_todo(
+            {
+                "enrichment": {
+                    "exit_facing_id": {
+                        "found": True,
+                        "source_type": "society_plan_vision",
+                        "value": "East",
+                    }
+                }
+            }
+        )
+        assert todo["exit_facing_id"].startswith("SKIP — already known from enrichment")
 
 
 class TestBedroomsFromBhkName:

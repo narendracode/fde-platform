@@ -1,0 +1,434 @@
+{
+  "generated_at": "2026-08-06T07:33:03.306552+00:00",
+  "inventory_count": 39,
+  "per_inventory": {
+    "AQSE2297": {
+      "orientation_hint": "This unit's main entrance faces South-East. The Master Bedroom (and its balcony) is positioned on the West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "BZBK5833": {
+      "orientation_hint": "This unit's main entrance faces North. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "CLTU2198": {
+      "orientation_hint": "This unit's main entrance faces West. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": 6,
+        "last_registry_year": 2022,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "EFTY3408": {
+      "orientation_hint": "This unit's main entrance faces South. The Master Bedroom (and its balcony) is positioned on the West side of the unit.",
+      "registry": {
+        "last_registry_month": 11,
+        "last_registry_year": 2025,
+        "registry_maxima": 35000.0,
+        "status": "Registered"
+      }
+    },
+    "EZPH1011": {
+      "orientation_hint": "This unit's main entrance faces North-West. The Master Bedroom (and its balcony) is positioned on the North-East side of the unit.",
+      "registry": {
+        "last_registry_month": 5,
+        "last_registry_year": 2020,
+        "registry_maxima": 35000.0,
+        "status": "Registered"
+      }
+    },
+    "GMTV4750": {
+      "orientation_hint": "This unit's main entrance faces North. The Master Bedroom (and its balcony) is positioned on the West side of the unit.",
+      "registry": {
+        "last_registry_month": 10,
+        "last_registry_year": 2024,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "GSDT1741": {
+      "orientation_hint": "This unit's main entrance faces South-West. The Master Bedroom (and its balcony) is positioned on the North-West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "HEZZ1385": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the South-East side of the unit.",
+      "registry": {
+        "last_registry_month": 4,
+        "last_registry_year": 2024,
+        "registry_maxima": 4000.0,
+        "status": "Registered"
+      }
+    },
+    "IIZW0494": {
+      "orientation_hint": "This unit's main entrance faces North. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": 3,
+        "last_registry_year": 2020,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "IJFQ0393": {
+      "orientation_hint": "This unit's main entrance faces West. The Master Bedroom (and its balcony) is positioned on the North-East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Pending"
+      }
+    },
+    "ITRA4537": {
+      "orientation_hint": "This unit's main entrance faces South-West. The Master Bedroom (and its balcony) is positioned on the North-West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "IVYV3800": {
+      "orientation_hint": "This unit's main entrance faces North-West. The Master Bedroom (and its balcony) is positioned on the North-East side of the unit.",
+      "registry": {
+        "last_registry_month": 10,
+        "last_registry_year": 2018,
+        "registry_maxima": 5000.0,
+        "status": "Registered"
+      }
+    },
+    "JDIT7165": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Pending"
+      }
+    },
+    "KGTA1814": {
+      "orientation_hint": "This unit's main entrance faces South. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": 9,
+        "last_registry_year": 2022,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "KMJG6558": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": 8,
+        "last_registry_year": 2025,
+        "registry_maxima": 400000.0,
+        "status": "Registered"
+      }
+    },
+    "KOML7157": {
+      "orientation_hint": "This unit's main entrance faces South-West. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": 2,
+        "last_registry_year": 2018,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "LIAZ6775": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the North-East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Pending"
+      }
+    },
+    "LQVH9632": {
+      "orientation_hint": "This unit's main entrance faces East. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "MSRL0810": {
+      "orientation_hint": "This unit's main entrance faces North-West. The Master Bedroom (and its balcony) is positioned on the North-West side of the unit.",
+      "registry": {
+        "last_registry_month": 11,
+        "last_registry_year": 2025,
+        "registry_maxima": 390000.0,
+        "status": "Registered"
+      }
+    },
+    "NGYK7224": {
+      "orientation_hint": "This unit's main entrance faces East. The Master Bedroom (and its balcony) is positioned on the North-East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Pending"
+      }
+    },
+    "NNXL5308": {
+      "orientation_hint": "This unit's main entrance faces South-West. The Master Bedroom (and its balcony) is positioned on the North side of the unit.",
+      "registry": {
+        "last_registry_month": 6,
+        "last_registry_year": 2019,
+        "registry_maxima": 46384000.0,
+        "status": "Registered"
+      }
+    },
+    "NRUJ8551": {
+      "orientation_hint": "This unit's main entrance faces North-West. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": 1,
+        "last_registry_year": 2024,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "OQCZ2110": {
+      "orientation_hint": "This unit's main entrance faces North-West. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Pending"
+      }
+    },
+    "OWNER2403": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "PIKA5358": {
+      "orientation_hint": "This unit's main entrance faces South. The Master Bedroom (and its balcony) is positioned on the North-East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "QUJM1683": {
+      "orientation_hint": "This unit's main entrance faces West. The Master Bedroom (and its balcony) is positioned on the South-East side of the unit.",
+      "registry": {
+        "last_registry_month": 7,
+        "last_registry_year": 2024,
+        "registry_maxima": 446000.0,
+        "status": "Registered"
+      }
+    },
+    "RMAO9050": {
+      "orientation_hint": "This unit's main entrance faces North. The Master Bedroom (and its balcony) is positioned on the South-West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "TQNC5584": {
+      "orientation_hint": "This unit's main entrance faces South. The Master Bedroom (and its balcony) is positioned on the South-West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "UGIH1560": {
+      "orientation_hint": "This unit's main entrance faces South. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": 9,
+        "last_registry_year": 2020,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "UITH0862": {
+      "orientation_hint": "This unit's main entrance faces North. The Master Bedroom (and its balcony) is positioned on the South-East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Pending"
+      }
+    },
+    "WNWW7599": {
+      "orientation_hint": "This unit's main entrance faces South-East. The Master Bedroom (and its balcony) is positioned on the South-West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "WTXI3607": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the South-East side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "XDVH1311": {
+      "orientation_hint": "This unit's main entrance faces North-West. The Master Bedroom (and its balcony) is positioned on the West side of the unit.",
+      "registry": {
+        "last_registry_month": 3,
+        "last_registry_year": 2018,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "XWUY4252": {
+      "orientation_hint": "This unit's main entrance faces South. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": 4,
+        "last_registry_year": 2023,
+        "registry_maxima": 5000.0,
+        "status": "Registered"
+      }
+    },
+    "YEJX4090": {
+      "orientation_hint": "This unit's main entrance faces North-East. The Master Bedroom (and its balcony) is positioned on the North side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "YLGG8954": {
+      "orientation_hint": "This unit's main entrance faces South-West. The Master Bedroom (and its balcony) is positioned on the West side of the unit.",
+      "registry": {
+        "last_registry_month": null,
+        "last_registry_year": null,
+        "registry_maxima": null,
+        "status": "Not Registered"
+      }
+    },
+    "YMGV1443": {
+      "orientation_hint": "This unit's main entrance faces East. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": 7,
+        "last_registry_year": 2022,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "YNLQ0582": {
+      "orientation_hint": "This unit's main entrance faces West. The Master Bedroom (and its balcony) is positioned on the East side of the unit.",
+      "registry": {
+        "last_registry_month": 2,
+        "last_registry_year": 2022,
+        "registry_maxima": 0.0,
+        "status": "Registered"
+      }
+    },
+    "ZSLY4220": {
+      "orientation_hint": "This unit's main entrance faces West. The Master Bedroom (and its balcony) is positioned on the South side of the unit.",
+      "registry": {
+        "last_registry_month": 12,
+        "last_registry_year": 2023,
+        "registry_maxima": 33000.0,
+        "status": "Registered"
+      }
+    }
+  },
+  "per_society": {
+    "Alankar Vally": {
+      "city_name": "Greater Noida",
+      "locality_name": "Greater Noida West",
+      "micro_market_name": "Greater Noida West",
+      "tower_hint": "Site plan for Alankar Vally \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Birla Navya Amoda 2": {
+      "city_name": "Gurugram",
+      "locality_name": "Sector 63A",
+      "micro_market_name": "Sector 63A",
+      "tower_hint": "Site plan for Birla Navya Amoda 2 \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Gaur 11th Avenue": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 16C Greater Noida West",
+      "micro_market_name": "Gaur City",
+      "tower_hint": "Site plan for Gaur 11th Avenue \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Gaur 14th Avenue": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 16C Greater Noida West",
+      "micro_market_name": "Gaur City",
+      "tower_hint": "Site plan for Gaur 14th Avenue \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Gaur 4th Avenue": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 4 Greater Noida West",
+      "micro_market_name": "Gaur City",
+      "tower_hint": "Site plan for Gaur 4th Avenue \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Gaur City": {
+      "city_name": "Greater Noida",
+      "locality_name": "Greater Noida West",
+      "micro_market_name": "Greater Noida West",
+      "tower_hint": "Site plan for Gaur City \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Gaur City 7th Avenue": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 4 Greater Noida West",
+      "micro_market_name": "Gaur City",
+      "tower_hint": "Site plan for Gaur City 7th Avenue \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Gaur Grandeur": {
+      "city_name": "Noida",
+      "locality_name": "Sector 119 Noida",
+      "micro_market_name": "Central Noida",
+      "tower_hint": "Site plan for Gaur Grandeur \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Mahagun Mywoods Phase 1": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 16C Greater Noida West",
+      "micro_market_name": "Gaur City",
+      "tower_hint": "Site plan for Mahagun Mywoods Phase 1 \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Mahagun Mywoods Phase 3": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 16C Greater Noida West",
+      "micro_market_name": "Gaur City",
+      "tower_hint": "Site plan for Mahagun Mywoods Phase 3 \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Paramount Emotions": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector 1 Greater Noida West",
+      "micro_market_name": "Greater Noida West",
+      "tower_hint": "Site plan for Paramount Emotions \u2014 evaluate the overall main entry/exit gate."
+    },
+    "Paramount Golfforeste": {
+      "city_name": "Greater Noida",
+      "locality_name": "Sector ZETA Greater Noida",
+      "micro_market_name": "Main Greater Noida",
+      "tower_hint": "Site plan for Paramount Golfforeste \u2014 evaluate the overall main entry/exit gate."
+    }
+  },
+  "sample_floor_plan_image": "unit_floor_plan.jpg",
+  "sample_society_plan_image": "society_master_plan.jpg",
+  "society_count": 12
+}

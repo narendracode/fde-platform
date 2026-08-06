@@ -288,28 +288,128 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
 
         attempt_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f) == "ATTEMPT"]
 
-        # Design doc §52 — Gemini + Google Search grounding pre-pass, tried
-        # FIRST (fail-open: any failure here is logged and swallowed,
-        # falling straight through to the existing per-field OpenAI-agent
-        # loop below exactly as if this block didn't exist). User-confirmed
-        # this finds real facts for this domain (Indian real-estate
-        # listings) that the DuckDuckGo/Tavily search-agent path (§46-§50)
-        # was missing. One grounded call covers every ATTEMPT field at once
-        # (they're all facts about the same property) rather than one call
-        # per field. Every result is fed through the propguru_save_inventory_enrichment
-        # tool — the EXACT SAME code path an agent-sourced save uses — so
-        # every guardrail (§42/§43/§45/§49) and the §51 pending-review queue
-        # apply completely unchanged; nothing here bypasses them.
-        #
-        # combined_tool_calls declared here (not at its old spot further
-        # down) so the grounding pass's own calls are recorded into the SAME
-        # AgentRun.output.tool_calls list the per-field agent loop appends
-        # to below — a direct google-genai SDK call isn't a LangChain tool
-        # call, so without this it would be invisible to GET
-        # /api/v1/runs/{run_id}, breaking this project's own "always check
-        # real tool_calls, never trust narration" discipline for the one
-        # piece of this pipeline that isn't agent-framework tool calls.
         combined_tool_calls: list = []
+
+        # Design doc §54 — document/registry pre-pass, tried FIRST, before
+        # even grounding/web-search, per direct customer intelligence: 6
+        # specific fields (balcony_facing_id, exit_facing_id, sunlight_score,
+        # registry_status_id, registry_maxima, last_registry_year) are
+        # fundamentally unreliable to find via web search — "in most cases we
+        # can't even get it." The real, authoritative sources are the unit's
+        # own floor plan document, the society's layout plan document, and a
+        # registry database, all populated at sync time (see
+        # propguru_synthetic_documents.py) from a one-time-generated manifest
+        # standing in for what would be real uploaded documents/a real
+        # registry feed in production. A field this pre-pass doesn't own
+        # (returns nothing for) falls straight through to grounding/web
+        # search below exactly as if this block didn't exist — this is a
+        # narrow, additive pre-pass, not a replacement for the existing
+        # pipeline. Every result is fed through the EXACT SAME
+        # propguru_save_inventory_enrichment guardrail chain any other source
+        # uses (see the new _SOCIETY_MATCH_EXEMPT_SOURCE_TYPES exemption in
+        # inventory.py — these 3 source_types are correct by construction via
+        # a direct DB lookup, not a search result, so the society-match text
+        # guardrail rightly no-ops for them).
+        if attempt_fields:
+            try:
+                from fde_agent.agent.propguru_document_enrichment import (
+                    resolve_document_and_registry_fields,
+                )
+                from fde_agent.agent.tools.propguru.enrichment import (
+                    propguru_save_inventory_enrichment,
+                )
+
+                with _get_sync_session() as doc_session:
+                    doc_results = resolve_document_and_registry_fields(
+                        doc_session, inventory_id, ref.society_name, attempt_fields
+                    )
+                for field, result in doc_results.items():
+                    combined_tool_calls.append(
+                        {
+                            "name": "propguru_resolve_document_or_registry_field",
+                            "args": {
+                                "inventory_id": inventory_id,
+                                "field_name": field,
+                                "source_type": result["source_type"],
+                                "found": result["found"],
+                            },
+                        }
+                    )
+                    save_response = propguru_save_inventory_enrichment.func(
+                        inventory_id=inventory_id,
+                        field_name=field,
+                        value=result.get("value"),
+                        confidence=result.get("confidence"),
+                        source_url=result.get("source_url") or "",
+                        source_title=result.get("source_title") or "",
+                        source_excerpt=result.get("notes") or "",
+                        source_type=result["source_type"],
+                        found=result["found"],
+                    )
+                    combined_tool_calls.append(
+                        {
+                            "name": "propguru_save_inventory_enrichment",
+                            "args": {
+                                "inventory_id": inventory_id,
+                                "field_name": field,
+                                "found": result["found"],
+                                "source_type": result["source_type"],
+                                "_via": "document_registry_prepass",
+                                "_result": save_response,
+                            },
+                        }
+                    )
+            except Exception:
+                logger.exception(
+                    "Document/registry pre-pass failed for %s, continuing with "
+                    "grounding/web-search fallback",
+                    inventory_id,
+                )
+
+            # Re-derive the ATTEMPT list — anything this pre-pass just
+            # resolved (found=true or a conclusive found=false) is no longer
+            # ATTEMPT; anything it doesn't own (no document/registry row for
+            # this inventory) falls through to grounding/web-search below,
+            # unchanged.
+            with _get_sync_session() as session:
+                enrichment_rows = (
+                    session.execute(
+                        select(PropguruInventoryEnrichment).where(
+                            PropguruInventoryEnrichment.inventory_id == inventory_id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                detail["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
+                _apply_builder_enrichment_fallback(
+                    detail, detail["enrichment"].get("builder", {}).get("value")
+                )
+                todo = _compute_enrichment_todo(detail)
+            attempt_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f) == "ATTEMPT"]
+
+        # Design doc §52 — Gemini + Google Search grounding pre-pass, tried
+        # NEXT (after the §54 document/registry pre-pass above; fail-open:
+        # any failure here is logged and swallowed, falling straight through
+        # to the existing per-field OpenAI-agent loop below exactly as if
+        # this block didn't exist). User-confirmed this finds real facts for
+        # this domain (Indian real-estate listings) that the DuckDuckGo/
+        # Tavily search-agent path (§46-§50) was missing. One grounded call
+        # covers every remaining ATTEMPT field at once (they're all facts
+        # about the same property) rather than one call per field. Every
+        # result is fed through the propguru_save_inventory_enrichment tool —
+        # the EXACT SAME code path an agent-sourced save uses — so every
+        # guardrail (§42/§43/§45/§49) and the §51 pending-review queue apply
+        # completely unchanged; nothing here bypasses them.
+        #
+        # combined_tool_calls is declared above, before the §54 pre-pass, so
+        # every source's calls land in the SAME AgentRun.output.tool_calls
+        # list the per-field agent loop appends to below — a direct
+        # google-genai SDK call isn't a LangChain tool call, so without this
+        # it would be invisible to GET /api/v1/runs/{run_id}, breaking this
+        # project's own "always check real tool_calls, never trust
+        # narration" discipline for the pieces of this pipeline that aren't
+        # agent-framework tool calls.
         if attempt_fields:
             try:
                 from fde_agent.agent.propguru_grounding import (

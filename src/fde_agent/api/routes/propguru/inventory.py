@@ -356,6 +356,24 @@ def _compute_enrichment_todo(detail: dict[str, Any]) -> dict[str, str]:
         entry = enrichment.get(field)
         if entry and entry.get("found"):
             todo[field] = f"SKIP — already known from enrichment: {entry.get('value')!r}"
+        elif entry and entry.get("source_type") in _SOCIETY_MATCH_EXEMPT_SOURCE_TYPES:
+            # Design doc §54 — a found=false row from the registry database
+            # or a vision-extracted document is a CONCLUSIVE determination
+            # (e.g. "registry status is Not Registered, so no maxima/year
+            # applies"; "floor plan has no usable orientation context"), not
+            # a flaky, possibly-stale web search result — unlike every other
+            # source_type, retrying it on the next run can't produce a
+            # different answer (the same DB record / same document is still
+            # there), so this is a terminal SKIP rather than the normal
+            # "found=false always retries" rule below. Without this, these 3
+            # fields would otherwise get needlessly re-attempted by
+            # grounding/web-search on every single enrichment run, wasting a
+            # call AND overwriting the informative registry/document reason
+            # with a generic, less useful "web search found nothing" result
+            # — confirmed live this was happening before this check existed.
+            todo[field] = (
+                f"SKIP — conclusively determined via {entry.get('source_type')}: not applicable"
+            )
         elif entry and entry.get("pending_value"):
             # Design doc §51 — a guardrail-flagged proposal is awaiting an
             # explicit analyst approve/reject; re-attempting it would just
@@ -528,6 +546,18 @@ def _validate_enrichment_source(
 # field here, which is a fact specific to the one unit/society being enriched.
 _ENRICHMENT_STOPWORDS = frozenset({"the", "a", "an", "of", "by", "in", "at", "and", "phase"})
 _SOCIETY_MATCH_EXEMPT_FIELDS = frozenset({"builder"})
+# Design doc §54 — a THIRD, orthogonal exemption: these source_types are
+# resolved via a direct database lookup keyed by inventory_id (registry
+# database record, unit floor plan document) or by an exact society_name FK
+# match (society layout plan document) — never by matching text in a search
+# result. Correctness here comes from the DB relationship itself, not from
+# string-matching a URL/title/excerpt, so the society-match guardrail (which
+# exists specifically to catch a search result that's genuinely about a
+# DIFFERENT sibling project) has nothing to check — there was never a search
+# result to begin with.
+_SOCIETY_MATCH_EXEMPT_SOURCE_TYPES = frozenset(
+    {"registry_database", "floor_plan_vision", "society_plan_vision"}
+)
 # Design doc §49 — a plain digit token in the society name (e.g. the "2" in
 # "Amoda 2") may appear in a real source as a roman numeral instead (e.g.
 # "Amoda II") — a notation difference, not a different project. Only 1-10;
@@ -580,6 +610,7 @@ def _validate_enrichment_society_match(
     source_url: str | None,
     source_title: str | None = None,
     source_excerpt: str | None = None,
+    source_type: str | None = None,
 ) -> tuple[str | None, bool]:
     """Pure — the code-level guardrail behind design doc §43/§45/§49. Requires
     EVERY non-stopword token of the actual society name to appear in ANY ONE
@@ -611,7 +642,11 @@ def _validate_enrichment_society_match(
     caller's own summary of what a source says."""
     if not found or value is None:
         return value, found
-    if field_name in _SOCIETY_MATCH_EXEMPT_FIELDS or not society_name:
+    if (
+        field_name in _SOCIETY_MATCH_EXEMPT_FIELDS
+        or source_type in _SOCIETY_MATCH_EXEMPT_SOURCE_TYPES
+        or not society_name
+    ):
         return value, found
     tokens = _society_name_tokens(society_name)
     if not tokens:
@@ -1049,6 +1084,7 @@ async def _run_sync(
     # Recompute duplicate resolution across ALL synced rows (not just this
     # batch) — a duplicate sibling may have been synced in an earlier run.
     newly_canonical_ids: list[str] = []
+    all_rows: list[PropguruInventoryReference] = []
     try:
         all_rows = (await pg_session.execute(select(PropguruInventoryReference))).scalars().all()
         _compute_canonical_assignments(list(all_rows))
@@ -1057,6 +1093,24 @@ async def _run_sync(
         newly_canonical_ids = [i for i in new_ids if canonical_by_id.get(i)]
     except Exception as exc:
         run.error = (run.error + "; " if run.error else "") + f"canonicalization failed: {exc}"
+
+    # Design doc §54 — "used in application when inventory is loaded in
+    # CRM" (the user's own words): materializes synthetic floor-plan/
+    # society-plan/registry data for every currently-canonical inventory,
+    # not just newly-canonical ones, so a routine re-sync also backfills
+    # inventories that predate this feature. Idempotent (skips anything
+    # already loaded) and fully fail-open — a missing manifest or a MinIO
+    # outage never blocks the sync itself.
+    try:
+        from fde_agent.agent.propguru_synthetic_documents import (
+            ensure_documents_for_canonical_inventories,
+        )
+
+        canonical_refs = [r for r in all_rows if r.is_canonical]
+        if canonical_refs:
+            await ensure_documents_for_canonical_inventories(pg_session, canonical_refs)
+    except Exception:
+        pass  # never let synthetic-document loading fail the sync itself
 
     run.completed_at = datetime.now(UTC)
     await pg_session.commit()
@@ -1799,6 +1853,7 @@ async def save_inventory_enrichment(
         req.source_url,
         req.source_title,
         req.source_excerpt,
+        req.source_type,
     )
     rejected_by_society_check = before_society_check and not effective_found
 

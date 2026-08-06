@@ -31,6 +31,14 @@ class Settings(BaseSettings):
     # existing OpenAI-agent search path) when unset.
     google_api_key: str = ""
 
+    # Object storage for unit floor plan / society layout plan documents
+    # (design doc §54) — MinIO in this POC, real S3 in production (only
+    # minio_endpoint_url changes; boto3's S3 API is identical either way).
+    minio_endpoint_url: str = "http://localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin"
+    minio_bucket: str = "propguru-documents"
+
     # LangSmith
     langchain_tracing_v2: bool = False
     langchain_api_key: str = ""

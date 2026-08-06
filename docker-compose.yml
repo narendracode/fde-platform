@@ -61,6 +61,14 @@ services:
       # graceful-degradation pattern as TAVILY_API_KEY above.
       MAPPLS_CLIENT_ID: ${MAPPLS_CLIENT_ID:-}
       MAPPLS_CLIENT_SECRET: ${MAPPLS_CLIENT_SECRET:-}
+      # Object storage for unit floor plan / society layout plan documents
+      # (design doc §54) — MinIO stands in for a real S3 bucket in this POC;
+      # boto3 talks to it via the same S3 API real S3 uses, so only
+      # MINIO_ENDPOINT_URL needs to change to point at real S3 later.
+      MINIO_ENDPOINT_URL: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-propguru-documents}
       LANGCHAIN_TRACING_V2: ${LANGSMITH_TRACING:-false}
       LANGCHAIN_API_KEY: ${LANGSMITH_API_KEY:-}
       LANGCHAIN_PROJECT: ${LANGSMITH_PROJECT:-fde-agent-api}
@@ -83,6 +91,8 @@ services:
       redis:
         condition: service_healthy
       mysql:
+        condition: service_healthy
+      minio:
         condition: service_healthy
     volumes:
       - ./agents:/app/agents:ro
@@ -120,6 +130,10 @@ services:
       # graceful-degradation pattern as TAVILY_API_KEY above.
       MAPPLS_CLIENT_ID: ${MAPPLS_CLIENT_ID:-}
       MAPPLS_CLIENT_SECRET: ${MAPPLS_CLIENT_SECRET:-}
+      MINIO_ENDPOINT_URL: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_BUCKET: ${MINIO_BUCKET:-propguru-documents}
       LANGCHAIN_TRACING_V2: ${LANGSMITH_TRACING:-false}
       LANGCHAIN_API_KEY: ${LANGSMITH_API_KEY:-}
       LANGCHAIN_PROJECT: ${LANGSMITH_PROJECT:-fde-agent-worker}
@@ -139,6 +153,8 @@ services:
       redis:
         condition: service_healthy
       mysql:
+        condition: service_healthy
+      minio:
         condition: service_healthy
     volumes:
       - ./agents:/app/agents:ro
@@ -191,7 +207,31 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  # Object storage for unit floor plans / society layout plan documents
+  # (design doc §54) — stands in for a real S3 bucket in this POC (per the
+  # user's own note); the app talks to it via boto3's S3-compatible client,
+  # so switching to real S3 later is an endpoint_url change, not a rewrite.
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web console
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
 volumes:
   postgres_data:
   redis_data:
   mysql_data:
+  minio_data:

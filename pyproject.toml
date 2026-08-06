@@ -43,6 +43,9 @@ dependencies = [
     # HTTP client — [http2] is a declared dep, not an accidental transitive
     # pull, since propguru_fetch_page_content relies on it (design doc §50).
     "httpx[http2]>=0.27.2",
+    # S3-compatible object storage client — talks to MinIO in this POC and
+    # real S3 in production with the same code (design doc §54).
+    "boto3>=1.34.0",
     # Memory / RAG
     "pgvector>=0.3.0",
     "pypdf>=4.0.0",
