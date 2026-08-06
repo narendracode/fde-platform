@@ -375,6 +375,21 @@
         <span class="chip chip-analyst" id="rpt-refined-chip" style="display:none">👤 Analyst Refined</span>
       </div>
 
+      <!-- Run-all-derived-values action (this feature) — triggers all 6
+           standalone derive agents (Amenities, Parking/Power/Society
+           Facilities, Vastu, Builder/Society/Water Reputation) in one click,
+           in parallel. Individual per-agent buttons further down the page
+           (in each category block, from DERIVE_SCORERS) are unchanged and
+           still work on their own. -->
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+                  background:#f5f3ff;border:1px solid #ddd6fe;border-radius:8px;padding:10px 14px;margin-bottom:14px">
+        <div style="font-size:12px;color:#5b21b6">
+          <strong>🚀 Derived Values</strong> — Amenities, Parking/Power/Society Facilities, Vastu, Builder/Society/Water Reputation
+          <span id="run-all-summary" style="color:#7c6f9c"></span>
+        </div>
+        <button class="btn btn-primary" id="run-all-btn" onclick="runAllDerivedScores(this)">▶ Compute All Derived Values</button>
+      </div>
+
       <div class="xyz-display">
         <div class="xyz-item">
           <div class="xyz-label">Floor (X)</div>
@@ -1066,7 +1081,7 @@ async function loadScores(reportId) {
       pendingHtml = pendingScorers.map(s => `
         <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
           <span>${s.label} hasn't been researched for this property yet.</span>
-          <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
+          <button class="btn btn-outline" data-derive-agent="${s.agent}" style="font-size:12px;padding:5px 12px;white-space:nowrap"
                   onclick="runManualScorer(this, '${s.agent}')">▶ ${s.label}</button>
         </div>`).join('');
     }
@@ -1126,7 +1141,7 @@ async function loadScores(reportId) {
         researchHtml = alreadyAttempted.map(s => `
           <div class="empty" style="display:flex;align-items:center;justify-content:space-between;gap:10px;text-align:left">
             <span>Re-research ${s.label.replace(/^Research /,'').replace(/ via Web.*/,'')} if the property's context has changed.</span>
-            <button class="btn btn-outline" style="font-size:12px;padding:5px 12px;white-space:nowrap"
+            <button class="btn btn-outline" data-derive-agent="${s.agent}" style="font-size:12px;padding:5px 12px;white-space:nowrap"
                     onclick="runManualScorer(this, '${s.agent}')">🔎 ${s.label}</button>
           </div>`).join('');
       }
@@ -1196,6 +1211,88 @@ function pollManualScorerRun(runId, btn, originalLabel) {
       btn.innerHTML = originalLabel;
     }
   }, 3000);
+}
+
+// Promise-based variant of the same poll loop above, used by
+// runAllDerivedScores so multiple runs can be awaited concurrently via
+// Promise.allSettled instead of each managing its own setInterval/button.
+function waitForRunCompletion(runId) {
+  return new Promise((resolve, reject) => {
+    const timer = setInterval(async () => {
+      const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
+      if (!r.ok) return; // transient — keep polling
+      const run = await r.json();
+      if (run.status === 'completed') {
+        clearInterval(timer);
+        resolve(run);
+      } else if (run.status === 'failed' || run.status === 'cancelled') {
+        clearInterval(timer);
+        reject(new Error(run.error || 'Run failed'));
+      }
+    }, 3000);
+  });
+}
+
+// "▶ Compute All Derived Values" — runs all 6 standalone derive agents
+// (DERIVE_AGENTS) in parallel via the same generic /agents/{name}/run/async
+// endpoint each individual button already uses, one fetch per agent rather
+// than a new batch endpoint (no backend change needed — these agents are
+// already independent, single-field-scoped runs that don't share any
+// criterion_id, so there's no write conflict running them concurrently).
+// Individual per-agent buttons (data-derive-agent) are disabled for the
+// duration so nothing gets double-triggered, then re-enabled regardless of
+// outcome. A partial failure (e.g. one agent errors) doesn't block the
+// others — each is tracked independently via Promise.allSettled.
+async function runAllDerivedScores(btn) {
+  if (!_currentReport || !_currentDeal) return;
+  const prop = _currentDeal.property || {};
+  const summaryEl = document.getElementById('run-all-summary');
+  const individualBtns = Array.from(document.querySelectorAll('[data-derive-agent]'));
+
+  btn.disabled = true;
+  individualBtns.forEach(b => { b.disabled = true; });
+  const originalLabel = btn.innerHTML;
+
+  const agents = DERIVE_AGENTS.map(a => a.agent);
+  const total = agents.length;
+  let done = 0;
+  const updateProgress = () => { btn.innerHTML = `<span class="spinner"></span> Running ${done}/${total}…`; };
+  updateProgress();
+  if (summaryEl) summaryEl.textContent = '';
+
+  const results = await Promise.allSettled(agents.map(async (agentName) => {
+    const extra_context = buildManualScorerContext(agentName, _currentReport.id, prop);
+    const r = await fetch(`/api/v1/agents/${agentName}/run/async`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ message: 'Score this property.', extra_context }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || `Failed to start ${agentName}`);
+    await waitForRunCompletion(d.run_id);
+    done++;
+    updateProgress();
+    return agentName;
+  }));
+
+  btn.disabled = false;
+  btn.innerHTML = originalLabel;
+  individualBtns.forEach(b => { b.disabled = false; });
+
+  const failed = results.filter(r => r.status === 'rejected');
+  if (failed.length === 0) {
+    toast(`All ${total} derived values computed`);
+    if (summaryEl) summaryEl.textContent = ' — all up to date';
+  } else if (failed.length < total) {
+    toast(`${total - failed.length}/${total} completed — ${failed.length} failed, see individual buttons below`, false);
+    if (summaryEl) summaryEl.textContent = ` — ${failed.length} failed, retry below`;
+  } else {
+    toast('All runs failed to start or complete — see individual buttons below', false);
+    if (summaryEl) summaryEl.textContent = ' — failed, retry below';
+  }
+
+  if (_currentReport) {
+    await loadScores(_currentReport.id);
+  }
 }
 
 async function _lookupActionId(reportId) {
