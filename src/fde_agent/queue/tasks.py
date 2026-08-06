@@ -286,20 +286,131 @@ def run_enrichment_fields_task(self, run_id: str, inventory_id: str) -> dict:
                 "acres_99_listing_url": ref.acres_99_listing_url or "",
             }
 
-        # Design doc §50 — found and fetched ONCE here, outside the DB
-        # session (a network call, shouldn't hold a connection open), then
-        # handed to every per-field agent call below as read-only context —
-        # see _find_known_page_content's own docstring for why this moved
-        # out of per-field LLM judgment entirely.
-        known_page_url, known_page_content = _find_known_page_content(
-            location_query_prefix, base_field_context["society_name"]
-        )
-        base_field_context["known_page_url"] = known_page_url or ""
-        base_field_context["known_page_content"] = known_page_content or ""
-
         attempt_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f) == "ATTEMPT"]
 
+        # Design doc §52 — Gemini + Google Search grounding pre-pass, tried
+        # FIRST (fail-open: any failure here is logged and swallowed,
+        # falling straight through to the existing per-field OpenAI-agent
+        # loop below exactly as if this block didn't exist). User-confirmed
+        # this finds real facts for this domain (Indian real-estate
+        # listings) that the DuckDuckGo/Tavily search-agent path (§46-§50)
+        # was missing. One grounded call covers every ATTEMPT field at once
+        # (they're all facts about the same property) rather than one call
+        # per field. Every result is fed through the propguru_save_inventory_enrichment
+        # tool — the EXACT SAME code path an agent-sourced save uses — so
+        # every guardrail (§42/§43/§45/§49) and the §51 pending-review queue
+        # apply completely unchanged; nothing here bypasses them.
+        #
+        # combined_tool_calls declared here (not at its old spot further
+        # down) so the grounding pass's own calls are recorded into the SAME
+        # AgentRun.output.tool_calls list the per-field agent loop appends
+        # to below — a direct google-genai SDK call isn't a LangChain tool
+        # call, so without this it would be invisible to GET
+        # /api/v1/runs/{run_id}, breaking this project's own "always check
+        # real tool_calls, never trust narration" discipline for the one
+        # piece of this pipeline that isn't agent-framework tool calls.
         combined_tool_calls: list = []
+        if attempt_fields:
+            try:
+                from fde_agent.agent.propguru_grounding import (
+                    discover_enrichment_facts,
+                )
+                from fde_agent.agent.propguru_grounding import (
+                    is_enabled as grounding_is_enabled,
+                )
+                from fde_agent.agent.tools.propguru.enrichment import (
+                    propguru_save_inventory_enrichment,
+                )
+
+                if grounding_is_enabled():
+                    subject = {
+                        "society_name": base_field_context["society_name"],
+                        "micro_market_name": base_field_context["micro_market_name"],
+                        "locality_name": base_field_context["locality_name"],
+                        "city_name": base_field_context["city_name"],
+                    }
+                    combined_tool_calls.append(
+                        {
+                            "name": "propguru_google_grounding_search",
+                            "args": {"subject": subject, "field_names": list(attempt_fields)},
+                        }
+                    )
+                    grounded = discover_enrichment_facts(
+                        subject, attempt_fields, ENRICHMENT_FIELD_DESCRIPTIONS
+                    )
+                    for field, result in grounded.items():
+                        save_response = propguru_save_inventory_enrichment.func(
+                            inventory_id=inventory_id,
+                            field_name=field,
+                            value=result["value"],
+                            confidence=result["confidence"],
+                            source_url=result["source_url"] or "",
+                            source_title=result["source_title"] or "",
+                            source_excerpt=result["source_excerpt"] or "",
+                            source_type=result["source_type"],
+                            found=True,
+                        )
+                        combined_tool_calls.append(
+                            {
+                                "name": "propguru_save_inventory_enrichment",
+                                "args": {
+                                    "inventory_id": inventory_id,
+                                    "field_name": field,
+                                    "value": result["value"],
+                                    "confidence": result["confidence"],
+                                    "source_url": result["source_url"],
+                                    "source_title": result["source_title"],
+                                    "source_type": result["source_type"],
+                                    "found": True,
+                                    "_via": "google_grounding",
+                                    "_result": save_response,
+                                },
+                            }
+                        )
+            except Exception:
+                logger.exception(
+                    "Grounding pre-pass failed for %s, continuing with the normal "
+                    "search-agent enrichment path",
+                    inventory_id,
+                )
+
+            # Re-derive the ATTEMPT list — anything grounding just resolved
+            # (found=true) or queued for pending review (§51) is no longer
+            # ATTEMPT; anything it missed (or if grounding isn't configured
+            # at all) falls through to the per-field agent loop below,
+            # unchanged.
+            with _get_sync_session() as session:
+                enrichment_rows = (
+                    session.execute(
+                        select(PropguruInventoryEnrichment).where(
+                            PropguruInventoryEnrichment.inventory_id == inventory_id
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                detail["enrichment"] = {e.field_name: _enrichment_out(e) for e in enrichment_rows}
+                _apply_builder_enrichment_fallback(
+                    detail, detail["enrichment"].get("builder", {}).get("value")
+                )
+                todo = _compute_enrichment_todo(detail)
+            attempt_fields = [f for f in ALL_ENRICHMENT_FIELDS if todo.get(f) == "ATTEMPT"]
+
+        # Design doc §50 — found and fetched ONCE here (a network call,
+        # skipped entirely if grounding above already resolved every field),
+        # then handed to every remaining per-field agent call below as
+        # read-only context — see _find_known_page_content's own docstring
+        # for why this moved out of per-field LLM judgment entirely.
+        if attempt_fields:
+            known_page_url, known_page_content = _find_known_page_content(
+                location_query_prefix, base_field_context["society_name"]
+            )
+            base_field_context["known_page_url"] = known_page_url or ""
+            base_field_context["known_page_content"] = known_page_content or ""
+        else:
+            base_field_context["known_page_url"] = ""
+            base_field_context["known_page_content"] = ""
+
         summary_lines: list[str] = []
         total_input_tokens = 0
         total_output_tokens = 0

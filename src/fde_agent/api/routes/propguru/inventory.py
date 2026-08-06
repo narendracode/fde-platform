@@ -471,22 +471,36 @@ _ENRICHMENT_FIELD_REQUIRED_SOURCE_DOMAIN: dict[str, str] = {
 
 
 def _validate_enrichment_source(
-    field_name: str, value: str | None, found: bool, source_url: str | None
+    field_name: str,
+    value: str | None,
+    found: bool,
+    source_url: str | None,
+    source_title: str | None = None,
 ) -> tuple[str | None, bool]:
     """Pure — the code-level guardrail behind design doc §42. If field_name
-    requires a specific source site and source_url doesn't match it, the
-    save is coerced to found=False/value=None regardless of what the caller
-    reported. A wrong-site value is worse than no value here — it silently
-    answers a different question than the field represents, not just a
-    lower-confidence version of the right answer. Only applies when found is
-    already True and a real value exists (found=False saves pass through
-    unchanged); fields with no required domain are untouched."""
+    requires a specific source site and neither source_url nor source_title
+    mentions it, the save is coerced to found=False/value=None regardless of
+    what the caller reported. A wrong-site value is worse than no value here
+    — it silently answers a different question than the field represents,
+    not just a lower-confidence version of the right answer. Only applies
+    when found is already True and a real value exists (found=False saves
+    pass through unchanged); fields with no required domain are untouched.
+
+    source_title is checked too, not just source_url (design doc §52) — a
+    grounded (Gemini Search-grounding) citation's source_url is a Google
+    redirect URL (vertexaisearch.cloud.google.com/grounding-api-redirect/...)
+    that never contains the real site's domain even when the underlying page
+    genuinely is from it; the model's own reported source_title (e.g.
+    "... - 99acres.com") is where that attribution actually shows up for
+    this class of source."""
     if not found or value is None:
         return value, found
     required_domain = _ENRICHMENT_FIELD_REQUIRED_SOURCE_DOMAIN.get(field_name)
     if not required_domain:
         return value, found
-    if not source_url or required_domain not in source_url.lower():
+    url_matches = bool(source_url and required_domain in source_url.lower())
+    title_matches = bool(source_title and required_domain in source_title.lower())
+    if not (url_matches or title_matches):
         return None, False
     return value, found
 
@@ -1764,7 +1778,7 @@ async def save_inventory_enrichment(
     # coerced to not-found rather than accepted as-is.
     before_domain_check = effective_found
     effective_value, effective_found = _validate_enrichment_source(
-        req.field_name, effective_value, effective_found, req.source_url
+        req.field_name, effective_value, effective_found, req.source_url, req.source_title
     )
     rejected_by_domain_check = before_domain_check and not effective_found
     # Guardrail 3, design doc §43/§45/§49 — a value sourced from the right
@@ -1897,13 +1911,29 @@ async def resolve_pending_enrichment(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    """Design doc §51 — an analyst's explicit approve/reject decision on a
-    proposal a code-level guardrail flagged as doubtful (§42/§43/§45/§49),
+    """Design doc §51/§53 — an analyst's explicit approve/reject decision on
+    a proposal a code-level guardrail flagged as doubtful (§42/§43/§45/§49),
     rather than silently discarding it. Approve promotes it to a real,
     permanently-locked value (found=true, verified_by_analyst=true) — the
     exact same protection an explicit /verify call gets. Reject remembers
     the source_url so a future re-enrichment run never re-proposes the
-    identical source for another round of review (`rejected_source_urls`)."""
+    identical source for another round of review (`rejected_source_urls`).
+
+    Approve does NOT blanket-trust a pending proposal — §42's domain-match
+    check (housing_listing_range must be from housing.com,
+    acre_99_listing_range must be from 99acres.com) is re-verified here
+    before promoting. This is deliberately NOT the same as the §43/§45/§49
+    society-match check, which approve is specifically meant to override
+    (that's a genuine human-judgment call the whole pending-review feature
+    exists for). Domain match is different — it's a hard, mechanical,
+    field-definitional fact no amount of "yes this is genuinely my
+    property" confirmation can satisfy for the wrong site. Real bug found
+    live: a value from a Gemini-grounding source that actually resolved to
+    housing.com (confirmed by following its redirect URL) had been flagged
+    pending for exactly this domain mismatch, then approved anyway into
+    acre_99_listing_range — an analyst reviewing "is this my property"
+    reasonably wouldn't also separately re-derive "is this specifically
+    99acres, not housing.com" from an opaque, unreadable redirect URL."""
     row = (
         await session.execute(
             select(PropguruInventoryEnrichment).where(
@@ -1919,6 +1949,23 @@ async def resolve_pending_enrichment(
         )
 
     if req.decision == "approve":
+        _, domain_ok = _validate_enrichment_source(
+            field_name, row.pending_value, True, row.pending_source_url, row.pending_source_title
+        )
+        if not domain_ok:
+            required_domain = _ENRICHMENT_FIELD_REQUIRED_SOURCE_DOMAIN.get(
+                field_name, "the required site"
+            )
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Cannot approve — this field requires a source from {required_domain}, "
+                    f"and neither the source URL nor title confirm that (source_url="
+                    f"{row.pending_source_url!r}, source_title={row.pending_source_title!r}). "
+                    "Reject this proposal, or use PATCH .../verify to enter a value you've "
+                    "confirmed yourself if you have one."
+                ),
+            )
         row.value = row.pending_value
         row.confidence = row.pending_confidence
         row.source_url = row.pending_source_url

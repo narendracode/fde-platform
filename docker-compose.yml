@@ -50,6 +50,12 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      # Optional — Gemini key for Google Search grounding (design doc §52),
+      # Propguru enrichment only. Unset means the grounding pre-pass is
+      # skipped entirely, falling straight through to the existing
+      # OpenAI-agent search path — same graceful-degradation pattern as
+      # every other optional provider in this file.
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       # Optional — India-focused Overpass/POI-search fallback (design doc §41).
       # Unset means find_nearest_poi falls straight through to Overpass, same
       # graceful-degradation pattern as TAVILY_API_KEY above.
@@ -103,6 +109,12 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      # Optional — Gemini key for Google Search grounding (design doc §52),
+      # Propguru enrichment only. Unset means the grounding pre-pass is
+      # skipped entirely, falling straight through to the existing
+      # OpenAI-agent search path — same graceful-degradation pattern as
+      # every other optional provider in this file.
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
       # Optional — India-focused Overpass/POI-search fallback (design doc §41).
       # Unset means find_nearest_poi falls straight through to Overpass, same
       # graceful-degradation pattern as TAVILY_API_KEY above.

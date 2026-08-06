@@ -635,6 +635,37 @@ class TestValidateEnrichmentSource:
         )
         assert result == ("₹75L - ₹1.6Cr", True)
 
+    def test_source_title_alone_can_pass_when_url_is_opaque(self):
+        # Design doc §52 — a Gemini grounding citation's source_url is a
+        # Google redirect URL that never contains the real domain even when
+        # the page genuinely is from the required site; the model's own
+        # reported source_title is where that attribution shows up instead.
+        result = _validate_enrichment_source(
+            "acre_99_listing_range",
+            "₹75L - ₹1.6Cr",
+            True,
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123",
+            "Birla Navya Resale in Sector 63A Gurgaon - 99acres.com",
+        )
+        assert result == ("₹75L - ₹1.6Cr", True)
+
+    def test_neither_url_nor_title_matching_is_rejected(self):
+        result = _validate_enrichment_source(
+            "acre_99_listing_range",
+            "₹75L - ₹1.6Cr",
+            True,
+            "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123",
+            "Birla Navya Resale in Sector 63A Gurgaon - MagicBricks.com",
+        )
+        assert result == (None, False)
+
+    def test_url_match_still_works_when_title_is_none(self):
+        # Backward compatible — every pre-§52 call site never passed a title.
+        result = _validate_enrichment_source(
+            "housing_listing_range", "₹75L - ₹1.6Cr", True, "https://housing.com/somewhere", None
+        )
+        assert result == ("₹75L - ₹1.6Cr", True)
+
 
 class TestSocietyNameTokens:
     def test_splits_and_lowercases(self):

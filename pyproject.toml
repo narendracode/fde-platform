@@ -36,6 +36,10 @@ dependencies = [
     # optional fallback if configured.
     "ddgs>=9.0.0",
     "tavily-python>=0.5.0",
+    # Gemini SDK — used ONLY for Google Search grounding on Propguru
+    # enrichment (design doc §52), a Gemini-exclusive capability. Optional;
+    # skipped entirely if GOOGLE_API_KEY is unset.
+    "google-genai>=0.3.0",
     # HTTP client — [http2] is a declared dep, not an accidental transitive
     # pull, since propguru_fetch_page_content relies on it (design doc §50).
     "httpx[http2]>=0.27.2",

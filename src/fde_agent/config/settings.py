@@ -23,6 +23,13 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     openai_api_key: str = ""
     tavily_api_key: str = ""
+    # Gemini key, used ONLY for Google Search grounding (design doc §52) — a
+    # Gemini-exclusive capability (the model searches Google and reads the
+    # indexed pages itself, inside one API call) that gave measurably more
+    # accurate Propguru enrichment results than the DuckDuckGo/Tavily search
+    # tool path. Optional — grounding is skipped entirely (fails open to the
+    # existing OpenAI-agent search path) when unset.
+    google_api_key: str = ""
 
     # LangSmith
     langchain_tracing_v2: bool = False
