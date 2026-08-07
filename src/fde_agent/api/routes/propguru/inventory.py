@@ -23,7 +23,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from fde_agent.agent.propguru_geo import geocode_with_fallback
+from fde_agent.agent.propguru_society_location import resolve_location
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.api.routes.propguru.master import get_or_create_cp_anchor
 from fde_agent.db.models import (
@@ -1272,10 +1272,13 @@ async def create_deal_from_inventory(
     # open: a geocoding miss (every level of the cascade) never blocks deal
     # creation, latitude/longitude just stay None (matching how every other
     # optional field here degrades) — pre_evaluate retries this later.
-    lat, lon = None, None
+    lat, lon, geocode_precision = None, None, None
     try:
-        coords, _precision = await geocode_with_fallback(
-            ref.society_name, ref.micro_market_name, ref.locality_name, ref.city_name
+        # Checks the verified society-location cache FIRST (production-
+        # accuracy fix) — falls through to the automated geocode_with_fallback
+        # cascade only when no analyst has verified this society's location yet.
+        coords, geocode_precision = await resolve_location(
+            session, ref.society_name, ref.micro_market_name, ref.locality_name, ref.city_name
         )
         if coords:
             lat, lon = coords
@@ -1302,6 +1305,7 @@ async def create_deal_from_inventory(
         carpet_area_sqft=ref.unit_size_sqft,
         latitude=lat,
         longitude=lon,
+        geocode_precision=geocode_precision,
         source_inventory_id=inventory_id,
     )
     session.add(prop)

@@ -637,6 +637,24 @@ function toast(msg, ok = true) {
 }
 function fmt(n) { return n != null ? '₹' + (n/100000).toFixed(1) + 'L' : '—'; }
 
+// Renders the "Evidence" cell for a derived/searched/scraped score — a
+// clickable link to source_url when present (web-search-backed derive
+// scores, geocoded LOCATION criteria), or plain source_title text when
+// there's a citation but no URL (e.g. Vastu's knowledge-base source), or a
+// dash when neither exists (an analyst-entered value, or an older score
+// saved before this feature).
+function evidenceCell(s) {
+  if (s.source_url) {
+    const label = (s.source_title || s.source_url).length > 34
+      ? (s.source_title || s.source_url).slice(0, 34) + '…' : (s.source_title || s.source_url);
+    return `<a href="${s.source_url}" target="_blank" rel="noopener noreferrer" title="${s.source_title || s.source_url}" style="color:#7c3aed;text-decoration:none">🔗 ${label}</a>`;
+  }
+  if (s.source_title) {
+    return `<span style="color:#9ca3af" title="${s.source_title}">${s.source_title.length > 34 ? s.source_title.slice(0, 34) + '…' : s.source_title}</span>`;
+  }
+  return '<span style="color:#d1d5db">—</span>';
+}
+
 // ── Page init — deal comes only from ?deal_id=, never from a local list ────────
 // (design doc note: evaluation.html used to render its own full deals table
 // with its own stage filter and its own Evaluate trigger, entirely duplicating
@@ -660,6 +678,94 @@ async function refreshCurrentDeal() {
   if (!_currentDeal) return;
   const r = await fetch(`/api/v1/propguru/deals/${_currentDeal.id}`, { headers: H });
   if (r.ok) _currentDeal = await r.json();
+}
+
+// Proximity-accuracy fix — lets an analyst act directly on what the new
+// "Property location used" evidence link lets them SEE: either ask the
+// system to re-derive the coordinate (now with the plausibility-validation
+// fix applied, so a wrong-sector-style match is rejected in favor of an
+// honest, coarser approximation) or, if they've independently confirmed the
+// real location on a map, enter it directly — the most trustworthy source
+// of all, since it's real ground truth rather than any geocoder's guess.
+// Either path clears stale LOCATION scores server-side — this used to leave
+// the Location Connectivity section empty until a SEPARATE "Prepare"/
+// "Evaluate" click, which is exactly what happened live (confirmed via the
+// API access log: a /regeocode call correctly cleared 9 scores, but nothing
+// ever re-derived them afterward, so the page looked like the fix had
+// vanished rather than corrected). Both functions now call
+// _reDeriveLocationScores() immediately afterward so the section is never
+// left empty — a single click does the whole job.
+
+async function _reDeriveLocationScores() {
+  // Only meaningful once a report exists (pre-evaluate creates/reuses the
+  // deal's draft report and is safe to call repeatedly — idempotent,
+  // design doc §23). Before that point there's nothing to re-derive into
+  // yet; the empty-state's own "Prepare for Evaluation" button is the
+  // right next step instead.
+  if (!_currentDeal?.id) return;
+  try {
+    await fetch(`/api/v1/propguru/deals/${_currentDeal.id}/pre-evaluate`, {
+      method: 'POST', headers: H,
+    });
+  } catch (e) { /* fail open — loadScores below still shows whatever state exists */ }
+}
+
+async function regeocodeProperty(btn) {
+  if (!_currentDeal?.property_id) return;
+  btn.disabled = true;
+  const original = btn.innerHTML;
+  btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    const r = await fetch(`/api/v1/propguru/properties/${_currentDeal.property_id}/regeocode`, {
+      method: 'POST', headers: H,
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.detail || 'Re-geocoding failed', false); return; }
+    if (d.stale_location_scores_cleared) await _reDeriveLocationScores();
+    toast(d.message || 'Re-geocoded');
+    await refreshCurrentDeal();
+    if (_currentReport) await loadScores(_currentReport.id);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = original;
+  }
+}
+
+async function correctPropertyLocation(btn) {
+  if (!_currentDeal?.property_id) return;
+  const current = (_currentDeal.property?.latitude != null)
+    ? `${_currentDeal.property.latitude}, ${_currentDeal.property.longitude}` : '';
+  const input = prompt(
+    'Enter the correct coordinates as "latitude, longitude" (e.g. from right-clicking the exact spot on Google Maps):',
+    current
+  );
+  if (!input) return;
+  const parts = input.split(',').map(s => parseFloat(s.trim()));
+  if (parts.length !== 2 || parts.some(n => Number.isNaN(n))) {
+    toast('Could not parse — expected "latitude, longitude"', false);
+    return;
+  }
+  const [latitude, longitude] = parts;
+  btn.disabled = true;
+  const original = btn.innerHTML;
+  btn.innerHTML = '<span class="spinner"></span>';
+  try {
+    const r = await fetch(`/api/v1/propguru/properties/${_currentDeal.property_id}`, {
+      method: 'PATCH', headers: H,
+      body: JSON.stringify({ latitude, longitude }),
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.detail || 'Update failed', false); return; }
+    if (d.stale_location_scores_cleared) await _reDeriveLocationScores();
+    toast(d.stale_location_scores_cleared
+      ? `Location corrected — ${d.stale_location_scores_cleared} score(s) re-derived`
+      : 'Location corrected');
+    await refreshCurrentDeal();
+    if (_currentReport) await loadScores(_currentReport.id);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = original;
+  }
 }
 
 // ── Deal selection → load evaluation ──────────────────────────────────────────
@@ -997,7 +1103,7 @@ async function loadPriceBreakdown(reportId) {
     if (!rows || !rows.length) return;
     html += `<div class="bd-cat-title">${CAT_LABELS[cat] || cat}</div>
       <table class="bd-table"><thead><tr>
-        <th>Criterion</th><th>Weight</th><th>Value</th><th>Contribution</th><th>Source</th>
+        <th>Criterion</th><th>Weight</th><th>Value</th><th>Contribution</th><th>Scored by</th><th>Evidence</th>
       </tr></thead><tbody>`;
     rows.forEach(c => {
       const rowClass = !c.attempted ? 'bd-row-never' : (!c.found ? 'bd-row-excluded' : '');
@@ -1022,6 +1128,7 @@ async function loadPriceBreakdown(reportId) {
         <td>${valueCell}</td>
         <td>${contribCell}</td>
         <td>${c.source || '—'}</td>
+        <td>${evidenceCell(c)}</td>
       </tr>`;
     });
     html += '</tbody></table>';
@@ -1053,6 +1160,7 @@ async function loadScores(reportId) {
   const data = await r.json();
   const groups = data.groups || {};
   const cats   = ['amenity','location','property','society','vastu','reputation'];
+  const prop   = _currentDeal?.property || {};
   let html = '';
   let hasAnalyst = false;
 
@@ -1094,6 +1202,7 @@ async function loadScores(reportId) {
           <th style="width:120px">Score</th>
           <th style="width:160px">Raw Value</th>
           <th style="width:110px">Scored by</th>
+          <th style="width:140px">Evidence</th>
           <th>Notes</th>
         </tr></thead>
         <tbody>`;
@@ -1114,6 +1223,7 @@ async function loadScores(reportId) {
           <td>${scoreCell}</td>
           <td style="color:#6b7280">${s.raw_value||'—'}</td>
           <td><span class="src-label ${srcClass}">${srcLabel}</span></td>
+          <td style="font-size:11px">${evidenceCell(s)}</td>
           <td style="color:#9ca3af;font-size:11px;max-width:200px">${s.notes||''}</td>
         </tr>`;
       });
@@ -1147,11 +1257,41 @@ async function loadScores(reportId) {
       }
     }
 
+    // Property-location verification link (this feature) — Location
+    // Connectivity criteria are all distances FROM the property's own
+    // geocoded point. A per-row evidence link can confirm the destination
+    // POI, but a user reported a distance that looked wrong even after
+    // that was independently verified correct — the origin point itself
+    // was the part nothing let them check. Shown once per category (every
+    // row shares the same origin), built client-side straight from the
+    // property record already loaded on this page, no extra API call.
+    let originHtml = '';
+    if (cat === 'location') {
+      const plat = prop.latitude, plon = prop.longitude;
+      const precisionBadge = prop.geocode_precision && prop.geocode_precision !== 'manual'
+        ? ` <span style="color:#b45309">(${prop.geocode_precision}-level approximation${prop.geocode_precision !== 'society' ? ' — likely NOT building-exact' : ''})</span>`
+        : prop.geocode_precision === 'manual' ? ' <span style="color:#16a34a">(manually verified)</span>' : '';
+      originHtml = (plat != null && plon != null)
+        ? `<div class="empty" style="text-align:left;padding:6px 4px;font-size:11px;color:#6b7280">
+             📍 Property location used for these distances:
+             <a href="https://www.google.com/maps/search/?api=1&query=${plat},${plon}" target="_blank" rel="noopener noreferrer" style="color:#7c3aed;font-weight:600;text-decoration:none">${plat}, ${plon} — view on Google Maps ↗</a>${precisionBadge}
+             <div style="margin-top:4px">
+               Wrong? <button class="btn btn-outline" style="font-size:11px;padding:3px 9px" onclick="regeocodeProperty(this)">🔄 Re-derive from address</button>
+               <button class="btn btn-outline" style="font-size:11px;padding:3px 9px" onclick="correctPropertyLocation(this)">✏️ Enter correct coordinates</button>
+             </div>
+           </div>`
+        : `<div class="empty" style="text-align:left;padding:6px 4px;font-size:11px;color:#dc2626">
+             ⚠ Property has no geocoded location on record — these distances could not be computed.
+             <button class="btn btn-outline" style="font-size:11px;padding:3px 9px;margin-left:6px" onclick="regeocodeProperty(this)">🔄 Try to geocode now</button>
+           </div>`;
+    }
+
     html += `<div class="category-block">
       <div class="cat-header">
         <span class="cat-label">${CAT_LABELS[cat]}</span>
         <span class="cat-count">${foundItems.length} found${excludedItems.length ? `, ${excludedItems.length} excluded` : ''}</span>
       </div>
+      ${originHtml}
       ${tableHtml}
       ${excludedHtml}
       ${pendingHtml}

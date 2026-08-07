@@ -56,6 +56,15 @@ services:
       # OpenAI-agent search path — same graceful-degradation pattern as
       # every other optional provider in this file.
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      # Optional — Google Maps Platform key (Geocoding API + Places API
+      # "New"), used by propguru_geo.py for property geocoding and
+      # proximity/POI search (proximity-accuracy fix). Deliberately a
+      # SEPARATE credential/project from GOOGLE_API_KEY above — see
+      # docs/google-maps-api-setup.md for how to create it. Unset means
+      # geocoding/POI search falls straight through to the free Nominatim/
+      # Overpass/Mappls path, same graceful-degradation pattern as every
+      # other optional provider in this file.
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
       # Optional — India-focused Overpass/POI-search fallback (design doc §41).
       # Unset means find_nearest_poi falls straight through to Overpass, same
       # graceful-degradation pattern as TAVILY_API_KEY above.
@@ -125,6 +134,15 @@ services:
       # OpenAI-agent search path — same graceful-degradation pattern as
       # every other optional provider in this file.
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      # Optional — Google Maps Platform key (Geocoding API + Places API
+      # "New"), used by propguru_geo.py for property geocoding and
+      # proximity/POI search (proximity-accuracy fix). Deliberately a
+      # SEPARATE credential/project from GOOGLE_API_KEY above — see
+      # docs/google-maps-api-setup.md for how to create it. Unset means
+      # geocoding/POI search falls straight through to the free Nominatim/
+      # Overpass/Mappls path, same graceful-degradation pattern as every
+      # other optional provider in this file.
+      GOOGLE_MAPS_API_KEY: ${GOOGLE_MAPS_API_KEY:-}
       # Optional — India-focused Overpass/POI-search fallback (design doc §41).
       # Unset means find_nearest_poi falls straight through to Overpass, same
       # graceful-degradation pattern as TAVILY_API_KEY above.

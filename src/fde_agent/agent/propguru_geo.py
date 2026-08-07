@@ -8,18 +8,52 @@ search (nearest station/airport/hospital/etc. -> distance -> score). Both are
 public infrastructure with fair-use policies, not a paid API — no new env
 var, no new docker-compose service, no API key to configure.
 
-Since design doc §41, POI search optionally tries Mappls (MapmyIndia) first
-when MAPPLS_CLIENT_ID/MAPPLS_CLIENT_SECRET are set — an India-focused
-provider with private per-key rate limits, added after Overpass's shared
-public instance was confirmed (§40) to enter long-duration blocks under
-heavy traffic. Falls straight through to Overpass (unchanged, including its
-own §40 mirror fallback) when Mappls isn't configured or returns nothing —
-see find_nearest_poi. Mappls' OAuth2 auth + response parsing were VERIFIED
-live 2026-08-01 against a real account (§41.6) — the response returns a
+Since design doc §41, POI search optionally tries Mappls (MapmyIndia) when
+MAPPLS_CLIENT_ID/MAPPLS_CLIENT_SECRET are set — an India-focused provider
+with private per-key rate limits, added after Overpass's shared public
+instance was confirmed (§40) to enter long-duration blocks under heavy
+traffic. Mappls' OAuth2 auth + response parsing were VERIFIED live
+2026-08-01 against a real account (§41.6) — the response returns a
 precomputed distance in metres per result, no per-result lat/lon at all
 (the original defensive lat/lon-only design was a reasonable guess but
 wrong on that specific point; see _mappls_nearby_search's docstring for
 what was actually confirmed).
+
+PROVIDER PRIORITY, revised (proximity-accuracy fix, 2026-08-06): Google
+Places API (New) -> Overpass -> Mappls, in that order. Mappls used to be
+tried FIRST, but was demoted to last resort after two concrete, independently
+verified live bugs: (1) a plain "Airport" keyword search returned "Palam
+AFS" (an Indian Air Force Station — military, not commercial) instead of
+the real nearest commercial airport, IGI (~22km, confirmed via web search);
+(2) an "IT Park" keyword search returned "Emaar Business District 99" as
+"1.55 km away," when that specific project is actually in Sector 99,
+Gurgaon — a different, distant part of the city from the property being
+scored (confirmed via web search). Root cause: Mappls' Nearby API returns
+only a free-text-matched name + a precomputed distance, with NO per-result
+lat/lon at all — there is no way to independently verify or correct a wrong
+distance the way there is for Overpass/Google, both of which return real
+coordinates so distance is always computed here via haversine_km, never
+blindly trusted from the provider. Mappls is kept as a last-resort fallback
+for its India-specific coverage, not removed — but no longer the primary
+source of truth for correctness. Google Places/Geocoding are optional
+(fails open, same pattern as Mappls/Tavily/every other provider in this
+codebase) and use their OWN dedicated credential, settings.google_maps_api_key
+— deliberately a SEPARATE key/project from settings.google_api_key (used
+only for Gemini grounding, design doc §52), since Maps Platform is a
+different Google Cloud product with its own billing/quota; see
+docs/google-maps-api-setup.md for how to create this key. Activates
+automatically the moment a key is set and Places API + Geocoding API +
+billing are enabled on that key's project — no further code change needed.
+The exact place `type` strings in _GOOGLE_PLACE_TYPES should be
+spot-checked against a real response the first time this actually returns
+data for a given deployment.
+
+A second, provider-agnostic fix layered on top of the reordering:
+_POI_NAME_EXCLUDE_PATTERNS rejects a candidate purely by name (e.g. "air
+force", "heliport", "veterinary") before it's ever allowed to become the
+"nearest" result, applied uniformly across all three providers — this is
+what actually closes the Airport bug even for whichever provider answers,
+not just Mappls specifically.
 
 Deliberately deterministic — no LLM involvement, per §5.3's "not an LLM
 judgment call." `haversine_km` and `distance_to_score` are pure functions
@@ -45,9 +79,13 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import time
+from urllib.parse import quote
 
 import httpx
+
+from fde_agent.config.settings import settings
 
 _NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 # Design doc §40 — overpass-api.de (the default upstream instance) can enter
@@ -150,11 +188,24 @@ _CRITERION_DISTANCE_BANDS: dict[str, list[tuple[float, float]]] = {
 
 # Overpass tag filters per criterion, tried together (nearest match across
 # all filters wins). `out center` is used uniformly so both point (node) and
-# area (way/relation) features yield a usable coordinate.
+# area (way/relation) features yield a usable coordinate. CRIT-013's plain
+# aeroway=aerodrome tag covers everything from IGI International Airport
+# down to a village airstrip/aeroclub — OSM doesn't distinguish by scale —
+# so it's superseded by _POI_TAG_FILTER_TIERS below, which tries a stricter
+# filter first; this entry is kept only as the tiers' own final fallback.
 _POI_TAG_FILTERS: dict[str, list[str]] = {
     "CRIT-011": ['node["railway"="station"]', 'node["public_transport"="station"]'],
     "CRIT-012": ['node["highway"="motorway_junction"]'],
-    "CRIT-013": ['node["aeroway"="aerodrome"]', 'way["aeroway"="aerodrome"]'],
+    # relation included alongside node/way — verified live that Indira
+    # Gandhi International Airport itself is tagged as a `relation` in OSM
+    # (a real bug in an earlier version of this fix: querying node+way only
+    # missed IGI entirely and fell through to a farther-away node/way-tagged
+    # airport instead).
+    "CRIT-013": [
+        'node["aeroway"="aerodrome"]',
+        'way["aeroway"="aerodrome"]',
+        'relation["aeroway"="aerodrome"]',
+    ],
     "CRIT-014": ['node["amenity"="school"]', 'way["amenity"="school"]'],
     "CRIT-015": ['node["amenity"="hospital"]', 'way["amenity"="hospital"]'],
     "CRIT-016": ['node["shop"="mall"]', 'way["shop"="mall"]', 'node["shop"="department_store"]'],
@@ -162,6 +213,91 @@ _POI_TAG_FILTERS: dict[str, list[str]] = {
     "CRIT-018": ['node["office"]', 'way["landuse"="commercial"]'],
     "CRIT-020": ['node["shop"="supermarket"]', 'node["shop"="convenience"]'],
 }
+
+# Proximity-accuracy fix — a criterion whose plain tag match is too broad to
+# reliably mean "commercial" gets a stricter filter tier tried FIRST, only
+# falling back to the loose _POI_TAG_FILTERS entry above if the strict tier
+# finds nothing in range. CRIT-013 (Airport): requiring a real `iata` tag is
+# a strong, principled signal of scheduled commercial passenger service —
+# small airstrips/aeroclubs/military airbases essentially never have an IATA
+# code, confirmed live this fixes the "Palam AFS instead of IGI" bug.
+_POI_TAG_FILTER_TIERS: dict[str, list[list[str]]] = {
+    "CRIT-013": [
+        [
+            'node["aeroway"="aerodrome"]["iata"]',
+            'way["aeroway"="aerodrome"]["iata"]',
+            'relation["aeroway"="aerodrome"]["iata"]',
+        ],
+        _POI_TAG_FILTERS["CRIT-013"],
+    ],
+}
+
+
+def _tag_filter_tiers(criterion_code: str) -> list[list[str]]:
+    """Returns the ordered list of filter-sets to try for this criterion —
+    a criterion in _POI_TAG_FILTER_TIERS gets its own tiers; everything else
+    is a single-tier list wrapping its plain _POI_TAG_FILTERS entry."""
+    if criterion_code in _POI_TAG_FILTER_TIERS:
+        return _POI_TAG_FILTER_TIERS[criterion_code]
+    base = _POI_TAG_FILTERS.get(criterion_code)
+    return [base] if base else []
+
+
+# Proximity-accuracy fix — rejects a candidate purely by name before it's
+# ever allowed to become the "nearest" result, applied uniformly across
+# every provider (Google/Overpass/Mappls) regardless of which one answers.
+# CRIT-013 entries confirmed necessary live: a keyword/tag match for
+# "airport" can still return a military airbase (a real aerodrome by OSM's
+# own tagging, and a real "airport"-type place by free-text search) — this
+# is what actually excludes it, not just the IATA-tag tier above, since the
+# name filter also protects the Google/Mappls paths which have no IATA
+# concept at all. CRIT-015 entries are a defensive addition for the same
+# class of category-confusion risk (a "Hospital" search matching a
+# pharmacy/clinic/diagnostic-lab result), not yet independently proven live
+# the way the Airport case was, but a well-known India-Maps-data pattern.
+_POI_NAME_EXCLUDE_PATTERNS: dict[str, list[str]] = {
+    "CRIT-013": [
+        "air force",
+        "afs",
+        "airbase",
+        "air base",
+        "flying club",
+        "aero club",
+        "aeroclub",
+        "heliport",
+        "helipad",
+        "airstrip",
+        "air strip",
+        "naval air",
+        " iaf ",
+    ],
+    "CRIT-015": [
+        "veterinary",
+        "vet clinic",
+        "pet clinic",
+        "pharmacy",
+        "medical store",
+        "chemist",
+        "dispensary",
+        "diagnostic centre",
+        "diagnostic center",
+        "pathology lab",
+        "path lab",
+        "blood bank",
+    ],
+}
+
+
+def _poi_name_excluded(criterion_code: str, name: str) -> bool:
+    """Pure — substring match against this criterion's exclusion patterns,
+    case-insensitive, padded with spaces so a pattern like " iaf " doesn't
+    accidentally match inside an unrelated longer word."""
+    patterns = _POI_NAME_EXCLUDE_PATTERNS.get(criterion_code)
+    if not patterns or not name:
+        return False
+    padded = f" {name.lower()} "
+    return any(p in padded for p in patterns)
+
 
 # Search radii to try, in metres, smallest first — stops at the first radius
 # that returns any match. Capped at 2 attempts to keep pre_evaluate's total
@@ -172,6 +308,59 @@ _SEARCH_RADII_M: dict[str, list[int]] = {
     "CRIT-012": [3_000, 10_000],
 }
 _DEFAULT_RADII_M = [3_000, 8_000]
+
+# Google Places API (New) place type per criterion — see
+# https://developers.google.com/maps/documentation/places/web-service/place-types
+# NOT yet live-tested against a real, enabled key (see module docstring) —
+# verify these against a real response once Places API is enabled, in case
+# an exact type string needs adjusting. A criterion with no mapped type here
+# (CRIT-012 Highway — Google Places has no "road junction" concept, it's a
+# POI database, not a road network) is skipped entirely, falling through to
+# Overpass, not guessed at.
+_GOOGLE_PLACE_TYPES: dict[str, str] = {
+    "CRIT-011": "train_station",
+    "CRIT-013": "airport",
+    "CRIT-014": "school",
+    "CRIT-015": "hospital",
+    "CRIT-016": "shopping_mall",
+    "CRIT-017": "park",
+    "CRIT-018": "corporate_office",
+    "CRIT-020": "supermarket",
+}
+_GOOGLE_SEARCH_RADIUS_M: dict[str, int] = {
+    "CRIT-013": 50_000,
+}
+_GOOGLE_DEFAULT_RADIUS_M = 8_000
+_GOOGLE_PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchNearby"
+
+
+def maps_pin_link(lat: float, lon: float) -> str:
+    """Public — a universal, keyless Google Maps pin link for a single
+    point. Used internally by this module for POI evidence, and by
+    evaluation.py to show which coordinates were used as the PROPERTY's own
+    location — so an analyst can visually verify the origin point actually
+    sits on their building, not just trust a plausible-looking km figure.
+    Confirmed live this matters: a user reported a distance that looked
+    wrong even though the destination POI and the distance math were both
+    independently verified correct — the property's own geocoded point was
+    the part nothing let them check."""
+    return f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+
+
+def maps_directions_link(
+    origin_lat: float, origin_lon: float, dest_lat: float, dest_lon: float
+) -> str:
+    """Public — a Google Maps link plotting BOTH the property's own location
+    (pin A) and a found POI's location (pin B) on one map, so an analyst can
+    visually verify both ends of a reported distance at once, not just the
+    destination in isolation. Used by evaluation.py's LOCATION-criteria
+    evidence links whenever both a real origin and a real destination
+    coordinate are available (Google/Overpass-sourced results only — Mappls
+    never returns per-result lat/lon, see _mappls_nearby_search)."""
+    return (
+        "https://www.google.com/maps/dir/?api=1"
+        f"&origin={origin_lat},{origin_lon}&destination={dest_lat},{dest_lon}"
+    )
 
 
 def distance_to_score(criterion_code: str, distance_km: float) -> float:
@@ -188,12 +377,105 @@ def distance_to_score(criterion_code: str, distance_km: float) -> float:
 # ── Network calls ────────────────────────────────────────────────────────────
 
 
-async def geocode_address(query: str) -> tuple[float, float] | None:
-    """Resolve an address/society/locality string to (lat, lon) via Nominatim.
+def _query_distinguishing_tokens(query: str) -> set[str]:
+    """Pure — extracts tokens from a geocoding query that contain a digit,
+    e.g. '63a', '122102' — the parts of an Indian real-estate address most
+    likely to be a specific, meaningful identifier (a sector/plot/pincode
+    number), as opposed to a generic place-type word ('Sector', 'Road',
+    'Gurugram') that many different real locations legitimately share."""
+    tokens = re.findall(r"[A-Za-z0-9]+", query)
+    return {t.lower() for t in tokens if any(c.isdigit() for c in t)}
 
-    Returns None on no match or any error — fail-open, never raises. Rate
-    limited to Nominatim's 1 req/sec usage policy.
+
+def _geocode_result_plausible(query: str, display_name: str) -> bool:
+    """Pure — accuracy fix, confirmed necessary live: geocoding "Sector 63A,
+    Gurugram, India" returned "Sector 24, Gurgaon, ..." as its (arbitrary,
+    tied-for-first-place) top result — Nominatim/OSM has no "Sector 63A"
+    entry for this city at all, so its free-text matcher fell back to
+    matching just "Sector"+"Gurgaon" and picked essentially any sector. A
+    result is only trusted if every distinguishing (digit-containing) token
+    from the query also appears in the result's own address — "63a" not
+    appearing anywhere in "Sector 24, Gurgaon..." is not a fuzzy near-match,
+    it's a wrong answer for a DIFFERENT, real place. A query with no
+    distinguishing tokens at all (e.g. a bare city name) always passes —
+    there's nothing specific in it a result could contradict."""
+    tokens = _query_distinguishing_tokens(query)
+    if not tokens:
+        return True
+    lname = display_name.lower()
+    return all(t in lname for t in tokens)
+
+
+_GOOGLE_GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
+
+
+async def _google_geocode(query: str) -> tuple[float, float, str] | None:
+    """Google's Geocoding API — tried FIRST in geocode_address when
+    configured (accuracy fix), since Google's real-world address database is
+    generally far more complete/accurate for exact addresses than OSM/
+    Nominatim's community-maintained one, especially for India-specific
+    concepts like builder-assigned "Sector 63A"-style micro-addressing that
+    often isn't mapped as a real OSM administrative boundary at all. Uses its
+    own dedicated credential, settings.google_maps_api_key (a separate
+    Google Cloud project/key from the one used for Gemini grounding — see
+    docs/google-maps-api-setup.md for how to create it) — fails open
+    (returns None) until a key is set and the Geocoding API + billing are
+    enabled on that key's project, exactly like every other optional
+    provider in this module.
+
+    Returns (lat, lon, formatted_address) so the caller can still apply the
+    same _geocode_result_plausible check Nominatim results get — Google's
+    own geocoder is much better, but not perfect, and applying the identical
+    validation to both providers is more defensible than trusting one
+    blindly and not the other.
     """
+    if not settings.google_maps_api_key:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                _GOOGLE_GEOCODE_URL,
+                params={"address": query, "key": settings.google_maps_api_key},
+            )
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    if data.get("status") != "OK":
+        return None
+    results = data.get("results") or []
+    if not results:
+        return None
+    top = results[0]
+    try:
+        loc = top["geometry"]["location"]
+        return float(loc["lat"]), float(loc["lng"]), top.get("formatted_address", "")
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+async def geocode_address(query: str) -> tuple[float, float] | None:
+    """Resolve an address/society/locality string to (lat, lon). Tries
+    Google Geocoding first (if configured, accuracy fix), then Nominatim.
+    Both providers' results are validated via _geocode_result_plausible
+    before being trusted — a result that doesn't actually contain the
+    query's own distinguishing (digit-containing) tokens is rejected rather
+    than silently accepted, which is what let a wrong sector-level match
+    through before this fix. Returns None on no match, an implausible
+    match, or any error — fail-open, never raises. Nominatim calls are rate
+    limited to its 1 req/sec usage policy; Google calls are not (no such
+    policy for a paid, keyed API).
+    """
+    google_result = await _google_geocode(query)
+    if google_result:
+        g_lat, g_lon, g_address = google_result
+        if _geocode_result_plausible(query, g_address):
+            return g_lat, g_lon
+
     global _last_nominatim_call
     async with _nominatim_lock:
         elapsed = time.monotonic() - _last_nominatim_call
@@ -203,7 +485,12 @@ async def geocode_address(query: str) -> tuple[float, float] | None:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.get(
                     _NOMINATIM_URL,
-                    params={"q": query, "format": "json", "limit": 1},
+                    # limit=5, not 1 — Nominatim can return several
+                    # candidates tied at the same "importance" score with no
+                    # further ranking signal; checking more than just the
+                    # very top one gives a real chance of finding an actually
+                    # plausible match instead of an arbitrary tied one.
+                    params={"q": query, "format": "json", "limit": 5},
                     headers={"User-Agent": _USER_AGENT},
                 )
             _last_nominatim_call = time.monotonic()
@@ -218,10 +505,15 @@ async def geocode_address(query: str) -> tuple[float, float] | None:
         return None
     if not results:
         return None
-    try:
-        return float(results[0]["lat"]), float(results[0]["lon"])
-    except (KeyError, ValueError, TypeError):
-        return None
+    for candidate in results:
+        display_name = candidate.get("display_name", "")
+        if not _geocode_result_plausible(query, display_name):
+            continue
+        try:
+            return float(candidate["lat"]), float(candidate["lon"])
+        except (KeyError, ValueError, TypeError):
+            continue
+    return None
 
 
 async def geocode_with_fallback(
@@ -321,9 +613,13 @@ async def _get_mappls_token() -> str | None:
 
 async def _mappls_nearby_search(criterion_code: str, lat: float, lon: float) -> dict | None:
     """Search Mappls' Nearby API for this criterion's mapped keyword.
-    Returns {"distance_km", "name"} for the closest match, or None on
-    no-match/error/not-configured — same fail-open contract as the Overpass
-    path, so a caller never needs to know which source actually answered.
+    Returns {"distance_km", "name", "source_url", "source_title"} for the
+    closest NON-EXCLUDED match, or None on no-match/error/not-configured/
+    every-candidate-excluded — same fail-open contract as every other
+    provider, so a caller never needs to know which source actually
+    answered. Last resort in the provider order (see module docstring) —
+    demoted after two proven-live bugs where its own reported distance was
+    simply wrong.
 
     VERIFIED live 2026-08-01 against a real Mappls account (design doc
     §41.6), across 3 categories (Hospital/Railway Station/IT Park): the
@@ -335,6 +631,11 @@ async def _mappls_nearby_search(criterion_code: str, lat: float, lon: float) -> 
     "distance": 299 makes sense as 299m, not 299km). Results were observed
     already sorted ascending by distance/orderIndex in every response, but
     the min() below doesn't rely on that ordering holding forever.
+
+    Without a per-result lat/lon, there's no way to build a real pin link —
+    source_url falls back to a plain Google Maps name search, which is
+    weaker evidence than the Google/Overpass paths but still lets an analyst
+    manually verify what Mappls actually matched.
     """
     keyword = _MAPPLS_KEYWORDS.get(criterion_code)
     if not keyword:
@@ -372,8 +673,86 @@ async def _mappls_nearby_search(criterion_code: str, lat: float, lon: float) -> 
         except (TypeError, ValueError):
             continue
         name = item.get("placeName") or "unnamed"
+        if _poi_name_excluded(criterion_code, name):
+            continue
         if best is None or distance_km < best["distance_km"]:
-            best = {"distance_km": distance_km, "name": name}
+            best = {
+                "distance_km": distance_km,
+                "name": name,
+                "source_url": f"https://www.google.com/maps/search/{quote(name)}",
+                "source_title": f"{name} (Mappls)",
+            }
+    return best
+
+
+async def _google_places_search(criterion_code: str, lat: float, lon: float) -> dict | None:
+    """Google Places API (New) Nearby Search — tried FIRST when configured
+    (proximity-accuracy fix, see module docstring), since it's generally the
+    most accurate/best-maintained POI dataset available and returns each
+    result's own lat/lon, so distance here is ALWAYS independently computed
+    via haversine_km, never blindly trusted from the provider (unlike
+    Mappls, which has no lat/lon to check against). Uses its own dedicated
+    credential, settings.google_maps_api_key (see docs/google-maps-api-setup.md) —
+    fails open (returns None) until a key is set and Places API + billing
+    are enabled on that key's Google Cloud project, exactly like every other
+    optional provider in this module.
+    """
+    place_type = _GOOGLE_PLACE_TYPES.get(criterion_code)
+    if not place_type or not settings.google_maps_api_key:
+        return None
+    radius_m = _GOOGLE_SEARCH_RADIUS_M.get(criterion_code, _GOOGLE_DEFAULT_RADIUS_M)
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                _GOOGLE_PLACES_SEARCH_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": settings.google_maps_api_key,
+                    "X-Goog-FieldMask": "places.displayName,places.location,places.types",
+                },
+                json={
+                    "includedTypes": [place_type],
+                    "maxResultCount": 10,
+                    "locationRestriction": {
+                        "circle": {
+                            "center": {"latitude": lat, "longitude": lon},
+                            "radius": radius_m,
+                        }
+                    },
+                },
+            )
+    except Exception:
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        places = resp.json().get("places", [])
+    except Exception:
+        return None
+    if not isinstance(places, list) or not places:
+        return None
+
+    best: dict | None = None
+    for place in places:
+        if not isinstance(place, dict):
+            continue
+        loc = place.get("location") or {}
+        p_lat, p_lon = loc.get("latitude"), loc.get("longitude")
+        if p_lat is None or p_lon is None:
+            continue
+        name = (place.get("displayName") or {}).get("text") or "unnamed"
+        if _poi_name_excluded(criterion_code, name):
+            continue
+        d = haversine_km(lat, lon, p_lat, p_lon)
+        if best is None or d < best["distance_km"]:
+            best = {
+                "distance_km": round(d, 2),
+                "name": name,
+                "lat": p_lat,
+                "lon": p_lon,
+                "source_url": maps_pin_link(p_lat, p_lon),
+                "source_title": f"{name} (Google Places)",
+            }
     return best
 
 
@@ -405,61 +784,98 @@ async def _post_overpass(query: str) -> httpx.Response | None:
     return None
 
 
-async def find_nearest_poi(criterion_code: str, lat: float, lon: float) -> dict | None:
-    """Find the nearest POI matching this criterion, trying Mappls first
-    (when configured, design doc §41) then falling back to OSM Overpass.
-
-    Returns {"distance_km": float, "name": str} or None if nothing was found
-    within the capped search radii, or on any error — fail-open.
-    """
-    mappls_result = await _mappls_nearby_search(criterion_code, lat, lon)
-    if mappls_result:
-        return mappls_result
-
-    filters = _POI_TAG_FILTERS.get(criterion_code)
-    if not filters:
+async def _overpass_nearest_poi(criterion_code: str, lat: float, lon: float) -> dict | None:
+    """Tag-filtered Overpass search — tries each filter tier in order
+    (_tag_filter_tiers), and within each tier each configured radius,
+    stopping at the first tier+radius combination that yields a real,
+    non-excluded match. Always returns real lat/lon from OSM's own data, so
+    distance is independently computed here via haversine_km."""
+    tiers = _tag_filter_tiers(criterion_code)
+    if not tiers:
         return None
     radii = _SEARCH_RADII_M.get(criterion_code, _DEFAULT_RADII_M)
 
-    for radius_m in radii:
-        clauses = "".join(f"{f}(around:{radius_m},{lat},{lon});" for f in filters)
-        query = f"[out:json][timeout:8];({clauses});out center 10;"
-        resp = await _post_overpass(query)
-        if resp is None:
-            continue
-        try:
-            elements = resp.json().get("elements", [])
-        except Exception:
-            continue
-        if not elements:
-            continue
-
-        best: dict | None = None
-        for el in elements:
-            poi_lat = el.get("lat") or (el.get("center") or {}).get("lat")
-            poi_lon = el.get("lon") or (el.get("center") or {}).get("lon")
-            if poi_lat is None or poi_lon is None:
+    for filters in tiers:
+        for radius_m in radii:
+            clauses = "".join(f"{f}(around:{radius_m},{lat},{lon});" for f in filters)
+            query = f"[out:json][timeout:8];({clauses});out center 10;"
+            resp = await _post_overpass(query)
+            if resp is None:
                 continue
-            d = haversine_km(lat, lon, poi_lat, poi_lon)
-            if best is None or d < best["distance_km"]:
-                best = {
-                    "distance_km": round(d, 2),
-                    "name": el.get("tags", {}).get("name", "unnamed"),
-                }
-        if best:
-            return best
-        await asyncio.sleep(0.5)  # be a reasonable citizen before widening the radius
+            try:
+                elements = resp.json().get("elements", [])
+            except Exception:
+                continue
+            if not elements:
+                continue
+
+            best: dict | None = None
+            for el in elements:
+                poi_lat = el.get("lat") or (el.get("center") or {}).get("lat")
+                poi_lon = el.get("lon") or (el.get("center") or {}).get("lon")
+                if poi_lat is None or poi_lon is None:
+                    continue
+                name = el.get("tags", {}).get("name", "unnamed")
+                if _poi_name_excluded(criterion_code, name):
+                    continue
+                d = haversine_km(lat, lon, poi_lat, poi_lon)
+                if best is None or d < best["distance_km"]:
+                    best = {
+                        "distance_km": round(d, 2),
+                        "name": name,
+                        "lat": poi_lat,
+                        "lon": poi_lon,
+                        "source_url": maps_pin_link(poi_lat, poi_lon),
+                        "source_title": f"{name} (OpenStreetMap)",
+                    }
+            if best:
+                return best
+            await asyncio.sleep(0.5)  # be a reasonable citizen before widening the radius/tier
 
     return None
+
+
+async def find_nearest_poi(criterion_code: str, lat: float, lon: float) -> dict | None:
+    """Find the nearest POI matching this criterion. Provider order (see
+    module docstring for the proximity-accuracy fix that established this):
+    Google Places (if configured) -> Overpass -> Mappls (if configured,
+    last resort). Google and Overpass both return real per-result lat/lon,
+    so their distances are always independently computed via haversine_km;
+    Mappls has no lat/lon at all and is kept only as a coverage fallback,
+    not trusted as the primary source of truth.
+
+    Returns {"distance_km": float, "name": str, "source_url": str,
+    "source_title": str} or None if nothing was found within the capped
+    search radii (or every candidate was name-excluded), or on any error —
+    fail-open.
+    """
+    google_result = await _google_places_search(criterion_code, lat, lon)
+    if google_result:
+        return google_result
+
+    overpass_result = await _overpass_nearest_poi(criterion_code, lat, lon)
+    if overpass_result:
+        return overpass_result
+
+    return await _mappls_nearby_search(criterion_code, lat, lon)
 
 
 async def score_location_criteria(lat: float, lon: float) -> dict[str, dict]:
     """Compute deterministic scores for all distance-based LOCATION criteria.
 
-    Returns {criterion_code: {"score", "distance_km", "raw_value"}} — only
-    for criteria where a POI was actually found; a missing entry means "not
-    found within search radius," left for the LLM scorer fallback to handle,
-    not silently defaulted here.
+    Returns {criterion_code: {"score", "distance_km", "raw_value",
+    "source_url", "source_title"}} — only for criteria where a POI was
+    actually found; a missing entry means "not found within search radius,"
+    left for the LLM scorer fallback to handle, not silently defaulted here.
+
+    Verify-the-geolocation fix: a user reported a distance that looked
+    wrong even though the destination POI and the haversine math were both
+    independently confirmed correct — the ORIGIN side (the property's own
+    geocoded point) was the part nothing let them check. source_url now
+    plots BOTH points (a Google Maps directions link, origin=property,
+    destination=POI) whenever the POI's own coordinates are known
+    (Google/Overpass) — falls back to a destination-only/name-search link
+    when they aren't (Mappls never returns per-result coordinates).
     """
     results: dict[str, dict] = {}
     for criterion_code in _POI_TAG_FILTERS:
@@ -467,10 +883,16 @@ async def score_location_criteria(lat: float, lon: float) -> dict[str, dict]:
         if poi is None:
             continue
         score = distance_to_score(criterion_code, poi["distance_km"])
+        if poi.get("lat") is not None and poi.get("lon") is not None:
+            evidence_url = maps_directions_link(lat, lon, poi["lat"], poi["lon"])
+        else:
+            evidence_url = poi.get("source_url")
         results[criterion_code] = {
             "score": score,
             "distance_km": poi["distance_km"],
             "raw_value": f"{poi['distance_km']} km to {poi['name']}",
+            "source_url": evidence_url,
+            "source_title": poi.get("source_title"),
         }
         await asyncio.sleep(0.5)  # spread Overpass calls out — fair-use courtesy
     return results

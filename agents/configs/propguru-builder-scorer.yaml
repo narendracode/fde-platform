@@ -8,7 +8,7 @@ agent:
     report at a time, independent of the live evaluation pipeline (design doc
     §5.1.1/§5.3 — "builder score" starts from inventory_societies.builder, a
     known real column, making this the cheapest of the reputation scorers).
-  version: "1.0.0"
+  version: "1.1.0"
   companies: [propguru]
 
   model:
@@ -67,6 +67,11 @@ agent:
                  if the builder is unknown or your search found nothing specific
          raw_value = (e.g. "<builder name>, mixed reviews")
          notes = (2-3 sentence reasoning citing what you found, or that none was found)
+         source_url = the EXACT URL of the web_search result your score is
+                       based on (results are formatted as
+                       "[title](url)\ndescription" — copy the url verbatim,
+                       never invent one). Omit when found=False.
+         source_title = that same result's title, verbatim
 
     Always call the save tool — never skip CRIT-032, even when the builder is
     unknown or search results are inconclusive (use found=False, never a guessed 3.0).

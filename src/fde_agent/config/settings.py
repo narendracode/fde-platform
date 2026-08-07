@@ -31,6 +31,18 @@ class Settings(BaseSettings):
     # existing OpenAI-agent search path) when unset.
     google_api_key: str = ""
 
+    # Google Maps Platform key (Geocoding API + Places API "New") — used by
+    # propguru_geo.py for property geocoding and POI/proximity search
+    # (proximity-accuracy fix). Deliberately a SEPARATE credential from
+    # google_api_key above — Maps Platform is a different Google Cloud
+    # product with its own billing/quota, on its own project, so it can be
+    # created, restricted, and rotated independently of whatever project
+    # backs Gemini. See docs/google-maps-api-setup.md for how to create
+    # this key. Optional — fails open (falls through to the free Nominatim/
+    # Overpass/Mappls path) when unset, same graceful-degradation pattern
+    # as every other optional provider in this codebase.
+    google_maps_api_key: str = ""
+
     # Object storage for unit floor plan / society layout plan documents
     # (design doc §54) — MinIO in this POC, real S3 in production (only
     # minio_endpoint_url changes; boto3's S3 API is identical either way).

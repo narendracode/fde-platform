@@ -84,6 +84,7 @@ def _deal_out(
             "pincode": prop.pincode,
             "latitude": prop.latitude,
             "longitude": prop.longitude,
+            "geocode_precision": prop.geocode_precision,
             "builder": prop.builder,
             "source_inventory_id": prop.source_inventory_id,
         }

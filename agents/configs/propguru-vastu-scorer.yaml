@@ -5,7 +5,7 @@ agent:
     Scores CRIT-031 (Vastu Compliance) for a property by querying the vastu-shastra
     knowledge base and applying Vastu Shastra principles to the property's attributes.
     Produces a 1-5 scale score with detailed reasoning.
-  version: "1.0.0"
+  version: "1.1.0"
   companies: [propguru]
 
   model:
@@ -62,6 +62,11 @@ agent:
             score = (your 1.0-5.0 score as a float, e.g. 4.0)
             raw_value = (e.g. "North-East facing, Vastu compliant")
             notes = (2-3 sentence reasoning citing specific Vastu principles)
+            source_title = "Vastu Shastra Knowledge Base" if query_semantic_store
+                            returned real results, or "Standard Vastu Shastra
+                            principles (no knowledge base match)" if you fell back
+                            to the hardcoded direction rules in step 1.c. Leave
+                            source_url blank — this isn't a web result.
     2. If facing is MISSING from [Runtime context] — do not search, do not
        guess a direction, do not ask the user. Immediately call
        propguru_save_evaluation_score with:

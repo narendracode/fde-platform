@@ -18,7 +18,8 @@ from fde_agent.agent.propguru_bre import (
     effect_summary,
     match_rules,
 )
-from fde_agent.agent.propguru_geo import geocode_with_fallback, score_location_criteria
+from fde_agent.agent.propguru_geo import score_location_criteria
+from fde_agent.agent.propguru_society_location import resolve_location
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.db.models import (
     Agent,
@@ -126,6 +127,9 @@ def _score_out(
         "raw_value": s.raw_value,
         "source": s.source,
         "notes": s.notes,
+        "source_url": s.source_url,
+        "source_title": s.source_title,
+        "source_excerpt": s.source_excerpt,
         "created_at": s.created_at.isoformat(),
         "updated_at": s.updated_at.isoformat(),
     }
@@ -206,6 +210,11 @@ class SaveScoreRequest(BaseModel):
     raw_value: str | None = None
     source: str = "agent"
     notes: str | None = None
+    # Evidence for the value — same shape as inventory enrichment's own
+    # source_url/title/excerpt (design doc — "show the source as evidence").
+    source_url: str | None = None
+    source_title: str | None = None
+    source_excerpt: str | None = None
 
 
 class UpdateScoreRequest(BaseModel):
@@ -214,6 +223,9 @@ class UpdateScoreRequest(BaseModel):
     raw_value: str | None = None
     source: str = "analyst"
     notes: str | None = None
+    source_url: str | None = None
+    source_title: str | None = None
+    source_excerpt: str | None = None
 
 
 class UpdateFinalPriceRequest(BaseModel):
@@ -428,14 +440,25 @@ async def pre_evaluate(
     scored: list[dict] = []
 
     async def _save(
-        code: str, score: float | None, raw: str, notes: str, found: bool = True
+        code: str,
+        score: float | None,
+        raw: str,
+        notes: str,
+        found: bool = True,
+        source_url: str | None = None,
+        source_title: str | None = None,
     ) -> None:
         """Deterministic scoring helper — design doc §32. Every criterion
         pre_evaluate is responsible for gets EXACTLY one row: either a real
         score (found=True) or an explicit found=False exclusion, never a
         silently-skipped gap. Fabricated neutral defaults for genuinely
         missing data are gone — see _normalize_score_write for the guardrail
-        against a caller claiming found=True with score=None."""
+        against a caller claiming found=True with score=None.
+
+        source_url/source_title: an evidence link for the caller's raw
+        value, e.g. a maps pin for a geocoded LOCATION criterion — shown as
+        "Source" on the evaluation page. Only meaningful when found=True;
+        never stored otherwise (a not-found row has nothing to point at)."""
         if code in already_scored_codes:
             return
         crit = criteria_by_code.get(code)
@@ -453,6 +476,8 @@ async def pre_evaluate(
                 raw_value=raw,
                 source="agent",
                 notes=notes,
+                source_url=source_url if effective_found else None,
+                source_title=source_title if effective_found else None,
             )
         )
         scored.append({"code": code, "score": effective_score, "found": effective_found})
@@ -570,7 +595,6 @@ async def pre_evaluate(
     # progressively-coarser fallback cascade as intake. Only possible for
     # inventory-sourced properties (source_inventory_id set) — a manually-
     # created property has no locality/society reference row to look up.
-    geocode_precision: str | None = None
     if prop.latitude is None and prop.longitude is None and prop.source_inventory_id:
         ref_for_geo = (
             await session.execute(
@@ -581,7 +605,11 @@ async def pre_evaluate(
         ).scalar_one_or_none()
         if ref_for_geo:
             try:
-                coords, geocode_precision = await geocode_with_fallback(
+                # Verified society-location cache first (production-accuracy
+                # fix), falling through to the automated cascade only when
+                # no analyst has verified this society's location yet.
+                coords, precision = await resolve_location(
+                    session,
                     ref_for_geo.society_name,
                     ref_for_geo.micro_market_name,
                     ref_for_geo.locality_name,
@@ -589,6 +617,7 @@ async def pre_evaluate(
                 )
                 if coords:
                     prop.latitude, prop.longitude = coords
+                    prop.geocode_precision = precision
             except Exception:
                 pass  # fail-open — never let a geocoding retry block pre_evaluate
 
@@ -598,9 +627,16 @@ async def pre_evaluate(
             location_results = await score_location_criteria(prop.latitude, prop.longitude)
         except Exception:
             location_results = {}
+        # Proximity-accuracy fix — read the PERSISTED precision on the
+        # property record, not a local variable only set when THIS call
+        # happened to do the geocoding. A property whose coordinates were
+        # set by a prior /regeocode call or a manual correction still needs
+        # its approximate-precision caveat shown here, on every future
+        # pre_evaluate call, not just the one call that originally geocoded it.
         precision_note = (
-            f" (approximate — geocoded at {geocode_precision} level, not building-exact)"
-            if geocode_precision and geocode_precision != "society"
+            f" (approximate — geocoded at {prop.geocode_precision} level, not building-exact)"
+            if prop.geocode_precision
+            and prop.geocode_precision not in ("society", "manual", "verified")
             else ""
         )
         for code, result in location_results.items():
@@ -609,6 +645,8 @@ async def pre_evaluate(
                 result["score"],
                 result["raw_value"],
                 f"Deterministic (geocoded, Phase 8): {result['raw_value']}{precision_note}",
+                source_url=result.get("source_url"),
+                source_title=result.get("source_title"),
             )
             location_scored_codes.append(code)
         for code in _LOCATION_DISTANCE_CODES:
@@ -846,12 +884,22 @@ async def save_evaluation_score(
         # inventory.py's enrichment save (design doc §30/§32). A no-op.
         return _score_out(existing)
 
+    # A "not found" row shouldn't carry a stale/misleading source pointing
+    # at a search that didn't actually answer the question — same discipline
+    # as inventory.py's enrichment save.
+    effective_source_url = req.source_url if effective_found else None
+    effective_source_title = req.source_title if effective_found else None
+    effective_source_excerpt = req.source_excerpt if effective_found else None
+
     if existing:
         existing.score = effective_score
         existing.found = effective_found
         existing.raw_value = req.raw_value
         existing.source = req.source
         existing.notes = req.notes
+        existing.source_url = effective_source_url
+        existing.source_title = effective_source_title
+        existing.source_excerpt = effective_source_excerpt
         existing.updated_at = datetime.now(UTC)
         await session.commit()
         await session.refresh(existing)
@@ -865,6 +913,9 @@ async def save_evaluation_score(
             raw_value=req.raw_value,
             source=req.source,
             notes=req.notes,
+            source_url=effective_source_url,
+            source_title=effective_source_title,
+            source_excerpt=effective_source_excerpt,
         )
         session.add(score)
         await session.commit()
@@ -921,6 +972,20 @@ async def update_score(
     score.source = req.source
     if req.notes:
         score.notes = req.notes
+    # A new source_url/title/excerpt in the request is used as-is. Otherwise,
+    # an analyst override (source changing to "analyst") clears the OLD
+    # agent-sourced evidence rather than leaving it attached to a value it
+    # no longer describes — e.g. an agent's "Fortis Hospital" citation would
+    # be misleading left in place once an analyst overrides the distance
+    # from a site visit instead.
+    if req.source_url is not None or req.source_title is not None or req.source_excerpt is not None:
+        score.source_url = req.source_url
+        score.source_title = req.source_title
+        score.source_excerpt = req.source_excerpt
+    elif req.source == "analyst":
+        score.source_url = None
+        score.source_title = None
+        score.source_excerpt = None
     score.updated_at = datetime.now(UTC)
     await session.commit()
     await session.refresh(score)
@@ -1306,6 +1371,8 @@ async def get_price_breakdown(
                     "contribution_pct": None,
                     "raw_value": None,
                     "source": None,
+                    "source_url": None,
+                    "source_title": None,
                     "notes": None,
                     "bre_applications": [],
                 }
@@ -1329,6 +1396,8 @@ async def get_price_breakdown(
                 else None,
                 "raw_value": s.raw_value,
                 "source": s.source,
+                "source_url": s.source_url,
+                "source_title": s.source_title,
                 "notes": s.notes,
                 "bre_applications": apps_by_score_scope.get(crit.criterion_code, []),
             }

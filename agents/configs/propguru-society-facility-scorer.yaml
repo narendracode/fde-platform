@@ -15,7 +15,7 @@ agent:
     on-paper facilities and classification a listing would state directly.
     Triggered manually, one report at a time, independent of the live
     evaluation pipeline (design doc §5.1.1/§27).
-  version: "1.0.0"
+  version: "1.1.0"
   companies: [propguru]
 
   model:
@@ -116,6 +116,11 @@ agent:
          raw_value = short summary, e.g. "2 covered parking slots listed" or
                      "not mentioned in available listings"
          notes = 1-2 sentences citing what you found (or that nothing was found)
+         source_url = the EXACT URL of the web_search result the fact came
+                       from (results are formatted as "[title](url)\ndescription"
+                       — copy the url verbatim, never invent one). Omit when
+                       found=False.
+         source_title = that same result's title, verbatim
 
     Always call the save tool for every in-scope criterion — never leave one
     unsaved. Use the exact report_id from [Runtime context]; do not generate

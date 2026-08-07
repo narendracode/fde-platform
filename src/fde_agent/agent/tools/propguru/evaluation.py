@@ -144,6 +144,9 @@ def propguru_save_evaluation_score(
     found: bool = True,
     raw_value: str = "",
     notes: str = "",
+    source_url: str = "",
+    source_title: str = "",
+    source_excerpt: str = "",
 ) -> str:
     """Save one criterion score to the evaluation report — OR record that no
     real supporting data exists for this criterion (found=False).
@@ -161,6 +164,15 @@ def propguru_save_evaluation_score(
     score when you have genuine supporting data (a source column, a search result, an
     analyst-provided value) — never invent one just to have something to save.
 
+    IMPORTANT — whenever your value came from a web_search result, ALWAYS pass source_url
+    (the exact URL of the specific result you used) and source_title (its title, exactly as
+    the search result gave it) so an analyst can see the actual evidence, not just your
+    summary of it. source_excerpt is optional — a short, VERBATIM quote from the result
+    that directly supports the value, when you have one handy. Never fabricate a URL/title —
+    leave them blank if the value wasn't grounded in a specific web result (e.g. a value the
+    analyst already confirmed, or derived from a semantic knowledge base rather than a live
+    search).
+
     Call this once per criterion. Upserts if called twice for the same criterion.
 
     Args:
@@ -172,6 +184,9 @@ def propguru_save_evaluation_score(
             you genuinely could not find/derive any and are recording that as an exclusion.
         raw_value: The raw collected value, e.g. '0.8 km', 'yes', '3' (for audit trail)
         notes: Optional explanation of how this score was determined, or why nothing was found
+        source_url: The exact URL of the web_search result this value came from, if any
+        source_title: That result's title, if any
+        source_excerpt: A short, verbatim supporting quote from that result, if any
     """
     with _client() as c:
         resp = c.post(
@@ -183,6 +198,9 @@ def propguru_save_evaluation_score(
                 "raw_value": raw_value or None,
                 "source": "agent",
                 "notes": notes or None,
+                "source_url": source_url or None,
+                "source_title": source_title or None,
+                "source_excerpt": source_excerpt or None,
             },
         )
         if resp.status_code not in (200, 201):

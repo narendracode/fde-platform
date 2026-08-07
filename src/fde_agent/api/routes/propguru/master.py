@@ -11,13 +11,18 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fde_agent.agent.propguru_society_location import resolve_location, save_verified_location
 from fde_agent.api.dependencies import verify_api_key
+from fde_agent.api.routes.propguru.evaluation import _LOCATION_DISTANCE_CODES
 from fde_agent.db.models import (
     PropguruBreRule,
     PropguruChannelPartner,
     PropguruCityScore,
+    PropguruDeal,
     PropguruEvaluationCriteria,
+    PropguruEvaluationReport,
     PropguruEvaluationScore,
+    PropguruInventoryReference,
     PropguruLocalityScore,
     PropguruMarketComp,
     PropguruProperty,
@@ -327,6 +332,7 @@ def _property_out(p: PropguruProperty) -> dict[str, Any]:
         "facing": p.facing,
         "latitude": p.latitude,
         "longitude": p.longitude,
+        "geocode_precision": p.geocode_precision,
         "builder": p.builder,
         "created_at": p.created_at.isoformat(),
         "updated_at": p.updated_at.isoformat(),
@@ -422,6 +428,15 @@ class UpdateProperty(BaseModel):
     building_age_years: int | None = None
     facing: str | None = None
     builder: str | None = None
+    # Manual geocoding correction (proximity-accuracy fix) — an analyst who
+    # has independently confirmed the real location (e.g. by checking the
+    # society's address on a map directly) can enter it here rather than
+    # waiting on an automated geocoder, which for India-specific
+    # micro-addressing (builder-assigned "Sector 63A"-style designations
+    # that often aren't real OSM/Google administrative boundaries) can
+    # legitimately have no better-than-city-level match available.
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 class CreateCriterion(BaseModel):
@@ -1038,6 +1053,66 @@ async def get_property(
     return _property_out(prop)
 
 
+async def _clear_stale_location_scores(session: AsyncSession, prop: PropguruProperty) -> int:
+    """Shared by update_property (a manual lat/lon correction) and
+    regeocode_property (an automated re-derive) — either way, once a
+    property's coordinates change, every existing agent-sourced
+    LOCATION-criterion score across every evaluation report for its deals
+    was computed against the OLD (possibly wrong) origin and is now stale.
+    Deletes them so the next "Prepare for Evaluation"/"Evaluate" click
+    re-derives them against the corrected point. Never touches a
+    source="analyst" row — an analyst's own manual score override is a
+    deliberate decision, not something a coordinate change should silently
+    discard."""
+    deal_ids = (
+        (await session.execute(select(PropguruDeal.id).where(PropguruDeal.property_id == prop.id)))
+        .scalars()
+        .all()
+    )
+    if not deal_ids:
+        return 0
+    report_ids = (
+        (
+            await session.execute(
+                select(PropguruEvaluationReport.id).where(
+                    PropguruEvaluationReport.deal_id.in_(deal_ids)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not report_ids:
+        return 0
+    location_criterion_ids = (
+        (
+            await session.execute(
+                select(PropguruEvaluationCriteria.id).where(
+                    PropguruEvaluationCriteria.criterion_code.in_(_LOCATION_DISTANCE_CODES)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    stale_scores = (
+        (
+            await session.execute(
+                select(PropguruEvaluationScore).where(
+                    PropguruEvaluationScore.report_id.in_(report_ids),
+                    PropguruEvaluationScore.criterion_id.in_(location_criterion_ids),
+                    PropguruEvaluationScore.source == "agent",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for row in stale_scores:
+        await session.delete(row)
+    return len(stale_scores)
+
+
 @router.patch("/properties/{property_id}")
 async def update_property(
     property_id: str,
@@ -1058,11 +1133,180 @@ async def update_property(
         ).scalar_one_or_none()
     if not prop:
         raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found")
-    for field, value in req.model_dump(exclude_none=True).items():
+    updates = req.model_dump(exclude_none=True)
+    for field, value in updates.items():
         setattr(prop, field, value)
+    cleared_scores = 0
+    propagated_count = 0
+    if "latitude" in updates or "longitude" in updates:
+        # An analyst-entered coordinate is real ground truth, not an
+        # approximation — never shown with the "approximate" caveat
+        # (pre_evaluate's precision_note logic treats "manual" the same as
+        # "society", its own highest-trust level).
+        prop.geocode_precision = "manual"
+        cleared_scores = await _clear_stale_location_scores(session, prop)
+
+        # Production-accuracy fix — a manual correction is real, verified
+        # ground truth for the WHOLE society this unit belongs to, not just
+        # this one property. Save it to the verified-location cache and
+        # immediately propagate it to every OTHER existing property in the
+        # same society (via the shared source_inventory_id -> society_name
+        # link), so a single correction fixes every current deal/property
+        # tied to that society, not just the one being edited — and every
+        # FUTURE property promoted from that society's inventory will pick
+        # it up automatically via resolve_location's cache check.
+        if prop.source_inventory_id:
+            ref = (
+                await session.execute(
+                    select(PropguruInventoryReference).where(
+                        PropguruInventoryReference.inventory_id == prop.source_inventory_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if ref and ref.society_name:
+                await save_verified_location(
+                    session,
+                    ref.society_name,
+                    prop.latitude,
+                    prop.longitude,
+                    micro_market_name=ref.micro_market_name,
+                    locality_name=ref.locality_name,
+                    city_name=ref.city_name,
+                    verified_by="analyst",
+                )
+                sibling_inventory_ids = (
+                    (
+                        await session.execute(
+                            select(PropguruInventoryReference.inventory_id).where(
+                                PropguruInventoryReference.society_name == ref.society_name
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if sibling_inventory_ids:
+                    siblings = (
+                        (
+                            await session.execute(
+                                select(PropguruProperty).where(
+                                    PropguruProperty.source_inventory_id.in_(sibling_inventory_ids),
+                                    PropguruProperty.id != prop.id,
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    for sib in siblings:
+                        sib.latitude = prop.latitude
+                        sib.longitude = prop.longitude
+                        sib.geocode_precision = "verified"
+                        cleared_scores += await _clear_stale_location_scores(session, sib)
+                    propagated_count = len(siblings)
     await session.commit()
     await session.refresh(prop)
-    return _property_out(prop)
+    result = _property_out(prop)
+    if cleared_scores:
+        result["stale_location_scores_cleared"] = cleared_scores
+    if propagated_count:
+        result["propagated_to_other_properties"] = propagated_count
+    return result
+
+
+@router.post("/properties/{property_id}/regeocode")
+async def regeocode_property(
+    property_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Force a fresh geocode for this property, even if it already has
+    coordinates — unlike pre_evaluate's self-healing retry (design doc §39),
+    which only fires when latitude/longitude are still null, this is for
+    CORRECTING a coordinate that turned out to be wrong (proximity-accuracy
+    fix — confirmed live: a property's geocoded point looked wrong on a map
+    even though the destination POI and distance math were independently
+    verified correct). Re-derives via the same geocode_with_fallback cascade
+    used at intake, now with the plausibility-validation fix applied — a
+    property whose only previous geocode was a validation-rejected
+    wrong-sector match will legitimately fall back to a coarser (but
+    honest) precision level, or to no coordinates at all if nothing passes
+    validation, rather than keep silently returning a confidently-wrong
+    sector-level point.
+
+    Once coordinates change, every existing agent-sourced LOCATION-criterion
+    score (found=true or false) across every evaluation report for this
+    property's deals is stale and is cleared here, so the next "Prepare for
+    Evaluation"/"Evaluate" click re-derives them against the corrected
+    origin point. An analyst override (source="analyst") is left untouched.
+    """
+    try:
+        uid = uuid.UUID(property_id)
+        prop = (
+            await session.execute(select(PropguruProperty).where(PropguruProperty.id == uid))
+        ).scalar_one_or_none()
+    except ValueError:
+        prop = (
+            await session.execute(
+                select(PropguruProperty).where(PropguruProperty.property_code == property_id)
+            )
+        ).scalar_one_or_none()
+    if not prop:
+        raise HTTPException(status_code=404, detail=f"Property '{property_id}' not found")
+
+    old_lat, old_lon = prop.latitude, prop.longitude
+
+    # Prefer the linked inventory's own resolved society/micro-market/
+    # locality/city fields when available (the same, richer input set used
+    # at intake, design doc §39) — falls back to the property's own
+    # locality/city columns for a manually-created property with no
+    # source_inventory_id.
+    society_name = micro_market_name = locality_name = None
+    city_name = prop.city
+    if prop.source_inventory_id:
+        ref = (
+            await session.execute(
+                select(PropguruInventoryReference).where(
+                    PropguruInventoryReference.inventory_id == prop.source_inventory_id
+                )
+            )
+        ).scalar_one_or_none()
+        if ref:
+            society_name = ref.society_name
+            micro_market_name = ref.micro_market_name
+            locality_name = ref.locality_name
+            city_name = ref.city_name or prop.city
+    if not locality_name:
+        locality_name = prop.locality
+
+    coords, precision = await resolve_location(
+        session, society_name, micro_market_name, locality_name, city_name
+    )
+
+    cleared_scores = 0
+    if coords:
+        prop.latitude, prop.longitude = coords
+        prop.geocode_precision = precision
+        cleared_scores = await _clear_stale_location_scores(session, prop)
+
+    await session.commit()
+    await session.refresh(prop)
+    return {
+        "property_id": str(prop.id),
+        "old_coordinates": {"latitude": old_lat, "longitude": old_lon},
+        "new_coordinates": {"latitude": prop.latitude, "longitude": prop.longitude},
+        "precision": precision,
+        "changed": coords is not None and (old_lat, old_lon) != coords,
+        "stale_location_scores_cleared": cleared_scores,
+        "message": (
+            f"Re-geocoded at {precision}-level precision — {cleared_scores} stale LOCATION "
+            "score(s) cleared, will be re-derived on the next Prepare/Evaluate."
+            if coords
+            else "No plausible geocode found for this property's address at any precision "
+            "level — coordinates left unchanged. Consider PATCH /properties/{property_id} "
+            "with manually-verified latitude/longitude instead."
+        ),
+    }
 
 
 # ── Market Comp endpoints ──────────────────────────────────────────────────────

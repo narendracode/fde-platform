@@ -20,10 +20,21 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from fde_agent.agent.propguru_geo import (
+    _geocode_result_plausible,
+    _google_geocode,
+    _google_places_search,
     _mappls_nearby_search,
+    _poi_name_excluded,
+    _query_distinguishing_tokens,
+    _tag_filter_tiers,
     distance_to_score,
+    find_nearest_poi,
+    geocode_address,
     geocode_with_fallback,
     haversine_km,
+    maps_directions_link,
+    maps_pin_link,
+    score_location_criteria,
 )
 
 
@@ -218,10 +229,53 @@ class TestMapplsNearbySearch:
         ):
             result = await _mappls_nearby_search("CRIT-015", 28.6054205, 77.4274445)
         # distance is metres in the real API (confirmed live) — must convert to km.
+        # source_url/source_title added by the proximity-accuracy fix — Mappls
+        # has no per-result lat/lon, so the evidence link is a name search.
         assert result == {
             "distance_km": 0.3,
             "name": "AB Laser Eye Centre A Super Speciality Eye Hospital",
+            "source_url": "https://www.google.com/maps/search/AB%20Laser%20Eye%20Centre%20A%20Super%20Speciality%20Eye%20Hospital",
+            "source_title": "AB Laser Eye Centre A Super Speciality Eye Hospital (Mappls)",
         }
+
+    @pytest.mark.asyncio
+    async def test_excluded_result_is_skipped_in_favor_of_next_candidate(self):
+        # Proximity-accuracy fix — the exact live-confirmed bug: an "Airport"
+        # keyword match returning a military airbase ("Palam AFS") instead of
+        # a real commercial airport. Two candidates here, the closer one is
+        # a military base and must be rejected in favor of the farther,
+        # genuinely commercial one.
+        body = {
+            "suggestedLocations": [
+                {"distance": 5000, "placeName": "Palam Air Force Station"},
+                {"distance": 22000, "placeName": "Indira Gandhi International Airport"},
+            ]
+        }
+        fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, body))
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._get_mappls_token",
+                new=AsyncMock(return_value="fake-token"),
+            ),
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            result = await _mappls_nearby_search("CRIT-013", 28.47, 76.97)
+        assert result["name"] == "Indira Gandhi International Airport"
+        assert result["distance_km"] == 22.0
+
+    @pytest.mark.asyncio
+    async def test_all_candidates_excluded_returns_none(self):
+        body = {"suggestedLocations": [{"distance": 5000, "placeName": "Local Flying Club"}]}
+        fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, body))
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._get_mappls_token",
+                new=AsyncMock(return_value="fake-token"),
+            ),
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            result = await _mappls_nearby_search("CRIT-013", 28.47, 76.97)
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_picks_closest_result_not_first_in_list(self):
@@ -298,4 +352,489 @@ class TestMapplsNearbySearch:
             patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
         ):
             result = await _mappls_nearby_search("CRIT-015", 28.6, 77.4)
+        assert result is None
+
+
+class TestPoiNameExcluded:
+    def test_military_airport_names_excluded(self):
+        for name in (
+            "Palam Air Force Station",
+            "Hindon AFS",
+            "Some Airbase",
+            "Local Flying Club",
+            "City Heliport",
+        ):
+            assert _poi_name_excluded("CRIT-013", name) is True
+
+    def test_real_commercial_airport_not_excluded(self):
+        assert _poi_name_excluded("CRIT-013", "Indira Gandhi International Airport") is False
+        assert _poi_name_excluded("CRIT-013", "Kalaburagi Airport") is False
+
+    def test_hospital_false_positives_excluded(self):
+        for name in ("City Veterinary Clinic", "ABC Pharmacy", "XYZ Diagnostic Centre"):
+            assert _poi_name_excluded("CRIT-015", name) is True
+
+    def test_real_hospital_not_excluded(self):
+        assert _poi_name_excluded("CRIT-015", "Fortis Hospital") is False
+
+    def test_criterion_with_no_patterns_never_excludes(self):
+        assert _poi_name_excluded("CRIT-016", "Anything At All") is False
+
+    def test_empty_name_not_excluded(self):
+        assert _poi_name_excluded("CRIT-013", "") is False
+
+
+class TestTagFilterTiers:
+    def test_airport_has_two_tiers_iata_first(self):
+        tiers = _tag_filter_tiers("CRIT-013")
+        assert len(tiers) == 2
+        assert "iata" in tiers[0][0]
+        assert "iata" not in tiers[1][0]
+
+    def test_criterion_without_tiers_falls_back_to_single_tier(self):
+        tiers = _tag_filter_tiers("CRIT-015")
+        assert len(tiers) == 1
+        assert tiers[0] == ['node["amenity"="hospital"]', 'way["amenity"="hospital"]']
+
+    def test_unknown_criterion_returns_empty(self):
+        assert _tag_filter_tiers("CRIT-999") == []
+
+
+class _FakeGooglePlacesResponse:
+    def __init__(self, status_code: int, body: dict):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class _FakeGooglePlacesClient:
+    def __init__(self, response):
+        self._response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def post(self, *args, **kwargs):
+        return self._response
+
+
+class TestGooglePlacesSearch:
+    @pytest.mark.asyncio
+    async def test_not_configured_returns_none_without_network_call(self):
+        with patch("fde_agent.agent.propguru_geo.settings") as mock_settings:
+            mock_settings.google_maps_api_key = ""
+            result = await _google_places_search("CRIT-013", 28.47, 76.97)
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_unmapped_criterion_returns_none_without_network_call(self):
+        with patch("fde_agent.agent.propguru_geo.settings") as mock_settings:
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_places_search("CRIT-012", 28.47, 76.97)
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_picks_closest_non_excluded_place(self):
+        body = {
+            "places": [
+                {
+                    "displayName": {"text": "Palam Air Force Station"},
+                    "location": {"latitude": 28.50, "longitude": 76.99},
+                    "types": ["airport"],
+                },
+                {
+                    "displayName": {"text": "Indira Gandhi International Airport"},
+                    "location": {"latitude": 28.5665, "longitude": 77.1031},
+                    "types": ["airport", "international_airport"],
+                },
+            ]
+        }
+        fake_client = _FakeGooglePlacesClient(_FakeGooglePlacesResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_places_search("CRIT-013", 28.4754872, 76.9711747)
+        assert result is not None
+        assert result["name"] == "Indira Gandhi International Airport"
+        assert "google.com/maps" in result["source_url"]
+        assert "Google Places" in result["source_title"]
+
+    @pytest.mark.asyncio
+    async def test_non_200_response_returns_none(self):
+        fake_client = _FakeGooglePlacesClient(_FakeGooglePlacesResponse(403, {"error": "blocked"}))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_places_search("CRIT-013", 28.47, 76.97)
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_empty_places_list_returns_none(self):
+        fake_client = _FakeGooglePlacesClient(_FakeGooglePlacesResponse(200, {"places": []}))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_places_search("CRIT-013", 28.47, 76.97)
+        assert result is None
+
+
+class TestFindNearestPoiProviderOrder:
+    """Proximity-accuracy fix — Google is tried first, then Overpass, then
+    Mappls last (reversed from the old Mappls-first order). Each stage
+    mocked independently to verify the ordering/short-circuit logic itself,
+    not any one provider's real behavior (covered by their own test classes
+    above)."""
+
+    @pytest.mark.asyncio
+    async def test_google_result_short_circuits_overpass_and_mappls(self):
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_places_search",
+                new=AsyncMock(return_value={"distance_km": 1.0, "name": "Google Match"}),
+            ),
+            patch(
+                "fde_agent.agent.propguru_geo._overpass_nearest_poi", new=AsyncMock()
+            ) as mock_overpass,
+            patch(
+                "fde_agent.agent.propguru_geo._mappls_nearby_search", new=AsyncMock()
+            ) as mock_mappls,
+        ):
+            result = await find_nearest_poi("CRIT-013", 28.47, 76.97)
+        assert result["name"] == "Google Match"
+        mock_overpass.assert_not_called()
+        mock_mappls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_overpass_tried_before_mappls_when_google_empty(self):
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_places_search",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "fde_agent.agent.propguru_geo._overpass_nearest_poi",
+                new=AsyncMock(return_value={"distance_km": 2.0, "name": "Overpass Match"}),
+            ),
+            patch(
+                "fde_agent.agent.propguru_geo._mappls_nearby_search", new=AsyncMock()
+            ) as mock_mappls,
+        ):
+            result = await find_nearest_poi("CRIT-013", 28.47, 76.97)
+        assert result["name"] == "Overpass Match"
+        mock_mappls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_mappls_used_only_when_google_and_overpass_both_empty(self):
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_places_search",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "fde_agent.agent.propguru_geo._overpass_nearest_poi",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "fde_agent.agent.propguru_geo._mappls_nearby_search",
+                new=AsyncMock(return_value={"distance_km": 3.0, "name": "Mappls Match"}),
+            ),
+        ):
+            result = await find_nearest_poi("CRIT-013", 28.47, 76.97)
+        assert result["name"] == "Mappls Match"
+
+
+class TestMapsLinks:
+    """Verify-the-geolocation fix — a user reported a distance that looked
+    wrong even though the destination and the distance math were both
+    independently confirmed correct; nothing let them check whether the
+    ORIGIN (the property's own geocoded point) was actually right."""
+
+    def test_pin_link_contains_coordinates(self):
+        link = maps_pin_link(28.4754872, 76.9711747)
+        assert link.startswith("https://www.google.com/maps/search/")
+        assert "28.4754872,76.9711747" in link
+
+    def test_directions_link_contains_both_points(self):
+        link = maps_directions_link(28.4754872, 76.9711747, 28.5554066, 77.0971222)
+        assert link.startswith("https://www.google.com/maps/dir/")
+        assert "origin=28.4754872,76.9711747" in link
+        assert "destination=28.5554066,77.0971222" in link
+
+
+class TestScoreLocationCriteriaEvidenceLinks:
+    """score_location_criteria itself has both the property's origin
+    (its own lat/lon params) and, when Google/Overpass answered, the POI's
+    real destination coordinates — verifies it correctly builds a combined
+    directions link in that case, and falls back to whatever find_nearest_poi
+    already returned when the destination has no real coordinates (Mappls)."""
+
+    @pytest.mark.asyncio
+    async def test_directions_link_used_when_destination_coords_known(self):
+        with patch(
+            "fde_agent.agent.propguru_geo.find_nearest_poi",
+            new=AsyncMock(
+                return_value={
+                    "distance_km": 15.18,
+                    "name": "Indira Gandhi International Airport",
+                    "lat": 28.5554066,
+                    "lon": 77.0971222,
+                    "source_url": "https://www.google.com/maps/search/?api=1&query=28.5554066,77.0971222",
+                    "source_title": "Indira Gandhi International Airport (OpenStreetMap)",
+                }
+            ),
+        ):
+            results = await score_location_criteria(28.4754872, 76.9711747)
+        # Every _POI_TAG_FILTERS criterion gets the same mocked result here —
+        # just check one representative entry's evidence link shape.
+        entry = results["CRIT-013"]
+        assert entry["source_url"].startswith("https://www.google.com/maps/dir/")
+        assert "origin=28.4754872,76.9711747" in entry["source_url"]
+        assert "destination=28.5554066,77.0971222" in entry["source_url"]
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_poi_link_when_destination_coords_unknown(self):
+        # Mappls-sourced result — no lat/lon at all, only a name-search link.
+        with patch(
+            "fde_agent.agent.propguru_geo.find_nearest_poi",
+            new=AsyncMock(
+                return_value={
+                    "distance_km": 0.3,
+                    "name": "Some Clinic",
+                    "source_url": "https://www.google.com/maps/search/Some%20Clinic",
+                    "source_title": "Some Clinic (Mappls)",
+                }
+            ),
+        ):
+            results = await score_location_criteria(28.4754872, 76.9711747)
+        entry = results["CRIT-013"]
+        assert entry["source_url"] == "https://www.google.com/maps/search/Some%20Clinic"
+
+
+class TestQueryDistinguishingTokens:
+    def test_extracts_digit_containing_tokens_only(self):
+        tokens = _query_distinguishing_tokens("Sector 63A, Gurugram, India")
+        assert tokens == {"63a"}
+
+    def test_pincode_is_a_distinguishing_token(self):
+        tokens = _query_distinguishing_tokens("122102, Gurugram, India")
+        assert tokens == {"122102"}
+
+    def test_no_digits_returns_empty_set(self):
+        assert _query_distinguishing_tokens("Gurugram, India") == set()
+
+    def test_multiple_distinguishing_tokens(self):
+        tokens = _query_distinguishing_tokens("Sector 63A, 122102, India")
+        assert tokens == {"63a", "122102"}
+
+
+class TestGeocodeResultPlausible:
+    """The real, live-confirmed bug this guards against: Nominatim returned
+    'Sector 24, Gurgaon, Gurugram, Haryana, 122010, India' as the top
+    (arbitrarily tied) result for a query naming 'Sector 63A' — a real,
+    different sector, not a fuzzy near-match."""
+
+    def test_wrong_sector_number_rejected(self):
+        assert (
+            _geocode_result_plausible(
+                "Sector 63A, Gurugram, India",
+                "Sector 24, Gurgaon, Gurugram, Haryana, 122010, India",
+            )
+            is False
+        )
+
+    def test_matching_sector_number_accepted(self):
+        assert (
+            _geocode_result_plausible(
+                "Sector 63A, Gurugram, India",
+                "Sector 63A, Gurgaon, Gurugram, Haryana, India",
+            )
+            is True
+        )
+
+    def test_query_with_no_distinguishing_tokens_always_passes(self):
+        assert _geocode_result_plausible("Gurugram, India", "Anything At All, India") is True
+
+    def test_case_insensitive_match(self):
+        assert (
+            _geocode_result_plausible("Sector 63a, Gurugram", "SECTOR 63A, GURGAON, INDIA") is True
+        )
+
+    def test_pincode_mismatch_rejected(self):
+        assert (
+            _geocode_result_plausible("122102, Gurugram, India", "122010, Sohna, Gurugram, India")
+            is False
+        )
+
+
+class _FakeGoogleGeocodeResponse:
+    def __init__(self, status_code: int, body: dict):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class _FakeGoogleGeocodeClient:
+    def __init__(self, response):
+        self._response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def get(self, *args, **kwargs):
+        return self._response
+
+
+class TestGoogleGeocode:
+    @pytest.mark.asyncio
+    async def test_not_configured_returns_none_without_network_call(self):
+        with patch("fde_agent.agent.propguru_geo.settings") as mock_settings:
+            mock_settings.google_maps_api_key = ""
+            result = await _google_geocode("Sector 63A, Gurugram, India")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_successful_response_parsed(self):
+        body = {
+            "status": "OK",
+            "results": [
+                {
+                    "formatted_address": "Sector 63A, Gurugram, Haryana, India",
+                    "geometry": {"location": {"lat": 28.41, "lng": 77.06}},
+                }
+            ],
+        }
+        fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_geocode("Sector 63A, Gurugram, India")
+        assert result == (28.41, 77.06, "Sector 63A, Gurugram, Haryana, India")
+
+    @pytest.mark.asyncio
+    async def test_zero_results_status_returns_none(self):
+        body = {"status": "ZERO_RESULTS", "results": []}
+        fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_geocode("nonsense query")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_request_denied_status_returns_none(self):
+        # The real, live-confirmed state of the currently configured key —
+        # a valid key, reaches Google, but not authorized for this API.
+        body = {"status": "REQUEST_DENIED", "results": []}
+        fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_geocode("Sector 63A, Gurugram, India")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_non_200_response_returns_none(self):
+        fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(403, {}))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_geocode("Sector 63A, Gurugram, India")
+        assert result is None
+
+
+class TestGeocodeAddressProviderOrderAndValidation:
+    """geocode_address tries Google first (if configured), then Nominatim —
+    both validated via _geocode_result_plausible before being trusted."""
+
+    @pytest.mark.asyncio
+    async def test_plausible_google_result_short_circuits_nominatim(self):
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_geocode",
+                new=AsyncMock(return_value=(28.41, 77.06, "Sector 63A, Gurgaon, India")),
+            ),
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient") as mock_client_cls,
+        ):
+            result = await geocode_address("Sector 63A, Gurugram, India")
+        assert result == (28.41, 77.06)
+        mock_client_cls.assert_not_called()  # never fell through to Nominatim
+
+    @pytest.mark.asyncio
+    async def test_implausible_google_result_falls_through_to_nominatim(self):
+        nominatim_body = [
+            {"display_name": "Sector 63A, Gurgaon, Gurugram, Haryana, India", "lat": "28.41", "lon": "77.06"}
+        ]
+        fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, nominatim_body))
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_geocode",
+                # Google's own top result names a DIFFERENT sector — must be rejected.
+                new=AsyncMock(return_value=(28.49, 77.10, "Sector 24, Gurgaon, India")),
+            ),
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            result = await geocode_address("Sector 63A, Gurugram, India")
+        assert result == (28.41, 77.06)
+
+    @pytest.mark.asyncio
+    async def test_nominatim_skips_implausible_candidates_for_a_later_plausible_one(self):
+        # The exact live-confirmed shape: several tied, wrong-sector results
+        # before (or without) a genuinely matching one — must not just take
+        # index [0] blindly.
+        nominatim_body = [
+            {"display_name": "Sector 37, Gurgaon, Gurugram, Haryana, India", "lat": "1.0", "lon": "1.0"},
+            {"display_name": "Sector 24, Gurgaon, Gurugram, Haryana, India", "lat": "2.0", "lon": "2.0"},
+            {"display_name": "Sector 63A, Gurgaon, Gurugram, Haryana, India", "lat": "28.41", "lon": "77.06"},
+        ]
+        fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, nominatim_body))
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_geocode", new=AsyncMock(return_value=None)
+            ),
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            result = await geocode_address("Sector 63A, Gurugram, India")
+        assert result == (28.41, 77.06)
+
+    @pytest.mark.asyncio
+    async def test_no_plausible_candidate_anywhere_returns_none(self):
+        # The exact live-confirmed failure case: NONE of Nominatim's returned
+        # sectors actually match "63A" — correctly returns None (excluded,
+        # honest) rather than accepting a wrong sector as if it were right.
+        nominatim_body = [
+            {"display_name": "Sector 37, Gurgaon, Gurugram, Haryana, India", "lat": "1.0", "lon": "1.0"},
+            {"display_name": "Sector 24, Gurgaon, Gurugram, Haryana, India", "lat": "2.0", "lon": "2.0"},
+        ]
+        fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, nominatim_body))
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_geocode", new=AsyncMock(return_value=None)
+            ),
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            result = await geocode_address("Sector 63A, Gurugram, India")
         assert result is None

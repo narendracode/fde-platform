@@ -659,6 +659,15 @@ class PropguruProperty(Base):
     facing: Mapped[str | None] = mapped_column(String(20))
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
+    # Which geocode_with_fallback cascade level actually resolved (design
+    # doc §39) — "society" | "micro_market" | "locality" | "city" | "manual"
+    # (an analyst-entered PATCH). Persisted (not just a local variable in
+    # whichever call happened to geocode) so pre_evaluate's LOCATION-score
+    # "approximate" notes stay accurate even on a run that DIDN'T just
+    # geocode the property itself (proximity-accuracy fix) — e.g. right
+    # after a manual /regeocode or a direct lat/lon correction, both of
+    # which set this too.
+    geocode_precision: Mapped[str | None] = mapped_column(String(20))
     # Copied from the source inventory's society at intake (Phase 9) — needed
     # by propguru-builder-scorer, which otherwise has no way to know the
     # builder name (it lived only on propguru_inventory.reference before).
@@ -666,6 +675,42 @@ class PropguruProperty(Base):
     # Soft reference to propguru_inventory.reference.inventory_id (Phase 3, design
     # doc §3.4) — deliberately no FK constraint; see migration 024 for rationale.
     source_inventory_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class PropguruSocietyLocation(Base):
+    """Verified per-society location cache (production-accuracy fix).
+
+    Free automated geocoders (Nominatim; even Google, once enabled) cannot
+    be unconditionally guaranteed to resolve every society to building-
+    exact precision — confirmed live that Nominatim has no entry at all for
+    a real, currently-selling development ("Birla Navya Amoda 2," and even
+    the bare locality "Sector 63A" itself, in Gurugram), and Overpass (the
+    raw-OSM-data query engine, a separate index from Nominatim's search)
+    couldn't corroborate one either. Since every unit within the same
+    society shares the identical coordinate, the actual production answer
+    isn't "keep trying to auto-geocode every single unit better" — it's
+    "verify a society's location ONCE (a human confirms it, e.g. by
+    checking the exact spot on a map), then reuse that verified point for
+    every property in that society, forever." Checked FIRST, before any
+    automated geocoding attempt — the only source ever treated as fully
+    trusted (never shown with pre_evaluate's "approximate" caveat).
+    """
+
+    __tablename__ = "propguru_society_locations"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    society_name: Mapped[str] = mapped_column(String(200), unique=True, nullable=False, index=True)
+    micro_market_name: Mapped[str | None] = mapped_column(String(200))
+    locality_name: Mapped[str | None] = mapped_column(String(200))
+    city_name: Mapped[str | None] = mapped_column(String(100))
+    latitude: Mapped[float] = mapped_column(Float, nullable=False)
+    longitude: Mapped[float] = mapped_column(Float, nullable=False)
+    # Free text — who/what confirmed this, e.g. "analyst: narendracode" or
+    # "site visit" — informational only, no fixed vocabulary enforced.
+    verified_by: Mapped[str | None] = mapped_column(String(100))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -744,6 +789,15 @@ class PropguruEvaluationScore(Base):
     raw_value: Mapped[str | None] = mapped_column(String(200))
     source: Mapped[str] = mapped_column(String(20), default="agent")
     notes: Mapped[str | None] = mapped_column(Text)
+    # Evidence for a derived/searched/scraped value — same shape as
+    # propguru_inventory.enrichment's own source_url/title/excerpt
+    # (migrations 032/033). Web-search-driven derive agents cite the page
+    # they found the answer on; deterministic LOCATION criteria cite a maps
+    # link to the actual POI found. All optional — an analyst-entered score
+    # or a vastu answer (no web source) simply leaves these null.
+    source_url: Mapped[str | None] = mapped_column(String(500))
+    source_title: Mapped[str | None] = mapped_column(String(300))
+    source_excerpt: Mapped[str | None] = mapped_column(Text)
     # False = this criterion was genuinely attempted (an agent/pre_evaluate
     # checked for supporting data) and none existed — a real, persisted
     # exclusion, distinct from no row at all (never attempted). See design
