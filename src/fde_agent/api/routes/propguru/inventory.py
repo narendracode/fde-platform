@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.agent.propguru_society_location import resolve_location
 from fde_agent.api.dependencies import verify_api_key
+from fde_agent.api.routes.propguru.evaluation import pre_evaluate
 from fde_agent.api.routes.propguru.master import get_or_create_cp_anchor
 from fde_agent.db.models import (
     Agent,
@@ -1373,12 +1374,30 @@ async def create_deal_from_inventory(
     await session.refresh(prop)
     await session.refresh(deal)
 
+    # Auto-prepare the deal for evaluation (2026-08-07 UX fix) — this used to
+    # require a separate manual "▶ Prepare for Evaluation" click on the
+    # Evaluation page before deterministic scores/the report even existed.
+    # pre_evaluate is pure deterministic DB work (no LLM/external calls, and
+    # already idempotent per deal — design doc §23), so there's no reason to
+    # make an analyst ask for it explicitly; every inventory-sourced deal is
+    # now immediately viewable/report-ready the moment it's created. Fail-
+    # open, same discipline as every other best-effort step in this
+    # function — a pre-evaluate failure must never block deal creation
+    # itself; the Evaluation page can still self-heal this later.
+    report_id: str | None = None
+    try:
+        pre_result = await pre_evaluate(str(deal.id), session, "internal")
+        report_id = pre_result["report_id"]
+    except Exception:
+        pass
+
     return {
         "already_existed": False,
         "property_id": str(prop.id),
         "deal_id": str(deal.id),
         "deal_code": deal.deal_code,
         "sourcing_cp_id": str(sourcing_cp_id) if sourcing_cp_id else None,
+        "report_id": report_id,
     }
 
 

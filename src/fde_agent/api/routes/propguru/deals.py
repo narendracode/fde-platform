@@ -115,7 +115,34 @@ async def _enrich_deal(d: PropguruDeal, session: AsyncSession) -> dict[str, Any]
                 select(PropguruChannelPartner).where(PropguruChannelPartner.id == d.sourcing_cp_id)
             )
         ).scalar_one_or_none()
-    return _deal_out(d, prop, cp)
+    entry = _deal_out(d, prop, cp)
+
+    # Lightweight report summary (2026-08-07) — so the Deals list can show
+    # whether a deal has been prepared/evaluated without a separate page
+    # visit. Most recent report regardless of status (draft/proposed/
+    # approved/rejected) — the list just wants "is there something to look
+    # at," the full report lives behind the Details link.
+    report = (
+        await session.execute(
+            select(PropguruEvaluationReport)
+            .where(PropguruEvaluationReport.deal_id == d.id)
+            .order_by(desc(PropguruEvaluationReport.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if report:
+        entry["report"] = {
+            "id": str(report.id),
+            "status": report.status,
+            "base_price": report.base_price,
+            "price_floor_x": report.price_floor_x,
+            "price_ceiling_y": report.price_ceiling_y,
+            "listing_price_z": report.listing_price_z,
+            "confidence": report.confidence,
+        }
+    else:
+        entry["report"] = None
+    return entry
 
 
 # ── Pydantic schemas ───────────────────────────────────────────────────────────
@@ -336,6 +363,17 @@ async def trigger_evaluation(
 
     missing_steps: list[str] = []
 
+    # carpet_area_sqft — found live 2026-08-08: a property missing this made
+    # pre_evaluate's base_price silently compute as 0 (market_rate × 0), so
+    # the AI pipeline "completed" but produced a meaningless ₹0 X/Y/Z with a
+    # misleadingly high confidence. Block here, before the (slow, costly) AI
+    # pipeline even runs, rather than let calculate_price fail deep inside it.
+    if prop_for_readiness and not prop_for_readiness.carpet_area_sqft:
+        missing_steps.append(
+            "property carpet_area_sqft (not set — base_price = market_rate × carpet_area_sqft "
+            "would be ₹0; PATCH /properties/{property_id} with a real value first)"
+        )
+
     # Enrichment — only checkable for deals created from a synced inventory
     # (Phase 3); manually-created deals have no inventory to check enrichment
     # against, so `readiness` stays None and this part of the gate is a no-op
@@ -362,9 +400,10 @@ async def trigger_evaluation(
             missing_steps.append(f"enrichment ({readiness['reason']})")
 
     # 6 derive agents — checked against the deal's existing draft report, if
-    # any (pre_evaluate hasn't necessarily run yet at this point — a deal
-    # that never had "Prepare for Evaluation" clicked has no report, which
-    # correctly means every derive agent is still "never attempted").
+    # any (deals created from inventory get a report automatically at
+    # creation time as of 2026-08-07; a deal without one yet — e.g. a
+    # manually-created deal — correctly means every derive agent is still
+    # "never attempted").
     existing_report_for_gate = (
         await session.execute(
             select(PropguruEvaluationReport)
@@ -398,10 +437,10 @@ async def trigger_evaluation(
         raise HTTPException(
             status_code=422,
             detail=(
-                "Cannot run AI evaluation yet — enrichment and every derive agent must be "
-                "attempted at least once first (design doc §32). Missing: "
-                f'{", ".join(missing_steps)}. Use "Prepare for Evaluation" and the '
-                "▶ Score / ▶ Enrich buttons on the Inventory/Evaluation pages first."
+                "Cannot run AI evaluation yet — every derive agent must be attempted at least "
+                "once first (design doc §32), and the property needs a real carpet_area_sqft. "
+                f"Missing: {', '.join(missing_steps)}. Use the ▶ Score / ▶ Enrich buttons on the "
+                "Inventory/Evaluation pages first."
             ),
         )
 

@@ -170,8 +170,8 @@ async function loadDeals() {
   document.getElementById('deals-table').innerHTML = `
     <table>
       <thead><tr>
-        <th>Deal</th><th>Address</th><th>Type</th><th>Size</th>
-        <th>Channel Partner</th><th>Stage</th><th>Acq. Price</th><th>Actions</th>
+        <th>Deal</th><th>Address</th><th>Type</th><th>Property</th>
+        <th>Channel Partner</th><th>Stage</th><th>Report</th><th>Acq. Price</th><th>Actions</th>
       </tr></thead>
       <tbody>${data.map(d => {
         const prop = d.property || {};
@@ -181,6 +181,12 @@ async function loadDeals() {
         const addr = prop.address_line1 || prop.property_code || '—';
         const cityLine = [prop.locality, prop.city, prop.pincode].filter(Boolean).join(', ');
         const size = [prop.bedrooms ? prop.bedrooms + ' BHK' : '', prop.carpet_area_sqft ? prop.carpet_area_sqft + ' sqft' : ''].filter(Boolean).join(' · ');
+        const detail = [
+          prop.floor_number != null ? 'Floor ' + prop.floor_number + (prop.total_floors ? '/' + prop.total_floors : '') : '',
+          prop.facing ? prop.facing : '',
+          prop.building_age_years != null ? prop.building_age_years + 'y old' : '',
+          prop.builder ? prop.builder : '',
+        ].filter(Boolean).join(' · ');
         return `<tr>
           <td><strong>${d.deal_code}</strong></td>
           <td>
@@ -188,27 +194,45 @@ async function loadDeals() {
             <div style="font-size:11px;color:#9ca3af;margin-top:2px">${cityLine}</div>
           </td>
           <td style="text-transform:capitalize;font-size:12px">${(prop.property_type || '').replace('_', ' ')}</td>
-          <td style="font-size:12px;color:#374151">${size || '—'}</td>
+          <td style="font-size:12px;color:#374151">
+            <div>${size || '—'}</div>
+            ${detail ? `<div style="font-size:10px;color:#9ca3af;margin-top:2px">${detail}</div>` : ''}
+          </td>
           <td style="font-size:12px">${cp.name || '—'}</td>
           <td><span class="badge ${STAGE_CLASSES[d.stage] || ''}">${STAGE_LABELS[d.stage] || d.stage}</span></td>
+          <td>${reportSummary(d.report)}</td>
           <td>${priceFmt}</td>
           <td>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:nowrap">
+              <a href="/propguru/evaluation?deal_id=${d.id}" class="btn btn-outline btn-sm">Details</a>
               ${d.stage === 'lead'
                 ? `<button class="btn btn-success btn-sm" onclick="triggerEval('${d.id}','${d.deal_code}',this)">▶ Evaluate</button>`
                 : d.stage === 'evaluation_pending'
                   ? `<span style="font-size:11px;color:#92400e;background:#fef3c7;padding:2px 8px;border-radius:10px;font-weight:600;white-space:nowrap">⏳ Running</span>
-                     <a href="/propguru/evaluation?deal_id=${d.id}" class="btn btn-outline btn-sm">View Report</a>
                      <button class="btn btn-outline btn-sm" style="color:#7c3aed;border-color:#7c3aed" onclick="triggerEval('${d.id}','${d.deal_code}',this)" title="Re-run if evaluation was rejected or stuck">↺ Re-run</button>`
-                  : d.stage === 'evaluation_done'
-                    ? `<a href="/propguru/evaluation?deal_id=${d.id}" class="btn btn-outline btn-sm">View Report</a>`
-                    : '<span style="color:#d1d5db;font-size:12px">—</span>'}
+                  : ''}
             </div>
           </td>
         </tr>`;
       }).join('')}
       </tbody>
     </table>`;
+}
+
+// Compact "is there something to look at" summary for the Report column —
+// full detail (all 34 criteria scores, X/Y/Z, BRE adjustments, reasoning) is
+// on the Details page; this is just enough to tell whether a report exists
+// and roughly where its price landed without an extra click.
+const REPORT_STATUS_LABELS = { draft: 'Prepared', proposed: 'Pending review', approved: 'Approved', rejected: 'Rejected' };
+function reportSummary(report) {
+  if (!report) return '<span style="color:#d1d5db;font-size:12px">Not prepared</span>';
+  const yValue = report.price_ceiling_y ?? report.base_price;
+  const yLabel = report.price_ceiling_y ? '' : (report.base_price ? ' (base)' : '');
+  const yFmt = yValue ? '₹' + (yValue/100000).toFixed(1) + 'L' + yLabel : '—';
+  const statusLabel = REPORT_STATUS_LABELS[report.status] || report.status;
+  const confFmt = report.confidence ? ` · ${report.confidence} conf.` : '';
+  return `<div style="font-size:12px;font-weight:600;color:#1a1a2e">${yFmt}</div>
+          <div style="font-size:10px;color:#9ca3af;margin-top:1px">${statusLabel}${confFmt}</div>`;
 }
 
 async function triggerEval(dealId, dealCode, btn) {

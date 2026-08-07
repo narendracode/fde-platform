@@ -295,8 +295,8 @@
         <div class="lc-box">
           <div class="lc-badge lc-badge-lead">Step 1</div>
           <div class="lc-who">Deal Manager</div>
-          <div class="lc-label">Prepare, then Evaluate</div>
-          <div class="lc-desc">"▶ Prepare for Evaluation" scores deterministic criteria and unlocks Vastu/Reputation scoring below. "▶ Run AI Evaluation" then queues the AI pipeline.</div>
+          <div class="lc-label">Deal created → ready</div>
+          <div class="lc-desc">Deterministic criteria are scored automatically the moment a deal is created, unlocking Vastu/Reputation scoring below. "▶ Run AI Evaluation" then queues the AI pipeline.</div>
         </div>
       </div>
 
@@ -526,6 +526,9 @@ const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
 let _currentDeal = null;
 let _currentReport = null;
 let _pollTimer = null;
+// Deal ids for which autoPrepareEvaluation has already been tried this page
+// load — prevents a repeated pre-evaluate failure from looping forever.
+const _autoPrepareAttempted = new Set();
 
 const STAGE_BADGE = {
   lead:               '<span class="badge badge-lead">Lead</span>',
@@ -699,9 +702,8 @@ async function refreshCurrentDeal() {
 async function _reDeriveLocationScores() {
   // Only meaningful once a report exists (pre-evaluate creates/reuses the
   // deal's draft report and is safe to call repeatedly — idempotent,
-  // design doc §23). Before that point there's nothing to re-derive into
-  // yet; the empty-state's own "Prepare for Evaluation" button is the
-  // right next step instead.
+  // design doc §23). A report now normally already exists by the time this
+  // page is reachable (deal creation prepares it automatically).
   if (!_currentDeal?.id) return;
   try {
     await fetch(`/api/v1/propguru/deals/${_currentDeal.id}/pre-evaluate`, {
@@ -797,14 +799,21 @@ async function selectDeal(dealId, { scroll = false } = {}) {
     const emptyEl = document.getElementById('empty-state');
     emptyEl.style.display = 'block';
     const code = _currentDeal?.deal_code || dealId;
-    if (stage === 'lead') {
-      emptyEl.innerHTML = `No evaluation report yet for <strong>${code}</strong>.
-        <button class="btn btn-primary" style="font-size:12px;padding:6px 14px;margin-left:8px"
-                onclick="prepareEvaluation('${dealId}','${code}',this)">▶ Prepare for Evaluation</button>
-        <div style="margin-top:10px;font-size:11px;color:#9ca3af">
-          Scores deterministic criteria (property / society / location) and creates the report so
-          Vastu &amp; Reputation can be scored below. Run AI Evaluation afterward to compute the price.
-        </div>`;
+    if (stage === 'lead' && !_autoPrepareAttempted.has(dealId)) {
+      // Deals created from inventory are already prepared automatically at
+      // creation time (create_deal_from_inventory calls pre_evaluate itself,
+      // 2026-08-07) — reaching this branch means a report genuinely doesn't
+      // exist yet, which now only happens for a manually-created deal ("+ New
+      // Deal" on /propguru/deals) or a deal created before this fix shipped.
+      // Self-heal transparently instead of asking for a manual click. Guarded
+      // by _autoPrepareAttempted so a pre-evaluate that succeeds but somehow
+      // still leaves no report can't loop forever.
+      emptyEl.innerHTML = `<span class="spinner"></span> Preparing evaluation for <strong>${code}</strong>…`;
+      _autoPrepareAttempted.add(dealId);
+      await autoPrepareEvaluation(dealId, scroll);
+      return;
+    } else if (stage === 'lead') {
+      emptyEl.textContent = `Could not prepare an evaluation report for ${code}. Try re-selecting the deal, or check the deal's property has locality/carpet area set.`;
     } else if (['evaluation_done', 'listed', 'sold'].includes(stage)) {
       emptyEl.innerHTML = `<strong>${code}</strong> is in <em>${stage}</em> stage but has no evaluation report on record — it was likely advanced to this stage manually or via seed data, bypassing the AI pipeline. To generate a report, the deal stage would need to be reset to <em>lead</em> first.`;
     } else {
@@ -814,33 +823,29 @@ async function selectDeal(dealId, { scroll = false } = {}) {
   }
 }
 
-// Standalone "Prepare for Evaluation" step (design doc §11 Phase 10 deviation
-// #1 / this fix): calls pre-evaluate directly, without queuing the AI
-// pipeline. Creates the report + deterministic scores so all 6 derive agents
-// (DERIVE_SCORERS/DERIVE_AGENTS) become available to click before any AI
-// cost is spent. Safe to call more than once — pre-evaluate now reuses the
-// deal's existing draft report and skips already-scored criteria instead of
-// creating a second report.
-async function prepareEvaluation(dealId, dealCode, btn) {
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner"></span>';
+// Self-healing "prepare" fallback (2026-08-07) — replaces the old manual
+// "▶ Prepare for Evaluation" button. The normal path no longer needs this at
+// all: create_deal_from_inventory now calls pre-evaluate itself the moment a
+// deal is created, so a report already exists by the time this page is ever
+// opened. This only fires for the rare remaining case (a manually-created
+// deal, or one created before this fix shipped) — calls pre-evaluate
+// transparently, no click required, then re-renders. Safe to call more than
+// once — pre-evaluate reuses the deal's existing draft report and skips
+// already-scored criteria instead of creating a second report.
+async function autoPrepareEvaluation(dealId, scroll) {
+  const emptyEl = document.getElementById('empty-state');
   try {
     const r = await fetch(`/api/v1/propguru/deals/${dealId}/pre-evaluate`, {
       method: 'POST', headers: H,
     });
     const d = await r.json();
     if (r.ok) {
-      toast(`Prepared — ${d.pre_scored_count} criteria pre-scored. Score Vastu/Reputation below, then Run AI Evaluation.`);
-      await selectDeal(dealId, { scroll: true });
+      await selectDeal(dealId, { scroll });
     } else {
-      toast(d.detail || 'Failed to prepare evaluation', false);
-      btn.disabled = false;
-      btn.innerHTML = '▶ Prepare for Evaluation';
+      emptyEl.textContent = d.detail || 'Could not prepare this deal for evaluation.';
     }
   } catch (e) {
-    toast('Error: ' + e.message, false);
-    btn.disabled = false;
-    btn.innerHTML = '▶ Prepare for Evaluation';
+    emptyEl.textContent = 'Error preparing evaluation: ' + e.message;
   }
 }
 

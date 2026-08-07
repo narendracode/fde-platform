@@ -354,7 +354,13 @@ async def pre_evaluate(
         market_txn_count = None
         fallback_used = True
 
-    base_price = round(market_rate * (prop.carpet_area_sqft or 0), 2)
+    # A missing carpet_area_sqft must NOT silently become base_price=0 — that
+    # produced a report that "completed" with a plausible-looking high
+    # confidence but a meaningless ₹0 X/Y/Z (found live, 2026-08-08, on a
+    # manually-added property whose carpet area was never set). base_price
+    # stays None here; calculate_price refuses to compute a price from it,
+    # and trigger_evaluation's mandatory gate below now blocks earlier still.
+    base_price = round(market_rate * prop.carpet_area_sqft, 2) if prop.carpet_area_sqft else None
 
     # ── Create or reuse the draft report ───────────────────────────────────────
     # This endpoint is now called two ways: standalone (a "Prepare for
@@ -672,7 +678,7 @@ async def pre_evaluate(
         "locality": prop.locality,
         "market_rate_per_sqft": market_rate,
         "base_price": base_price,
-        "base_price_lakhs": round(base_price / 100_000, 2),
+        "base_price_lakhs": round(base_price / 100_000, 2) if base_price else None,
         "price_trend_6m_pct": market_trend,
         "transaction_count_6m": market_txn_count,
         "data_source": market_source,
@@ -1043,6 +1049,21 @@ async def calculate_price(
             detail="No criteria with real supporting data yet — every attempted criterion was "
             "excluded (no data found). Cannot calculate a price from zero real data points.",
         )
+    if not report.base_price or report.base_price <= 0:
+        # Found live 2026-08-08: a property with no carpet_area_sqft made
+        # pre_evaluate's base_price silently 0 (market_rate × 0), and this
+        # function used to just multiply that 0 through to X/Y/Z, producing a
+        # report that "completed" with a plausible high confidence but a
+        # meaningless ₹0 price. base_price is now the single required input
+        # this function refuses to fabricate around — same discipline as the
+        # "no criteria with real data" guard just above.
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot calculate a price — base_price is missing or zero for this report "
+            "(the property likely has no carpet_area_sqft set, so market_rate × area = ₹0). "
+            "Set carpet_area_sqft via PATCH /properties/{property_id}, then re-run "
+            "pre-evaluate before calculating price.",
+        )
 
     # ── BRE (Phase 6, design doc §6) — build the condition-evaluation context
     # from whatever's available: report + the linked inventory (if this deal
@@ -1161,8 +1182,9 @@ async def calculate_price(
     score_factor = weighted_sum / total_weight if total_weight > 0 else 0.0
     price_premium_pct = score_factor * MAX_PREMIUM_PCT
 
-    base_price = report.base_price or 0.0
-    price_ceiling_y = base_price * (1 + price_premium_pct) if base_price > 0 else 0.0
+    # base_price is guaranteed > 0 here — the guard above already 422s otherwise.
+    base_price = report.base_price
+    price_ceiling_y = base_price * (1 + price_premium_pct)
     price_ceiling_y = apply_value_adjustments(price_ceiling_y, bre_matched.get("price_y", []))
     # X (floor) anchored to Y, not base_price directly, so X <= Y holds by
     # construction. Z (listing) is a separate resale estimate, not part of the

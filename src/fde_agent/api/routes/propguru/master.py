@@ -1059,8 +1059,8 @@ async def _clear_stale_location_scores(session: AsyncSession, prop: PropguruProp
     property's coordinates change, every existing agent-sourced
     LOCATION-criterion score across every evaluation report for its deals
     was computed against the OLD (possibly wrong) origin and is now stale.
-    Deletes them so the next "Prepare for Evaluation"/"Evaluate" click
-    re-derives them against the corrected point. Never touches a
+    Deletes them so the next pre-evaluate/"Evaluate" run re-derives them
+    against the corrected point. Never touches a
     source="analyst" row — an analyst's own manual score override is a
     deliberate decision, not something a coordinate change should silently
     discard."""
