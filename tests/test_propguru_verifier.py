@@ -13,12 +13,14 @@ from fde_agent.agent.propguru_verifier import (
     GraderResult,
     HIGH_CONF_MIN_COVERAGE_RATIO,
     HIGH_CONF_MIN_FACTOR,
+    MAX_PRICE_ANCHOR_DEVIATION,
     MAX_PRICE_DEVIATION,
     _check_boolean_validity,
     _check_category_zeros,
     _check_confidence,
     _check_coverage,
     _check_price_sanity,
+    _compute_price_anchor_issue,
     extract_action_id,
     extract_report_id,
     run_propguru_code_grader,
@@ -217,6 +219,47 @@ class TestCheckPriceSanity:
             listing_price_z=1_300_000,
         )
         assert _check_price_sanity(report) is None
+
+
+# ── Price anchor check (independent of base_price) ────────────────────────────
+
+class TestComputePriceAnchorIssue:
+    """The exact bug this check exists for: a locality market comp seeded
+    from one sample property (avg_price_per_sqft = its own asking price ÷ an
+    assumed area) reapplied against a separately-estimated real carpet area
+    produced a Y ~1.9x the seller's real known asking price — invisible to
+    _check_price_sanity since Y is computed FROM base_price."""
+
+    def test_within_range_passes(self):
+        # Real case: Birla Navya Amoda 2 unit 2403 after the fix — Y ≈ ₹4.94Cr
+        # vs. a real ask of ₹4.0Cr (~23% premium, within the ±50% band).
+        assert _compute_price_anchor_issue(49_370_000, 40_000_000) is None
+
+    def test_the_actual_bug_case_flagged(self):
+        # The exact numbers from the live incident: Y=₹9.29Cr computed from a
+        # distorted market comp, real seller ask ₹4.0Cr — 2.3x over.
+        result = _compute_price_anchor_issue(92_927_855, 40_000_000)
+        assert result is not None
+        assert "above" in result
+        assert "asking price" in result
+
+    def test_far_below_asking_flagged(self):
+        result = _compute_price_anchor_issue(15_000_000, 40_000_000)
+        assert result is not None
+        assert "below" in result
+
+    def test_exactly_at_deviation_boundary_passes(self):
+        asking = 40_000_000
+        y = asking * (1 + MAX_PRICE_ANCHOR_DEVIATION)
+        assert _compute_price_anchor_issue(y, asking) is None
+
+    def test_no_asking_price_never_fabricates_an_anchor(self):
+        assert _compute_price_anchor_issue(92_927_855, None) is None
+        assert _compute_price_anchor_issue(92_927_855, 0) is None
+
+    def test_no_y_passes(self):
+        assert _compute_price_anchor_issue(None, 40_000_000) is None
+        assert _compute_price_anchor_issue(0, 40_000_000) is None
 
 
 # ── Confidence calibration check ──────────────────────────────────────────────
@@ -420,19 +463,29 @@ def _mock_fetch(report, scores_resp, criteria):
 
 
 class TestRunCodeGrader:
+    """_check_price_anchor makes its own real HTTP calls (unlike every other
+    check, which works off the data _fetch_data already returned) — mocked
+    to None (no anchor issue) in every test below except the ones that
+    specifically exercise it, so these tests never depend on a real network
+    call or a live server actually running on localhost:8000."""
+
+    @patch("fde_agent.agent.propguru_verifier._check_price_anchor")
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
-    def test_clean_report_passes(self, mock_fetch):
+    def test_clean_report_passes(self, mock_fetch, mock_anchor):
+        mock_anchor.return_value = None
         mock_fetch.return_value = (FAKE_REPORT_GOOD, FAKE_GROUPS_FULL, FAKE_CRITERIA)
         result = run_propguru_code_grader("any-report-id", "http://localhost:8000", "key")
         assert result.passed is True
         assert result.flags == []
 
+    @patch("fde_agent.agent.propguru_verifier._check_price_anchor")
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
-    def test_low_coverage_no_longer_blocking(self, mock_fetch):
+    def test_low_coverage_no_longer_blocking(self, mock_fetch, mock_anchor):
         # design doc §32 — coverage is informational only now; a report with
         # thin coverage but no other issues (and at least one non-zero score
         # per required category) PASSES. This is the direct behavior change
         # from the old test_low_coverage_fails, which asserted the opposite.
+        mock_anchor.return_value = None
         groups = _make_groups(FAKE_CRITERIA)
         groups["society"] = groups["society"][:1]   # only 1 of 5 society scored
         mock_fetch.return_value = (FAKE_REPORT_GOOD, groups, FAKE_CRITERIA)
@@ -440,11 +493,15 @@ class TestRunCodeGrader:
         assert result.passed is True
         assert "COVERAGE" not in result.flags
 
+    @patch("fde_agent.agent.propguru_verifier._check_price_anchor")
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
-    def test_excluded_criteria_dont_trigger_category_zero_if_one_real_score_remains(self, mock_fetch):
+    def test_excluded_criteria_dont_trigger_category_zero_if_one_real_score_remains(
+        self, mock_fetch, mock_anchor
+    ):
         # A category where most criteria are found=False (genuinely excluded)
         # but at least one has real, non-zero data must NOT be flagged
         # CATEGORY_ZEROED — exclusion is not the same as a scoring error.
+        mock_anchor.return_value = None
         groups = _make_groups(
             FAKE_CRITERIA,
             found_override={f"CRIT-{i:03d}": False for i in range(20, 24)},  # 4 of 5 property excluded
@@ -453,11 +510,13 @@ class TestRunCodeGrader:
         result = run_propguru_code_grader("any", "http://localhost:8000", "key")
         assert "CATEGORY_ZEROED" not in result.flags
 
+    @patch("fde_agent.agent.propguru_verifier._check_price_anchor")
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
-    def test_all_criteria_in_category_excluded_still_flags_category_zero(self, mock_fetch):
+    def test_all_criteria_in_category_excluded_still_flags_category_zero(self, mock_fetch, mock_anchor):
         # If EVERY criterion in a required category is found=False, that
         # category genuinely has zero real data — still correctly flagged,
         # exclusion doesn't create a blanket exemption.
+        mock_anchor.return_value = None
         groups = _make_groups(
             FAKE_CRITERIA,
             found_override={f"CRIT-{i:03d}": False for i in range(20, 25)},  # all 5 property excluded
@@ -466,13 +525,27 @@ class TestRunCodeGrader:
         result = run_propguru_code_grader("any", "http://localhost:8000", "key")
         assert "CATEGORY_ZEROED" in result.flags
 
+    @patch("fde_agent.agent.propguru_verifier._check_price_anchor")
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
-    def test_price_anomaly_fails(self, mock_fetch):
+    def test_price_anomaly_fails(self, mock_fetch, mock_anchor):
+        mock_anchor.return_value = None
         report = _make_report(base_price=1_000_000, price_ceiling_y=2_000_000)
         mock_fetch.return_value = (report, FAKE_GROUPS_FULL, FAKE_CRITERIA)
         result = run_propguru_code_grader("any", "http://localhost:8000", "key")
         assert not result.passed
         assert "PRICE_SANITY" in result.flags
+
+    @patch("fde_agent.agent.propguru_verifier._check_price_anchor")
+    @patch("fde_agent.agent.propguru_verifier._fetch_data")
+    def test_price_anchor_mismatch_fails(self, mock_fetch, mock_anchor):
+        # Direct regression test for the wiring, not just the pure function —
+        # the live incident (Birla Navya Amoda 2) had a "sane relative to
+        # base_price" Y that was still wildly wrong vs. reality.
+        mock_anchor.return_value = "price_ceiling_y ₹9.29Cr is 132% above the seller's known asking price"
+        mock_fetch.return_value = (FAKE_REPORT_GOOD, FAKE_GROUPS_FULL, FAKE_CRITERIA)
+        result = run_propguru_code_grader("any", "http://localhost:8000", "key")
+        assert not result.passed
+        assert "PRICE_ANCHOR_MISMATCH" in result.flags
 
     @patch("fde_agent.agent.propguru_verifier._fetch_data")
     def test_confidence_mismatch_fails(self, mock_fetch):

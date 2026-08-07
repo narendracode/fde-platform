@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -32,6 +33,7 @@ from fde_agent.db.models import (
     PropguruEvaluationCriteria,
     PropguruEvaluationReport,
     PropguruEvaluationScore,
+    PropguruInventoryEnrichment,
     PropguruInventoryReference,
     PropguruLocalityScore,
     PropguruMarketComp,
@@ -83,6 +85,61 @@ def normalize_score(score: float, scoring_type: str) -> float:
     if scoring_type == "proximity_km":
         return min(1.0, max(0.0, score / 5.0))
     return min(1.0, max(0.0, score))
+
+
+# Found live 2026-08-08 (Birla Navya Amoda 2, unit 2403) — the price
+# calculation itself was internally consistent (score_factor, BRE, X/Y/Z
+# ordering all correct) but wildly disconnected from reality: base_price came
+# from a locality market comp seeded from a single sample property (that
+# property's OWN asking price ÷ an assumed area placeholder, design doc §11
+# Phase 4), reapplied against a separately-estimated carpet area — producing
+# a Y ~2.3x the seller's real known asking price. propguru_verifier.py's
+# _check_price_anchor now flags this class of problem going forward (see
+# PRICE_ANCHOR_MISMATCH); the two functions below are the DISPLAY-only
+# counterpart, purely for the "ⓘ" price-breakdown modal so an analyst can see
+# the real-world anchors (seller asking price, scraped listing ranges)
+# alongside the computed price, not just trust the formula blindly. Display-
+# only and independent of propguru_verifier's own text-message version —
+# never used to gate or change the actual price (CLAUDE.md hard stop #3 is
+# about the PRICING FORMULA specifically; this never recomputes it).
+_INR_AMOUNT_RE = re.compile(r"₹?\s*([\d,]+(?:\.\d+)?)\s*(cr|crore|l|lac|lakh)\b", re.IGNORECASE)
+_INR_UNIT_MULTIPLIER = {"cr": 1e7, "crore": 1e7, "l": 1e5, "lac": 1e5, "lakh": 1e5}
+
+
+def _parse_inr_range(raw: str | None) -> dict[str, Any] | None:
+    """Pure — best-effort parse of a scraped range string like '₹1.04 Cr -
+    ₹4.83 Cr' into {low, high, raw} (plain rupees). Returns None on anything
+    unparseable — never guesses a number from text it can't confidently read."""
+    if not raw:
+        return None
+    values: list[float] = []
+    for match in _INR_AMOUNT_RE.finditer(raw):
+        try:
+            number = float(match.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        values.append(number * _INR_UNIT_MULTIPLIER[match.group(2).lower()])
+    if not values:
+        return None
+    return {"low": round(min(values), 2), "high": round(max(values), 2), "raw": raw}
+
+
+def _compute_price_anchor_comparison(
+    price_ceiling_y: float | None, asking_price: float | None
+) -> dict[str, Any] | None:
+    """Pure — structured comparison of Y against the seller's real known
+    asking price, for display. Returns None when there's no real anchor to
+    compare against (never fabricates one)."""
+    if not price_ceiling_y or price_ceiling_y <= 0 or not asking_price or asking_price <= 0:
+        return None
+    ratio = price_ceiling_y / asking_price
+    if ratio > 1.5:
+        verdict = "above_asking"
+    elif ratio < 0.5:
+        verdict = "below_asking"
+    else:
+        verdict = "in_range"
+    return {"asking_price": asking_price, "ratio": round(ratio, 3), "verdict": verdict}
 
 
 # ── Serializers ────────────────────────────────────────────────────────────────
@@ -1298,6 +1355,58 @@ async def get_price_breakdown(
     if not report:
         raise HTTPException(status_code=404, detail=f"Report '{report_id}' not found")
 
+    # Real-world price anchors (found live 2026-08-08 — see the module-level
+    # comment above _parse_inr_range for the incident this fixes): the
+    # seller's known asking price plus any already-scraped 99acres/housing.com
+    # listing ranges, shown alongside the computed price so a wildly-wrong
+    # base_price/market-rate input is visible immediately, not just inferred
+    # from a plausible-looking but disconnected number.
+    prop_for_anchors = (
+        await session.execute(
+            select(PropguruProperty)
+            .join(PropguruDeal, PropguruDeal.property_id == PropguruProperty.id)
+            .where(PropguruDeal.id == report.deal_id)
+        )
+    ).scalar_one_or_none()
+    asking_price: float | None = None
+    listing_ranges: dict[str, Any] = {}
+    if prop_for_anchors and prop_for_anchors.source_inventory_id:
+        ref_for_anchors = (
+            await session.execute(
+                select(PropguruInventoryReference).where(
+                    PropguruInventoryReference.inventory_id == prop_for_anchors.source_inventory_id
+                )
+            )
+        ).scalar_one_or_none()
+        if ref_for_anchors:
+            asking_price = ref_for_anchors.initial_customer_asking_price
+        listing_rows = (
+            (
+                await session.execute(
+                    select(PropguruInventoryEnrichment).where(
+                        PropguruInventoryEnrichment.inventory_id
+                        == prop_for_anchors.source_inventory_id,
+                        PropguruInventoryEnrichment.field_name.in_(
+                            ["housing_listing_range", "acre_99_listing_range"]
+                        ),
+                        PropguruInventoryEnrichment.found == True,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in listing_rows:
+            parsed = _parse_inr_range(row.value)
+            if parsed:
+                key = "housing_com" if row.field_name == "housing_listing_range" else "acres_99"
+                listing_ranges[key] = parsed
+    price_anchors = {
+        "asking_price": asking_price,
+        "comparison": _compute_price_anchor_comparison(report.price_ceiling_y, asking_price),
+        "listing_ranges": listing_ranges,
+    }
+
     scores = (
         (
             await session.execute(
@@ -1432,8 +1541,11 @@ async def get_price_breakdown(
 
     return {
         "report_id": report_id,
+        "market_rate_per_sqft": report.market_rate_per_sqft,
+        "carpet_area_sqft": prop_for_anchors.carpet_area_sqft if prop_for_anchors else None,
         "base_price": report.base_price,
         "score_factor": report.score_factor,
+        "price_premium_pct": report.price_premium_pct,
         "price_floor_x": report.price_floor_x,
         "price_ceiling_y": report.price_ceiling_y,
         "listing_price_z": report.listing_price_z,
@@ -1444,6 +1556,7 @@ async def get_price_breakdown(
         "total_criteria": len(all_criteria),
         "criteria": rows,
         "price_bre_applications": apps_by_price_scope,
+        "price_anchors": price_anchors,
     }
 
 

@@ -7,7 +7,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1323,6 +1323,51 @@ async def list_market_comps(
         q = q.where(PropguruMarketComp.locality.ilike(f"%{locality}%"))
     rows = (await session.execute(q)).scalars().all()
     return [_comp_out(c) for c in rows]
+
+
+class UpdateMarketComp(BaseModel):
+    avg_price_per_sqft: float | None = None
+    min_price_per_sqft: float | None = None
+    max_price_per_sqft: float | None = None
+    price_trend_6m_pct: float | None = None
+    transaction_count_6m: int | None = None
+    # matches PropguruMarketComp.data_source's String(100) column — without
+    # this, an over-length value hits a raw DB StringDataRightTruncationError
+    # (a 500), caught live 2026-08-08 while correcting the exact market comp
+    # this whole fix is about.
+    data_source: str | None = Field(None, max_length=100)
+
+
+@router.patch("/market-comps/{comp_id}")
+async def update_market_comp(
+    comp_id: str,
+    req: UpdateMarketComp,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Correct a market comp — most of this table is seed-time-estimated
+    placeholder data (design doc §11 Phase 4: 'estimated from
+    propguru_inventory mirror', not real market data), and for a locality
+    with only one sample property it can be a badly distorted echo of that
+    same property's own asking price (found live 2026-08-08 — see the
+    PRICE_ANCHOR_MISMATCH grader check in propguru_verifier.py). This is the
+    correction endpoint every other master-data table already has (criteria
+    weights, BRE rules, city/locality scores) — market comps were the one
+    table with GET but no write path (design doc §22.2)."""
+    try:
+        cid = uuid.UUID(comp_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid comp_id")
+    comp = (
+        await session.execute(select(PropguruMarketComp).where(PropguruMarketComp.id == cid))
+    ).scalar_one_or_none()
+    if not comp:
+        raise HTTPException(status_code=404, detail=f"Market comp '{comp_id}' not found")
+    for field, value in req.model_dump(exclude_none=True).items():
+        setattr(comp, field, value)
+    await session.commit()
+    await session.refresh(comp)
+    return _comp_out(comp)
 
 
 # Deal list moved to deals.py (Phase 2)

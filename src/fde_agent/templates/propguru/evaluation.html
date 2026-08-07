@@ -90,6 +90,21 @@
   .reasoning-box { background: #f0f9ff; border-left: 3px solid #0ea5e9; border-radius: 6px;
                    padding: 12px 16px; font-size: 13px; color: #0c4a6e; line-height: 1.6;
                    margin-bottom: 16px; white-space: pre-wrap; }
+  .grader-flag-banner { background: #fef2f2; border-left: 3px solid #dc2626; border-radius: 6px;
+                   padding: 10px 16px; font-size: 12.5px; color: #7f1d1d; margin-bottom: 16px; }
+  .grader-flag-item { margin: 2px 0; }
+  .grader-flag-item strong { font-weight: 700; }
+  .bd-formula { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px;
+                padding: 12px 16px; font-size: 12.5px; color: #374151; margin-bottom: 16px;
+                line-height: 1.9; }
+  .bd-formula-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .bd-anchors { border-radius: 8px; padding: 12px 16px; font-size: 12.5px; margin-bottom: 16px; }
+  .bd-anchors-ok { background: #f0fdf4; border: 1px solid #bbf7d0; color: #14532d; }
+  .bd-anchors-warn { background: #fef2f2; border: 1px solid #fecaca; color: #7f1d1d; }
+  .bd-anchors-title { font-weight: 700; margin-bottom: 6px; }
+  .bd-anchor-row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0;
+                   border-bottom: 1px dashed rgba(0,0,0,.08); }
+  .bd-anchor-row:last-child { border-bottom: none; }
   .bre-panel { background: #fffbeb; border-left: 3px solid #d97706; border-radius: 6px;
                padding: 10px 16px; font-size: 12px; color: #78350f; margin-bottom: 16px; }
   .bre-panel-title { font-weight: 700; margin-bottom: 6px; }
@@ -411,6 +426,8 @@
         <button class="info-icon-btn" onclick="openPriceBreakdown()" title="How was X/Y/Z calculated?">ⓘ</button>
       </div>
 
+      <div class="grader-flag-banner" id="grader-flag-banner" style="display:none"></div>
+
       <div class="meta-grid">
         <div class="meta-card">
           <div class="meta-label">Base Price</div>
@@ -554,6 +571,32 @@ const CAT_LABELS = {
   vastu:      'Vastu Compliance',
   reputation: 'Reputation & Market Signals',
 };
+
+// Quality-gate flag codes (propguru_verifier.py) — persisted on
+// report.grader_flags after 2 failed retries + escalation, but never
+// rendered anywhere until now (found live 2026-08-08 alongside the price-
+// anchor bug: this exact deal already had MODEL_GRADER_NO_REASONING sitting
+// on it, invisible). Only the bare code is stored, not the full message —
+// PRICE_ANCHOR_MISMATCH's own numbers live in the ⓘ breakdown instead.
+const GRADER_FLAG_DESCRIPTIONS = {
+  PRICE_ANCHOR_MISMATCH: 'The computed price diverges sharply from the seller\'s known asking price — click ⓘ below for the real asking price / listing-range comparison.',
+  PRICE_SANITY: 'The computed ceiling (Y) is unusually far from base_price, or X/Y/Z are out of order.',
+  BOOLEAN_INVALID: 'One or more boolean criteria have an invalid score (not exactly 0 or 1).',
+  CONFIDENCE_MISMATCH: 'The "high" confidence label isn\'t justified by the current data coverage/score factor.',
+  CATEGORY_ZEROED: 'An entire scoring category has no real data at all — check the category breakdown.',
+  MODEL_GRADER_NO_REASONING: 'The AI\'s reasoning text was too short to grade for quality — review it manually.',
+  MODEL_GRADER_INFRA_ERROR: 'The reasoning-quality grader could not run (infrastructure error) — reasoning was not automatically checked.',
+  MODEL_GRADER_PARSE_ERROR: 'The reasoning-quality grader\'s response could not be parsed — reasoning was not automatically checked.',
+  GRADER_DATA_ERROR: 'The automated quality checks could not fetch report data and were skipped.',
+};
+
+function renderGraderFlagBanner(flags) {
+  const banner = document.getElementById('grader-flag-banner');
+  if (!flags || !flags.length) { banner.style.display = 'none'; return; }
+  banner.style.display = 'block';
+  banner.innerHTML = '<div style="font-weight:700;margin-bottom:4px">⚠ Quality checks flagged this evaluation</div>' +
+    flags.map(f => `<div class="grader-flag-item">• <strong>${f}</strong> — ${GRADER_FLAG_DESCRIPTIONS[f] || 'See the report for details.'}</div>`).join('');
+}
 
 // Categories scored by standalone, manually-triggered leaf agents (design doc
 // §5.1.1/§32) rather than the live evaluation pipeline — one entry per
@@ -947,6 +990,7 @@ async function renderReport(report) {
   if (report.agent_reasoning) { rb.textContent = report.agent_reasoning; rb.style.display = 'block'; }
   else rb.style.display = 'none';
 
+  renderGraderFlagBanner(report.grader_flags);
   loadBreApplications(report.id);
 
   const actionRow = document.getElementById('action-row');
@@ -1067,6 +1111,65 @@ document.getElementById('bd-modal-backdrop').addEventListener('click', function(
   if (e.target === this) closePriceBreakdown();
 });
 
+// Step-by-step formula walkthrough — display only, mirrors the exact formula
+// in calculate_price (evaluation.py) without recomputing it (values shown
+// are the ones already persisted on the report/response).
+function renderFormulaWalkthrough(d) {
+  const inr = v => v != null ? `₹${Number(v).toLocaleString('en-IN', {maximumFractionDigits:0})}` : '—';
+  const lakh = v => v != null ? `₹${(v/100000).toFixed(2)}L` : '—';
+  const rate = d.market_rate_per_sqft, area = d.carpet_area_sqft;
+  const rateLine = (rate != null && area != null)
+    ? `${inr(rate)}/sqft &times; ${area} sqft = <strong>${lakh(d.base_price)}</strong> (Base Price)`
+    : `<strong>${lakh(d.base_price)}</strong> (Base Price — market rate/carpet area not both available)`;
+  const premiumPct = d.price_premium_pct != null ? d.price_premium_pct.toFixed(2) : '—';
+  const scoreFactorPct = d.score_factor != null ? (d.score_factor*100).toFixed(1) : '—';
+  const hasBreOnPrice = d.price_bre_applications && Object.values(d.price_bre_applications).some(a => a.length);
+  return `<div class="bd-formula">
+    <div class="bd-formula-line">📐 <strong>Base Price</strong> = Market Rate × Carpet Area</div>
+    <div class="bd-formula-line" style="margin-left:22px">${rateLine}</div>
+    <div class="bd-formula-line">📈 <strong>Ceiling (Y)</strong> = Base Price × (1 + Score Factor × 35% premium)</div>
+    <div class="bd-formula-line" style="margin-left:22px">${lakh(d.base_price)} × (1 + ${scoreFactorPct}% × 35%, i.e. +${premiumPct}% premium) → <strong>${lakh(d.price_ceiling_y)}</strong>${hasBreOnPrice ? ' (after BRE adjustments — see below)' : ''}</div>
+    <div class="bd-formula-line">↔ <strong>Floor (X)</strong> = Y × (1 − 10%) = <strong>${lakh(d.price_floor_x)}</strong> &nbsp;·&nbsp; <strong>Listing Est. (Z)</strong> = Y × (1 + 20%) = <strong>${lakh(d.listing_price_z)}</strong></div>
+  </div>`;
+}
+
+// Real-world grounding (added 2026-08-08 after a live incident — a locality
+// market comp seeded from a single sample property produced a Y ~2.3x the
+// seller's real asking price; nothing surfaced this until an analyst
+// happened to compare it manually). Shows the seller's actual known asking
+// price plus any already-scraped 99acres/housing.com listing ranges next to
+// the computed price, so a wildly-wrong result is visible immediately.
+function renderPriceAnchors(anchors) {
+  if (!anchors) return '';
+  const lakh = v => v != null ? `₹${(v/100000).toFixed(2)}L` : '—';
+  const rangeFmt = r => r ? `${lakh(r.low)} – ${lakh(r.high)}` : null;
+  const hasAsking = anchors.asking_price != null;
+  const ranges = anchors.listing_ranges || {};
+  const hasAnyRange = Object.keys(ranges).length > 0;
+  if (!hasAsking && !hasAnyRange) return '';
+
+  const cmp = anchors.comparison;
+  const isWarn = cmp && cmp.verdict !== 'in_range';
+  let rows = '';
+  if (hasAsking) {
+    const verdictLabel = !cmp ? '' :
+      cmp.verdict === 'in_range' ? ` <span style="color:#16a34a">(✓ within ±50% of ceiling)</span>` :
+      cmp.verdict === 'above_asking' ? ` <span style="color:#dc2626">(⚠ Y is ${((cmp.ratio-1)*100).toFixed(0)}% ABOVE asking)</span>` :
+      ` <span style="color:#dc2626">(⚠ Y is ${((1-cmp.ratio)*100).toFixed(0)}% BELOW asking)</span>`;
+    rows += `<div class="bd-anchor-row"><span>Seller's Asking Price (from CRM)</span><span>${lakh(anchors.asking_price)}${verdictLabel}</span></div>`;
+  }
+  if (ranges.housing_com) {
+    rows += `<div class="bd-anchor-row"><span>housing.com listing range (scraped)</span><span>${rangeFmt(ranges.housing_com)}</span></div>`;
+  }
+  if (ranges.acres_99) {
+    rows += `<div class="bd-anchor-row"><span>99acres listing range (scraped)</span><span>${rangeFmt(ranges.acres_99)}</span></div>`;
+  }
+  return `<div class="bd-anchors ${isWarn ? 'bd-anchors-warn' : 'bd-anchors-ok'}">
+    <div class="bd-anchors-title">${isWarn ? '⚠' : '✓'} Real-World Price Anchors</div>
+    ${rows}
+  </div>`;
+}
+
 async function loadPriceBreakdown(reportId) {
   const body = document.getElementById('bd-modal-body');
   body.innerHTML = '<div class="empty"><span class="spinner"></span></div>';
@@ -1091,6 +1194,9 @@ async function loadPriceBreakdown(reportId) {
     ${d.excluded_criteria} attempted but excluded (no data found) ·
     ${d.never_attempted_criteria} never attempted, of ${d.total_criteria} total.
   </div>`;
+
+  html += renderFormulaWalkthrough(d);
+  html += renderPriceAnchors(d.price_anchors);
 
   // Price/confidence-level BRE adjustments (not tied to a specific criterion)
   const priceApps = d.price_bre_applications || {};

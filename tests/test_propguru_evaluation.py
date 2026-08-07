@@ -6,7 +6,9 @@ Run with: uv run pytest tests/test_propguru_evaluation.py -v
 from __future__ import annotations
 
 from fde_agent.api.routes.propguru.evaluation import (
+    _compute_price_anchor_comparison,
     _normalize_score_write,
+    _parse_inr_range,
     normalize_score,
 )
 
@@ -90,3 +92,72 @@ class TestNormalizeScoreWrite:
         score, found = _normalize_score_write(0.0, True)
         assert score == 0.0
         assert found is True
+
+
+class TestParseInrRange:
+    """Display-only best-effort parser for scraped listing-range text (the
+    "ⓘ" price-breakdown modal, added after a live incident where the
+    computed price was ~2.3x the seller's real asking price and nothing
+    surfaced the actual scraped listing ranges for comparison)."""
+
+    def test_cr_range(self):
+        result = _parse_inr_range("₹1.04 Cr - ₹4.83 Cr")
+        assert result == {"low": 10_400_000.0, "high": 48_300_000.0, "raw": "₹1.04 Cr - ₹4.83 Cr"}
+
+    def test_mixed_lakh_and_crore_units(self):
+        result = _parse_inr_range("₹75.87 L - ₹1.6 Cr")
+        assert result["low"] == 7_587_000.0
+        assert result["high"] == 16_000_000.0
+
+    def test_single_value_no_range(self):
+        result = _parse_inr_range("Starts from ₹2.26 Cr onwards")
+        assert result == {"low": 22_600_000.0, "high": 22_600_000.0, "raw": "Starts from ₹2.26 Cr onwards"}
+
+    def test_lakh_spelled_out(self):
+        result = _parse_inr_range("40 Lakh")
+        assert result["low"] == 4_000_000.0
+
+    def test_none_input(self):
+        assert _parse_inr_range(None) is None
+
+    def test_empty_string(self):
+        assert _parse_inr_range("") is None
+
+    def test_unparseable_text_returns_none_not_a_guess(self):
+        assert _parse_inr_range("price on request") is None
+
+    def test_comma_thousand_separators(self):
+        result = _parse_inr_range("₹1,04,00,000")
+        # This parser only recognizes Cr/L unit suffixes, not raw digit
+        # strings with Indian comma grouping — correctly returns None rather
+        # than misreading "1,04,00,000" as a plain number.
+        assert result is None
+
+
+class TestComputePriceAnchorComparison:
+    """Structured, display-only version of the same comparison
+    propguru_verifier._compute_price_anchor_issue makes as a blocking check —
+    independent, never used to alter the actual price."""
+
+    def test_within_range_in_range_verdict(self):
+        result = _compute_price_anchor_comparison(49_370_000, 40_000_000)
+        assert result["verdict"] == "in_range"
+        assert result["asking_price"] == 40_000_000
+
+    def test_the_actual_incident_flagged_above_asking(self):
+        # Live incident numbers: Y=₹9.29Cr computed, real seller ask ₹4.0Cr.
+        result = _compute_price_anchor_comparison(92_927_855.03, 40_000_000.0)
+        assert result["verdict"] == "above_asking"
+        assert result["ratio"] > 2.0
+
+    def test_far_below_asking_flagged(self):
+        result = _compute_price_anchor_comparison(15_000_000, 40_000_000)
+        assert result["verdict"] == "below_asking"
+
+    def test_no_asking_price_returns_none(self):
+        assert _compute_price_anchor_comparison(92_927_855, None) is None
+        assert _compute_price_anchor_comparison(92_927_855, 0) is None
+
+    def test_no_price_ceiling_returns_none(self):
+        assert _compute_price_anchor_comparison(None, 40_000_000) is None
+        assert _compute_price_anchor_comparison(0, 40_000_000) is None

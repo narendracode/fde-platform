@@ -13,6 +13,12 @@ Checks (Phase 1)
 1. Boolean       — boolean criteria must be exactly 0.0 or 1.0
 2. Price sanity  — X/Y/Z ordering (X <= Y <= Z) plus price_ceiling_y (Y) within
                    ±MAX_PRICE_DEVIATION of base_price (design doc §5.4 / §7)
+2b. Price anchor — Y within ±MAX_PRICE_ANCHOR_DEVIATION of the seller's REAL
+                   known asking price (initial_customer_asking_price), when
+                   the deal is inventory-linked. Independent of base_price —
+                   catches a bad market comp, which check 2 structurally
+                   cannot (Y is computed FROM base_price, so it always looks
+                   "sane" relative to an input that's already wrong).
 3. Confidence    — "high" confidence requires weighted coverage ≥
                    HIGH_CONF_MIN_COVERAGE_RATIO and score_factor ≥ HIGH_CONF_MIN_FACTOR
 4. Category zero — no full category (amenity/location/property/society) may have
@@ -51,6 +57,17 @@ _log = logging.getLogger(__name__)
 # ── Thresholds ────────────────────────────────────────────────────────────────
 
 MAX_PRICE_DEVIATION = 0.50  # ±50% from base_price
+# ±this from the seller's REAL known asking price (initial_customer_asking_price,
+# via the linked inventory) — independent of base_price/market_rate_per_sqft.
+# Found live 2026-08-08 (Birla Navya Amoda 2, unit 2403): a locality market
+# comp seeded from just ONE sample property (design doc §11 Phase 4 —
+# avg_price_per_sqft = that property's OWN asking price ÷ an assumed 1000 sqft
+# placeholder) produced a base_price ~1.9x the real value once reapplied
+# against a (separately estimated) real carpet area — MAX_PRICE_DEVIATION
+# above couldn't catch this because Y is *computed from* base_price, so it
+# always looks "sane" relative to an input that's already wrong. This check
+# compares against a genuinely independent number instead.
+MAX_PRICE_ANCHOR_DEVIATION = 0.50
 # "high" confidence requires this fraction of the total ACTIVE-CRITERIA WEIGHT
 # (not a raw criterion count) to be backed by found=true scores — design doc
 # §32. Matches evaluation.py:calculate_price's own confidence calculation
@@ -208,6 +225,52 @@ def _check_price_sanity(report: dict) -> str | None:
         )
 
     return None
+
+
+def _compute_price_anchor_issue(y: float | None, asking_price: float | None) -> str | None:
+    """Pure — compare Y against a real, independently-sourced asking price.
+    Returns None whenever there's nothing real to compare against (never
+    fabricates an anchor) or the two are within MAX_PRICE_ANCHOR_DEVIATION."""
+    if not y or y <= 0 or not asking_price or asking_price <= 0:
+        return None
+    ratio = y / asking_price
+    if ratio > (1 + MAX_PRICE_ANCHOR_DEVIATION):
+        return (
+            f"price_ceiling_y ₹{y:,.0f} is {(ratio - 1) * 100:.0f}% above the seller's known "
+            f"asking price ₹{asking_price:,.0f} (max allowed: {int(MAX_PRICE_ANCHOR_DEVIATION * 100)}%) "
+            "— the market rate/area inputs feeding base_price are the likely problem, not just "
+            "the score-based premium; double-check the locality's market comp"
+        )
+    if ratio < (1 - MAX_PRICE_ANCHOR_DEVIATION):
+        return (
+            f"price_ceiling_y ₹{y:,.0f} is {(1 - ratio) * 100:.0f}% below the seller's known "
+            f"asking price ₹{asking_price:,.0f} (max allowed: {int(MAX_PRICE_ANCHOR_DEVIATION * 100)}%) "
+            "— double-check base_price/market rate inputs"
+        )
+    return None
+
+
+def _check_price_anchor(report: dict, base_url: str, api_key: str) -> str | None:
+    """Fetch the deal's linked inventory (if any) for its REAL known
+    initial_customer_asking_price and compare Y against it, independent of
+    base_price. Fails open (returns None) on any lookup problem or when no
+    inventory-linked deal/asking-price exists — this is a bonus sanity check
+    layered on top of _check_price_sanity, never a hard requirement."""
+    try:
+        with _http(base_url, api_key) as c:
+            r_deal = c.get(f"/api/v1/propguru/deals/{report['deal_id']}")
+            if r_deal.status_code != 200:
+                return None
+            inv_id = (r_deal.json().get("property") or {}).get("source_inventory_id")
+            if not inv_id:
+                return None
+            r_inv = c.get(f"/api/v1/propguru/inventory/{inv_id}")
+            if r_inv.status_code != 200:
+                return None
+            asking_price = r_inv.json().get("initial_customer_asking_price")
+    except Exception:
+        return None
+    return _compute_price_anchor_issue(report.get("price_ceiling_y"), asking_price)
 
 
 def _check_confidence(report: dict, groups: dict[str, list], criteria: list[dict]) -> str | None:
@@ -370,6 +433,16 @@ def run_propguru_code_grader(report_id: str, base_url: str, api_key: str) -> Gra
     price_issue = _check_price_sanity(report)
     if price_issue:
         issues.append(f"PRICE_SANITY: {price_issue}")
+
+    # 2b. Price anchor — Y vs. the seller's REAL known asking price,
+    # independent of base_price (see MAX_PRICE_ANCHOR_DEVIATION docstring).
+    # A retry alone can't fix a bad market comp (the evaluator doesn't
+    # control market_rate_per_sqft), but this still needs to escalate to the
+    # analyst with a clear flag rather than silently complete — same
+    # trade-off this codebase already accepts for CONFIDENCE_MISMATCH.
+    anchor_issue = _check_price_anchor(report, base_url, api_key)
+    if anchor_issue:
+        issues.append(f"PRICE_ANCHOR_MISMATCH: {anchor_issue}")
 
     # 3. Confidence calibration
     conf_issue = _check_confidence(report, groups, criteria)
