@@ -333,6 +333,24 @@ _GOOGLE_SEARCH_RADIUS_M: dict[str, int] = {
 _GOOGLE_DEFAULT_RADIUS_M = 8_000
 _GOOGLE_PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchNearby"
 
+# Live-confirmed bug (Places API "New"): `includedTypes` in the request is a
+# LOOSE filter — it matches any place carrying the requested type ANYWHERE
+# in its (often long) secondary `types` list, not just its actual
+# `primaryType`. A real nearby-airport search for CRIT-013 returned "Hotel
+# Kian by JMD Group" (primaryType "hotel") and "GMR Aerocity" (primaryType
+# "corporate_office") right alongside real airports — both merely tagged
+# "airport" as a secondary type because they sit in an airport hospitality
+# zone. Filtering on `primaryType` instead of trusting `includedTypes` alone
+# closes this. IGI Airport's own primaryType is "international_airport", not
+# "airport" — so a criterion's allowed set must list every real variant, not
+# just its own request type; default (no explicit entry) is just the
+# requested type itself, since this bug was only confirmed for CRIT-013 so
+# far — the other 7 categories haven't independently shown it live yet, but
+# the same allowlist mechanism applies to them for free if one does.
+_GOOGLE_PRIMARY_TYPE_ALLOWLIST: dict[str, set[str]] = {
+    "CRIT-013": {"airport", "international_airport"},
+}
+
 
 def maps_pin_link(lat: float, lon: float) -> str:
     """Public — a universal, keyless Google Maps pin link for a single
@@ -378,38 +396,67 @@ def distance_to_score(criterion_code: str, distance_km: float) -> float:
 
 
 def _query_distinguishing_tokens(query: str) -> set[str]:
-    """Pure — extracts tokens from a geocoding query that contain a digit,
-    e.g. '63a', '122102' — the parts of an Indian real-estate address most
-    likely to be a specific, meaningful identifier (a sector/plot/pincode
-    number), as opposed to a generic place-type word ('Sector', 'Road',
-    'Gurugram') that many different real locations legitimately share."""
-    tokens = re.findall(r"[A-Za-z0-9]+", query)
+    """Pure — extracts tokens that contain a digit, e.g. '63a', '122102',
+    from ONLY the query's first comma-separated segment — the most specific
+    part of any candidate geocode_with_fallback builds (it always puts
+    society_name/micro_market_name/locality_name first, broader context
+    after). Scoping to just this segment is a real, live-found fix: Google's
+    own correct, ROOFTOP-precision match for "Birla Navya Amoda 2" doesn't
+    happen to restate "Sector 63A" in its own terse formatted_address, so
+    requiring locality-level tokens from LATER in the query to also appear
+    would have wrongly rejected the genuinely correct result. Digit tokens
+    remain the target (not every word) for the same reason as before — the
+    parts of an Indian real-estate address most likely to be a specific,
+    meaningful identifier, as opposed to a generic place-type word many
+    different real locations legitimately share."""
+    first_segment = query.split(",", 1)[0]
+    tokens = re.findall(r"[A-Za-z0-9]+", first_segment)
     return {t.lower() for t in tokens if any(c.isdigit() for c in t)}
 
 
 def _geocode_result_plausible(query: str, display_name: str) -> bool:
-    """Pure — accuracy fix, confirmed necessary live: geocoding "Sector 63A,
-    Gurugram, India" returned "Sector 24, Gurgaon, ..." as its (arbitrary,
-    tied-for-first-place) top result — Nominatim/OSM has no "Sector 63A"
-    entry for this city at all, so its free-text matcher fell back to
-    matching just "Sector"+"Gurgaon" and picked essentially any sector. A
-    result is only trusted if every distinguishing (digit-containing) token
-    from the query also appears in the result's own address — "63a" not
-    appearing anywhere in "Sector 24, Gurgaon..." is not a fuzzy near-match,
-    it's a wrong answer for a DIFFERENT, real place. A query with no
-    distinguishing tokens at all (e.g. a bare city name) always passes —
-    there's nothing specific in it a result could contradict."""
+    """Pure — accuracy fix, confirmed necessary live TWICE: (1) geocoding
+    "Sector 63A, Gurugram, India" returned "Sector 24, Gurgaon, ..." as its
+    (arbitrary, tied-for-first-place) top Nominatim result — OSM has no
+    "Sector 63A" entry for this city at all, so its free-text matcher fell
+    back to matching just "Sector"+"Gurgaon" and picked essentially any
+    sector. (2) Google's OWN top result for "Birla Navya Amoda 2, Sector
+    63A, Gurugram, India" was a generic "Golf Course Extension" ROAD match —
+    the genuinely correct, ROOFTOP-precision "Birla Navya Amoda 2" result
+    was only second in the list. A result is only trusted if every
+    distinguishing token from the query's first segment (see
+    _query_distinguishing_tokens) also appears in the result's own address
+    as a whole WORD — not a bare substring, which is what let a lone "2"
+    token spuriously match inside "122098" (a postal code) in the first
+    live case this was tested against; \\b word-boundary matching correctly
+    tells "Amoda 2" (a real standalone token) apart from "2" occurring
+    mid-number inside an unrelated pincode. A query with no distinguishing
+    tokens at all (e.g. a bare city name) always passes — there's nothing
+    specific in it a result could contradict."""
     tokens = _query_distinguishing_tokens(query)
     if not tokens:
         return True
     lname = display_name.lower()
-    return all(t in lname for t in tokens)
+    return all(re.search(rf"\b{re.escape(t)}\b", lname) for t in tokens)
 
 
 _GOOGLE_GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
 
+# Google's own confidence signal for a geocode result — used to pick the
+# BEST among several PLAUSIBLE candidates, not just whichever is first in
+# Google's own response order (confirmed live: for one real query, the
+# genuinely correct ROOFTOP-precision result was ranked SECOND, behind a
+# coarser, GEOMETRIC_CENTER-precision road match — Google's own ordering is
+# not reliably precision-first). Lower number = more precise = preferred.
+_GOOGLE_LOCATION_TYPE_RANK = {
+    "ROOFTOP": 0,
+    "RANGE_INTERPOLATED": 1,
+    "GEOMETRIC_CENTER": 2,
+    "APPROXIMATE": 3,
+}
 
-async def _google_geocode(query: str) -> tuple[float, float, str] | None:
+
+async def _google_geocode(query: str) -> list[tuple[float, float, str, str]]:
     """Google's Geocoding API — tried FIRST in geocode_address when
     configured (accuracy fix), since Google's real-world address database is
     generally far more complete/accurate for exact addresses than OSM/
@@ -419,18 +466,19 @@ async def _google_geocode(query: str) -> tuple[float, float, str] | None:
     own dedicated credential, settings.google_maps_api_key (a separate
     Google Cloud project/key from the one used for Gemini grounding — see
     docs/google-maps-api-setup.md for how to create it) — fails open
-    (returns None) until a key is set and the Geocoding API + billing are
+    (returns []) until a key is set and the Geocoding API + billing are
     enabled on that key's project, exactly like every other optional
     provider in this module.
 
-    Returns (lat, lon, formatted_address) so the caller can still apply the
-    same _geocode_result_plausible check Nominatim results get — Google's
-    own geocoder is much better, but not perfect, and applying the identical
-    validation to both providers is more defensible than trusting one
-    blindly and not the other.
+    Returns EVERY candidate Google returned (lat, lon, formatted_address,
+    location_type), not just the top one — a real, live-found bug in an
+    earlier version of this function only checked results[0], which for one
+    real query was a generic road-level match while the genuinely correct,
+    ROOFTOP-precision result was second in the list. The caller
+    (geocode_address) is responsible for validating and ranking these.
     """
     if not settings.google_maps_api_key:
-        return None
+        return []
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.get(
@@ -438,24 +486,30 @@ async def _google_geocode(query: str) -> tuple[float, float, str] | None:
                 params={"address": query, "key": settings.google_maps_api_key},
             )
     except Exception:
-        return None
+        return []
     if resp.status_code != 200:
-        return None
+        return []
     try:
         data = resp.json()
     except Exception:
-        return None
+        return []
     if data.get("status") != "OK":
-        return None
-    results = data.get("results") or []
-    if not results:
-        return None
-    top = results[0]
-    try:
-        loc = top["geometry"]["location"]
-        return float(loc["lat"]), float(loc["lng"]), top.get("formatted_address", "")
-    except (KeyError, ValueError, TypeError):
-        return None
+        return []
+    candidates: list[tuple[float, float, str, str]] = []
+    for item in data.get("results") or []:
+        try:
+            loc = item["geometry"]["location"]
+            candidates.append(
+                (
+                    float(loc["lat"]),
+                    float(loc["lng"]),
+                    item.get("formatted_address", ""),
+                    (item.get("geometry") or {}).get("location_type", ""),
+                )
+            )
+        except (KeyError, ValueError, TypeError):
+            continue
+    return candidates
 
 
 async def geocode_address(query: str) -> tuple[float, float] | None:
@@ -463,18 +517,26 @@ async def geocode_address(query: str) -> tuple[float, float] | None:
     Google Geocoding first (if configured, accuracy fix), then Nominatim.
     Both providers' results are validated via _geocode_result_plausible
     before being trusted — a result that doesn't actually contain the
-    query's own distinguishing (digit-containing) tokens is rejected rather
-    than silently accepted, which is what let a wrong sector-level match
-    through before this fix. Returns None on no match, an implausible
-    match, or any error — fail-open, never raises. Nominatim calls are rate
-    limited to its 1 req/sec usage policy; Google calls are not (no such
-    policy for a paid, keyed API).
+    query's own distinguishing tokens (as a whole word — see
+    _geocode_result_plausible) is rejected rather than silently accepted,
+    which is what let a wrong sector-level match through before this fix.
+    Among Google's own PLAUSIBLE candidates, the one with the best
+    location_type (ROOFTOP preferred) wins, not just whichever Google
+    listed first. Returns None on no match, an implausible match, or any
+    error — fail-open, never raises. Nominatim calls are rate limited to
+    its 1 req/sec usage policy; Google calls are not (no such policy for a
+    paid, keyed API).
     """
-    google_result = await _google_geocode(query)
-    if google_result:
-        g_lat, g_lon, g_address = google_result
-        if _geocode_result_plausible(query, g_address):
-            return g_lat, g_lon
+    google_candidates = await _google_geocode(query)
+    plausible_google = [
+        (lat, lon, precision)
+        for lat, lon, address, precision in google_candidates
+        if _geocode_result_plausible(query, address)
+    ]
+    if plausible_google:
+        plausible_google.sort(key=lambda c: _GOOGLE_LOCATION_TYPE_RANK.get(c[2], 99))
+        best_lat, best_lon, _precision = plausible_google[0]
+        return best_lat, best_lon
 
     global _last_nominatim_call
     async with _nominatim_lock:
@@ -708,7 +770,7 @@ async def _google_places_search(criterion_code: str, lat: float, lon: float) -> 
                 headers={
                     "Content-Type": "application/json",
                     "X-Goog-Api-Key": settings.google_maps_api_key,
-                    "X-Goog-FieldMask": "places.displayName,places.location,places.types",
+                    "X-Goog-FieldMask": "places.displayName,places.location,places.types,places.primaryType",
                 },
                 json={
                     "includedTypes": [place_type],
@@ -732,6 +794,7 @@ async def _google_places_search(criterion_code: str, lat: float, lon: float) -> 
     if not isinstance(places, list) or not places:
         return None
 
+    allowed_primary_types = _GOOGLE_PRIMARY_TYPE_ALLOWLIST.get(criterion_code, {place_type})
     best: dict | None = None
     for place in places:
         if not isinstance(place, dict):
@@ -739,6 +802,11 @@ async def _google_places_search(criterion_code: str, lat: float, lon: float) -> 
         loc = place.get("location") or {}
         p_lat, p_lon = loc.get("latitude"), loc.get("longitude")
         if p_lat is None or p_lon is None:
+            continue
+        # `includedTypes` is a loose filter (matches ANY secondary type) —
+        # `primaryType` is Google's own answer to "what IS this place," and
+        # is what must actually match, not just appear somewhere in `types`.
+        if place.get("primaryType") not in allowed_primary_types:
             continue
         name = (place.get("displayName") or {}).get("text") or "unnamed"
         if _poi_name_excluded(criterion_code, name):

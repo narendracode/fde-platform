@@ -446,11 +446,13 @@ class TestGooglePlacesSearch:
                     "displayName": {"text": "Palam Air Force Station"},
                     "location": {"latitude": 28.50, "longitude": 76.99},
                     "types": ["airport"],
+                    "primaryType": "airport",
                 },
                 {
                     "displayName": {"text": "Indira Gandhi International Airport"},
                     "location": {"latitude": 28.5665, "longitude": 77.1031},
                     "types": ["airport", "international_airport"],
+                    "primaryType": "international_airport",
                 },
             ]
         }
@@ -465,6 +467,67 @@ class TestGooglePlacesSearch:
         assert result["name"] == "Indira Gandhi International Airport"
         assert "google.com/maps" in result["source_url"]
         assert "Google Places" in result["source_title"]
+
+    @pytest.mark.asyncio
+    async def test_loosely_tagged_non_airport_place_rejected_by_primary_type(self):
+        # The exact live-confirmed bug: Google's `includedTypes: ["airport"]`
+        # request filter is loose — it also returned a HOTEL and a
+        # CORPORATE_OFFICE complex near IGI Airport, both merely carrying
+        # "airport" as a secondary `types` entry. Only a place whose
+        # `primaryType` genuinely is airport/international_airport may win,
+        # regardless of how close it is or what else is in `types`.
+        body = {
+            "places": [
+                {
+                    "displayName": {"text": "Hotel Kian by JMD Group"},
+                    "location": {"latitude": 28.545527, "longitude": 77.1229474},
+                    "types": ["hotel", "international_airport", "airport", "lodging"],
+                    "primaryType": "hotel",
+                },
+                {
+                    "displayName": {"text": "GMR Aerocity"},
+                    "location": {"latitude": 28.5528251, "longitude": 77.122559},
+                    "types": ["corporate_office", "shopping_mall", "airport", "hotel"],
+                    "primaryType": "corporate_office",
+                },
+                {
+                    "displayName": {"text": "GENERAL AVIATION TERMINAL, IGI AIRPORT NEW DELHI"},
+                    "location": {"latitude": 28.5501462, "longitude": 77.098702},
+                    "types": ["airport", "transportation_service"],
+                    "primaryType": "airport",
+                },
+            ]
+        }
+        fake_client = _FakeGooglePlacesClient(_FakeGooglePlacesResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_places_search("CRIT-013", 28.3946134, 77.095342)
+        assert result is not None
+        assert result["name"] == "GENERAL AVIATION TERMINAL, IGI AIRPORT NEW DELHI"
+
+    @pytest.mark.asyncio
+    async def test_place_missing_primary_type_rejected(self):
+        body = {
+            "places": [
+                {
+                    "displayName": {"text": "Some Place"},
+                    "location": {"latitude": 28.50, "longitude": 76.99},
+                    "types": ["airport"],
+                    # no primaryType field at all
+                },
+            ]
+        }
+        fake_client = _FakeGooglePlacesClient(_FakeGooglePlacesResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_places_search("CRIT-013", 28.47, 76.97)
+        assert result is None
 
     @pytest.mark.asyncio
     async def test_non_200_response_returns_none(self):
@@ -633,9 +696,20 @@ class TestQueryDistinguishingTokens:
     def test_no_digits_returns_empty_set(self):
         assert _query_distinguishing_tokens("Gurugram, India") == set()
 
-    def test_multiple_distinguishing_tokens(self):
+    def test_multiple_distinguishing_tokens_in_first_segment(self):
+        tokens = _query_distinguishing_tokens("Amoda 2 Sector 63A, Gurugram, India")
+        assert tokens == {"2", "63a"}
+
+    def test_only_first_segment_is_considered(self):
+        # A pincode or sector number sitting in a LATER comma-segment must
+        # not be required to match — geocode_with_fallback's candidates put
+        # only the single most-specific field first (society_name, or
+        # falling back to micro_market/locality/city); requiring every
+        # digit-token from the WHOLE compound query previously caused a
+        # correct, terser Google result to be wrongly rejected for not
+        # restating a locality/pincode it never needed to repeat.
         tokens = _query_distinguishing_tokens("Sector 63A, 122102, India")
-        assert tokens == {"63a", "122102"}
+        assert tokens == {"63a"}
 
 
 class TestGeocodeResultPlausible:
@@ -702,11 +776,11 @@ class _FakeGoogleGeocodeClient:
 
 class TestGoogleGeocode:
     @pytest.mark.asyncio
-    async def test_not_configured_returns_none_without_network_call(self):
+    async def test_not_configured_returns_empty_without_network_call(self):
         with patch("fde_agent.agent.propguru_geo.settings") as mock_settings:
             mock_settings.google_maps_api_key = ""
             result = await _google_geocode("Sector 63A, Gurugram, India")
-        assert result is None
+        assert result == []
 
     @pytest.mark.asyncio
     async def test_successful_response_parsed(self):
@@ -715,7 +789,10 @@ class TestGoogleGeocode:
             "results": [
                 {
                     "formatted_address": "Sector 63A, Gurugram, Haryana, India",
-                    "geometry": {"location": {"lat": 28.41, "lng": 77.06}},
+                    "geometry": {
+                        "location": {"lat": 28.41, "lng": 77.06},
+                        "location_type": "ROOFTOP",
+                    },
                 }
             ],
         }
@@ -726,10 +803,46 @@ class TestGoogleGeocode:
         ):
             mock_settings.google_maps_api_key = "fake-key"
             result = await _google_geocode("Sector 63A, Gurugram, India")
-        assert result == (28.41, 77.06, "Sector 63A, Gurugram, Haryana, India")
+        assert result == [(28.41, 77.06, "Sector 63A, Gurugram, Haryana, India", "ROOFTOP")]
 
     @pytest.mark.asyncio
-    async def test_zero_results_status_returns_none(self):
+    async def test_multiple_results_all_returned_not_just_first(self):
+        # The exact live-confirmed bug: Google's own top result was a
+        # generic road-level match, the genuinely correct ROOFTOP result was
+        # second — this function must surface ALL candidates for the caller
+        # to choose from, not just index [0].
+        body = {
+            "status": "OK",
+            "results": [
+                {
+                    "formatted_address": "Golf Course Extension, Sector-63A, Gurugram, Haryana 122098, India",
+                    "geometry": {
+                        "location": {"lat": 28.3930937, "lng": 77.0868189},
+                        "location_type": "GEOMETRIC_CENTER",
+                    },
+                },
+                {
+                    "formatted_address": "Birla Navya Amoda 2, Gurugram, Haryana 122098, India",
+                    "geometry": {
+                        "location": {"lat": 28.3946134, "lng": 77.095342},
+                        "location_type": "ROOFTOP",
+                    },
+                },
+            ],
+        }
+        fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(200, body))
+        with (
+            patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
+            patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
+        ):
+            mock_settings.google_maps_api_key = "fake-key"
+            result = await _google_geocode("Birla Navya Amoda 2, Sector 63A, Gurugram, India")
+        assert len(result) == 2
+        assert result[0][3] == "GEOMETRIC_CENTER"
+        assert result[1][3] == "ROOFTOP"
+
+    @pytest.mark.asyncio
+    async def test_zero_results_status_returns_empty(self):
         body = {"status": "ZERO_RESULTS", "results": []}
         fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(200, body))
         with (
@@ -738,12 +851,12 @@ class TestGoogleGeocode:
         ):
             mock_settings.google_maps_api_key = "fake-key"
             result = await _google_geocode("nonsense query")
-        assert result is None
+        assert result == []
 
     @pytest.mark.asyncio
-    async def test_request_denied_status_returns_none(self):
-        # The real, live-confirmed state of the currently configured key —
-        # a valid key, reaches Google, but not authorized for this API.
+    async def test_request_denied_status_returns_empty(self):
+        # The real, live-confirmed state of an unauthorized key — a valid
+        # key, reaches Google, but not authorized for this API.
         body = {"status": "REQUEST_DENIED", "results": []}
         fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(200, body))
         with (
@@ -752,10 +865,10 @@ class TestGoogleGeocode:
         ):
             mock_settings.google_maps_api_key = "fake-key"
             result = await _google_geocode("Sector 63A, Gurugram, India")
-        assert result is None
+        assert result == []
 
     @pytest.mark.asyncio
-    async def test_non_200_response_returns_none(self):
+    async def test_non_200_response_returns_empty(self):
         fake_client = _FakeGoogleGeocodeClient(_FakeGoogleGeocodeResponse(403, {}))
         with (
             patch("fde_agent.agent.propguru_geo.settings") as mock_settings,
@@ -763,7 +876,7 @@ class TestGoogleGeocode:
         ):
             mock_settings.google_maps_api_key = "fake-key"
             result = await _google_geocode("Sector 63A, Gurugram, India")
-        assert result is None
+        assert result == []
 
 
 class TestGeocodeAddressProviderOrderAndValidation:
@@ -775,7 +888,9 @@ class TestGeocodeAddressProviderOrderAndValidation:
         with (
             patch(
                 "fde_agent.agent.propguru_geo._google_geocode",
-                new=AsyncMock(return_value=(28.41, 77.06, "Sector 63A, Gurgaon, India")),
+                new=AsyncMock(
+                    return_value=[(28.41, 77.06, "Sector 63A, Gurgaon, India", "ROOFTOP")]
+                ),
             ),
             patch("fde_agent.agent.propguru_geo.httpx.AsyncClient") as mock_client_cls,
         ):
@@ -793,12 +908,35 @@ class TestGeocodeAddressProviderOrderAndValidation:
             patch(
                 "fde_agent.agent.propguru_geo._google_geocode",
                 # Google's own top result names a DIFFERENT sector — must be rejected.
-                new=AsyncMock(return_value=(28.49, 77.10, "Sector 24, Gurgaon, India")),
+                new=AsyncMock(
+                    return_value=[(28.49, 77.10, "Sector 24, Gurgaon, India", "GEOMETRIC_CENTER")]
+                ),
             ),
             patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
         ):
             result = await geocode_address("Sector 63A, Gurugram, India")
         assert result == (28.41, 77.06)
+
+    @pytest.mark.asyncio
+    async def test_google_picks_best_precision_among_plausible_candidates_not_first_listed(self):
+        # The exact live-confirmed bug this whole class of test guards
+        # against: Google's own result ORDER put a coarser, GEOMETRIC_CENTER
+        # match first and the correct ROOFTOP match second — both plausible
+        # (this test simulates both passing the token check), but the
+        # ROOFTOP one must win regardless of list position.
+        with (
+            patch(
+                "fde_agent.agent.propguru_geo._google_geocode",
+                new=AsyncMock(
+                    return_value=[
+                        (28.3930937, 77.0868189, "Amoda 2 area, Gurugram, India", "GEOMETRIC_CENTER"),
+                        (28.3946134, 77.0953420, "Amoda 2, Gurugram, India", "ROOFTOP"),
+                    ]
+                ),
+            ),
+        ):
+            result = await geocode_address("Amoda 2, Sector 63A, Gurugram, India")
+        assert result == (28.3946134, 77.0953420)
 
     @pytest.mark.asyncio
     async def test_nominatim_skips_implausible_candidates_for_a_later_plausible_one(self):
@@ -813,7 +951,7 @@ class TestGeocodeAddressProviderOrderAndValidation:
         fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, nominatim_body))
         with (
             patch(
-                "fde_agent.agent.propguru_geo._google_geocode", new=AsyncMock(return_value=None)
+                "fde_agent.agent.propguru_geo._google_geocode", new=AsyncMock(return_value=[])
             ),
             patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
         ):
@@ -832,7 +970,7 @@ class TestGeocodeAddressProviderOrderAndValidation:
         fake_client = _FakeMapplsClient(_FakeMapplsResponse(200, nominatim_body))
         with (
             patch(
-                "fde_agent.agent.propguru_geo._google_geocode", new=AsyncMock(return_value=None)
+                "fde_agent.agent.propguru_geo._google_geocode", new=AsyncMock(return_value=[])
             ),
             patch("fde_agent.agent.propguru_geo.httpx.AsyncClient", return_value=fake_client),
         ):
