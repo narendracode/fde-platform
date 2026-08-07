@@ -68,6 +68,12 @@ MAX_PRICE_DEVIATION = 0.50  # ±50% from base_price
 # always looks "sane" relative to an input that's already wrong. This check
 # compares against a genuinely independent number instead.
 MAX_PRICE_ANCHOR_DEVIATION = 0.50
+# No real Indian residential unit is priced below this — a lower value is a
+# CRM data-entry artifact (found live 2026-08-08: a real inventory record
+# had initial_customer_asking_price=₹25), not a real anchor to compare
+# against. Kept in lockstep with evaluation.py's own
+# _MIN_PLAUSIBLE_ASKING_PRICE.
+MIN_PLAUSIBLE_ASKING_PRICE = 100_000.0
 # "high" confidence requires this fraction of the total ACTIVE-CRITERIA WEIGHT
 # (not a raw criterion count) to be backed by found=true scores — design doc
 # §32. Matches evaluation.py:calculate_price's own confidence calculation
@@ -230,8 +236,12 @@ def _check_price_sanity(report: dict) -> str | None:
 def _compute_price_anchor_issue(y: float | None, asking_price: float | None) -> str | None:
     """Pure — compare Y against a real, independently-sourced asking price.
     Returns None whenever there's nothing real to compare against (never
-    fabricates an anchor) or the two are within MAX_PRICE_ANCHOR_DEVIATION."""
-    if not y or y <= 0 or not asking_price or asking_price <= 0:
+    fabricates an anchor), the asking price is implausibly low (a CRM
+    data-entry artifact — found live 2026-08-08: a real record had
+    initial_customer_asking_price=₹25, which would otherwise have produced a
+    nonsensical "625,799% above asking" flag), or the two are within
+    MAX_PRICE_ANCHOR_DEVIATION."""
+    if not y or y <= 0 or not asking_price or asking_price < MIN_PLAUSIBLE_ASKING_PRICE:
         return None
     ratio = y / asking_price
     if ratio > (1 + MAX_PRICE_ANCHOR_DEVIATION):

@@ -675,6 +675,13 @@ class PropguruProperty(Base):
     # Soft reference to propguru_inventory.reference.inventory_id (Phase 3, design
     # doc §3.4) — deliberately no FK constraint; see migration 024 for rationale.
     source_inventory_id: Mapped[str | None] = mapped_column(String(50), index=True)
+    # Provenance for carpet_area_sqft, same "small marker column" pattern as
+    # geocode_precision above — "mirror" (real MySQL/enrichment data),
+    # "bhk_default" (PropguruBhkDefaultSize fallback, added 2026-08-08 after
+    # a property with no real area at all silently produced a ₹0 base_price),
+    # or "analyst" (a manual PATCH). Purely informational — carpet_area_sqft
+    # itself is always the one editable value; this just says how sure to be.
+    carpet_area_source: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -824,7 +831,46 @@ class PropguruMarketComp(Base):
     transaction_count_6m: Mapped[int | None] = mapped_column(Integer)
     data_source: Mapped[str | None] = mapped_column(String(100))
     as_of_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # False for every seed-time row (design doc §11 Phase 4's own documented
+    # placeholder methodology — often literally this same unit's own asking
+    # price ÷ an assumed area, see the 2026-08-08 Amoda 2 incident) and for
+    # anything else not yet backed by real research. Set True only by the
+    # propguru-market-analyst research agent (diverse multi-source web
+    # research, never the seller's ask price) or an analyst's own manual
+    # correction — the deterministic price-finalization gate refuses to
+    # price off an unverified comp.
+    verified: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Plain-English trail of what was actually consulted (e.g. "99acres,
+    # housing.com, magicbricks, general web search — 4 sources, ₹18000-24000/
+    # sqft, median ₹21000") — shown in the "ⓘ" price breakdown so market-rate
+    # provenance is as transparent as everything else feeding the price.
+    sources_consulted: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PropguruBhkDefaultSize(Base):
+    """Fallback carpet-area sizes by BHK configuration (added 2026-08-08) —
+    used only when a unit's real carpet area can't be resolved from the
+    MySQL mirror or a confident single-unit enrichment scrape (the exact gap
+    that left OWNER2403 with carpet_area_sqft=None and a ₹0 base_price).
+    Ops-editable master data, same spirit as propguru_city_scores/
+    propguru_locality_scores — an analyst can always override the specific
+    property's carpet_area_sqft afterward via the normal PATCH /properties
+    endpoint; this table only supplies a reasonable starting point, never a
+    permanent, unquestionable value.
+    """
+
+    __tablename__ = "propguru_bhk_default_sizes"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # 1.0, 1.5, 2.0, ..., 5.0 — parsed from bhk_name strings like "3.5 BHK".
+    bhk_value: Mapped[float] = mapped_column(Float, nullable=False, unique=True, index=True)
+    bhk_label: Mapped[str] = mapped_column(String(20), nullable=False)  # "3.5 BHK"
+    default_carpet_sqft: Mapped[float] = mapped_column(Float, nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 # ── Area-grain reference scores (Phase 9, design doc §5.3) ────────────────────

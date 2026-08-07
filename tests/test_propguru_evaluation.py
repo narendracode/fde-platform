@@ -6,6 +6,7 @@ Run with: uv run pytest tests/test_propguru_evaluation.py -v
 from __future__ import annotations
 
 from fde_agent.api.routes.propguru.evaluation import (
+    _bhk_value_from_bhk_name,
     _compute_price_anchor_comparison,
     _normalize_score_write,
     _parse_inr_range,
@@ -161,3 +162,45 @@ class TestComputePriceAnchorComparison:
     def test_no_price_ceiling_returns_none(self):
         assert _compute_price_anchor_comparison(None, 40_000_000) is None
         assert _compute_price_anchor_comparison(0, 40_000_000) is None
+
+    def test_implausibly_low_asking_price_ignored_not_fabricated_ratio(self):
+        # Live incident 2026-08-08 (DEAL-YNLQ0582): a real MySQL-mirrored
+        # initial_customer_asking_price of ₹25 (a CRM data-entry artifact)
+        # produced a "625,799% above asking" comparison — technically
+        # correct arithmetic, actively confusing. Must return None instead.
+        assert _compute_price_anchor_comparison(15_644_992.0, 25.0) is None
+
+    def test_asking_price_at_plausibility_floor_is_trusted(self):
+        result = _compute_price_anchor_comparison(150_000.0, 100_000.0)
+        assert result is not None
+        assert result["verdict"] == "in_range"
+
+
+class TestBhkValueFromBhkName:
+    """Added 2026-08-08 for the BHK-default carpet-area fallback table —
+    unlike inventory.py's _bedrooms_from_bhk_name (which floors to a whole
+    bedroom count), this keeps the exact half-BHK value so a 3.5 BHK looks
+    up a different fallback than a 3 BHK."""
+
+    def test_whole_number(self):
+        assert _bhk_value_from_bhk_name("2 BHK") == 2.0
+
+    def test_half_bhk_preserved_not_floored(self):
+        assert _bhk_value_from_bhk_name("3.5 BHK") == 3.5
+
+    def test_all_seeded_values_parse(self):
+        for label, expected in [
+            ("1 BHK", 1.0), ("1.5 BHK", 1.5), ("2 BHK", 2.0), ("2.5 BHK", 2.5),
+            ("3 BHK", 3.0), ("3.5 BHK", 3.5), ("4 BHK", 4.0), ("4.5 BHK", 4.5),
+            ("5 BHK", 5.0),
+        ]:
+            assert _bhk_value_from_bhk_name(label) == expected
+
+    def test_none_input(self):
+        assert _bhk_value_from_bhk_name(None) is None
+
+    def test_empty_string(self):
+        assert _bhk_value_from_bhk_name("") is None
+
+    def test_unparseable_text(self):
+        assert _bhk_value_from_bhk_name("Studio") is None

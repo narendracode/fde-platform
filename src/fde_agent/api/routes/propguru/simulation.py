@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.api.routes.propguru.inventory import _run_sync
 from fde_agent.db.models import (
+    PropguruBhkDefaultSize,
     PropguruBreRule,
     PropguruCityScore,
     PropguruDeal,
@@ -398,6 +399,155 @@ _BRE_RULES = [
         "effect_confidence": "medium",
         "priority": 110,
     },
+    # BRE-004..009 added 2026-08-08 (user request: BRE data was "partially
+    # missing many required fields" — only 3 rules existed, and 3 of
+    # calculate_price's own bre_context fields (city_score/weather_score/
+    # locality_score/pet_friendly_index, wired in Phase 9) had ZERO rules
+    # referencing them). Each condition_field below is a real, deterministic
+    # fact NOT already represented by a weighted evaluation criterion —
+    # deliberately avoids double-counting a signal score_factor already
+    # weighs in (e.g. no rule here duplicates CRIT-021 Floor or CRIT-032
+    # Builder Reputation, which already cover floor level / builder quality).
+    {
+        "rule_code": "BRE-004",
+        "name": "Unregistered property risk",
+        "description": "No registry entry exists for this unit — real legal/title risk not captured by any scored criterion. Trim the ceiling and force confidence down.",
+        "scope": "price_y",
+        "condition_field": "registry_status_name",
+        "condition_operator": "eq",
+        "condition_value": "Not Registered",
+        "effect_type": "pct",
+        "effect_value": -8.0,
+        "priority": 90,
+    },
+    {
+        "rule_code": "BRE-005",
+        "name": "Unregistered property confidence caution",
+        "description": "Same trigger as BRE-004 — an unregistered property's evaluation should never be presented as high confidence regardless of coverage/score_factor.",
+        "scope": "confidence",
+        "condition_field": "registry_status_name",
+        "condition_operator": "eq",
+        "condition_value": "Not Registered",
+        "effect_type": "set_confidence",
+        "effect_confidence": "low",
+        "priority": 90,
+    },
+    {
+        "rule_code": "BRE-006",
+        "name": "Registry pending caution",
+        "description": "Registration is in progress but not complete — a smaller, temporary discount versus a fully unregistered unit (BRE-004).",
+        "scope": "price_y",
+        "condition_field": "registry_status_name",
+        "condition_operator": "eq",
+        "condition_value": "Pending",
+        "effect_type": "pct",
+        "effect_value": -3.0,
+        "priority": 95,
+    },
+    {
+        "rule_code": "BRE-007",
+        "name": "Weak city fundamentals",
+        "description": "Ops-rated city_score below 3/5 (economic/infrastructure fundamentals) — a locality-independent macro signal, not covered by any per-property criterion.",
+        "scope": "price_y",
+        "condition_field": "city_score",
+        "condition_operator": "lt",
+        "condition_value": "3",
+        "effect_type": "pct",
+        "effect_value": -3.0,
+        "priority": 120,
+    },
+    {
+        "rule_code": "BRE-008",
+        "name": "Weak locality desirability",
+        "description": "Ops-rated locality_score below 3/5 — micro-market demand/appreciation signal, independent of this specific unit's own scored attributes.",
+        "scope": "price_y",
+        "condition_field": "locality_score",
+        "condition_operator": "lt",
+        "condition_value": "3",
+        "effect_type": "pct",
+        "effect_value": -3.0,
+        "priority": 120,
+    },
+    {
+        "rule_code": "BRE-009",
+        "name": "Adverse climate profile",
+        "description": "Ops-rated weather_score below 3/5 — a smaller adjustment than city/locality desirability since climate affects livability, not transaction fundamentals, as directly.",
+        "scope": "price_y",
+        "condition_field": "weather_score",
+        "condition_operator": "lt",
+        "condition_value": "3",
+        "effect_type": "pct",
+        "effect_value": -2.0,
+        "priority": 130,
+    },
+]
+
+# Fallback carpet-area sizes by BHK configuration (added 2026-08-08) — the
+# exact table that would have prevented the Amoda 2 / OWNER2403 incident (a
+# manually-added property with no carpet_area_sqft anywhere produced a
+# silent ₹0 base_price, since market_rate × 0 is still a number, not an
+# error). Reasonable, round, Indian-apartment-typical carpet areas — always
+# Ops-editable via PUT /bhk-default-sizes/{id}, and only ever a STARTING
+# point: create_deal_from_inventory only reaches for this when the mirror
+# genuinely has no real unit_size_sqft, and the specific property's own
+# carpet_area_sqft is always still correctable afterward via PATCH
+# /properties, exactly like every other field these fallbacks touch.
+_BHK_DEFAULT_NOTE = "Seed default — correct via PUT /bhk-default-sizes/{id} if your market differs."
+_BHK_DEFAULT_SIZES = [
+    {
+        "bhk_value": 1.0,
+        "bhk_label": "1 BHK",
+        "default_carpet_sqft": 600.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 1.5,
+        "bhk_label": "1.5 BHK",
+        "default_carpet_sqft": 800.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 2.0,
+        "bhk_label": "2 BHK",
+        "default_carpet_sqft": 1000.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 2.5,
+        "bhk_label": "2.5 BHK",
+        "default_carpet_sqft": 1200.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 3.0,
+        "bhk_label": "3 BHK",
+        "default_carpet_sqft": 1400.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 3.5,
+        "bhk_label": "3.5 BHK",
+        "default_carpet_sqft": 1550.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 4.0,
+        "bhk_label": "4 BHK",
+        "default_carpet_sqft": 1800.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 4.5,
+        "bhk_label": "4.5 BHK",
+        "default_carpet_sqft": 2050.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
+    {
+        "bhk_value": 5.0,
+        "bhk_label": "5 BHK",
+        "default_carpet_sqft": 2300.0,
+        "notes": _BHK_DEFAULT_NOTE,
+    },
 ]
 
 # _PROPERTIES and _MARKET_COMPS used to be hardcoded here (10 fictional
@@ -584,6 +734,12 @@ async def _seed_master_data(
     await session.flush()
     counts["bre_rules"] = len(_BRE_RULES)
 
+    # 2c. BHK-default carpet-area fallback sizes (added 2026-08-08)
+    for b in _BHK_DEFAULT_SIZES:
+        session.add(PropguruBhkDefaultSize(**b))
+    await session.flush()
+    counts["bhk_default_sizes"] = len(_BHK_DEFAULT_SIZES)
+
     # 3. Sync the inventory mirror — fail-open. A stale/empty mirror degrades
     # the demo sample rather than blocking `make up` if MySQL isn't reachable
     # yet (e.g. fde_reader not created — see CLAUDE.md gotcha).
@@ -691,6 +847,7 @@ async def reset_data(
         "propguru_properties",
         "propguru_evaluation_criteria",
         "propguru_bre_rules",
+        "propguru_bhk_default_sizes",
         "propguru_channel_partners",
     ]
     if resync:

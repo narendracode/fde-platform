@@ -13,6 +13,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.api.dependencies import verify_api_key
+from fde_agent.api.routes.propguru.evaluation import calculate_price, pre_evaluate
 from fde_agent.api.routes.propguru.inventory import (
     evaluate_derive_agent_readiness,
     evaluate_inventory_readiness,
@@ -21,6 +22,7 @@ from fde_agent.api.routes.propguru.master import _parse_cp_id, get_or_create_cp_
 from fde_agent.config.settings import settings
 from fde_agent.db.models import (
     Agent,
+    AgentAction,
     AgentRun,
     PropguruChannelPartner,
     PropguruDeal,
@@ -28,6 +30,7 @@ from fde_agent.db.models import (
     PropguruEvaluationReport,
     PropguruEvaluationScore,
     PropguruInventoryEnrichment,
+    PropguruMarketComp,
     PropguruProperty,
 )
 from fde_agent.db.mysql_session import get_mysql_session
@@ -318,6 +321,114 @@ async def update_deal_stage(
 # ── Evaluation Trigger ─────────────────────────────────────────────────────────
 
 
+async def _check_evaluation_readiness(
+    session: AsyncSession, deal: PropguruDeal
+) -> tuple[list[str], dict[str, Any] | None, PropguruProperty | None]:
+    """Shared mandatory gate (design doc §32, extended 2026-08-08) used by
+    BOTH the AI-pipeline trigger and the deterministic price-finalization
+    endpoint below — every requirement here applies identically to both,
+    since both ultimately call the same calculate_price and would produce
+    the identical bad-input class of bug otherwise. Returns
+    (missing_steps, enrichment_readiness_or_None, property_or_None)."""
+    readiness: dict[str, Any] | None = None
+    prop = (
+        await session.execute(
+            select(PropguruProperty).where(PropguruProperty.id == deal.property_id)
+        )
+    ).scalar_one_or_none()
+
+    missing_steps: list[str] = []
+
+    # carpet_area_sqft — found live 2026-08-08: a property missing this made
+    # pre_evaluate's base_price silently compute as 0 (market_rate × 0), so
+    # the pipeline "completed" but produced a meaningless ₹0 X/Y/Z with a
+    # misleadingly high confidence. Block here, before any pricing runs.
+    if prop and not prop.carpet_area_sqft:
+        missing_steps.append(
+            "property carpet_area_sqft (not set — base_price = market_rate × carpet_area_sqft "
+            "would be ₹0; PATCH /properties/{property_id} with a real value first)"
+        )
+
+    # Market rate — added 2026-08-08. base_price = market_rate_per_sqft ×
+    # carpet_area_sqft; an unverified comp is exactly the seed-time
+    # PLACEHOLDER methodology (design doc §11 Phase 4 — sometimes literally
+    # one unit's own asking price ÷ an assumed area) that produced a real,
+    # live ~2.3x mispricing incident. Require a verified, diversely-sourced
+    # comp for the property's locality before pricing proceeds.
+    if prop and prop.locality:
+        comp = (
+            await session.execute(
+                select(PropguruMarketComp).where(PropguruMarketComp.locality == prop.locality)
+            )
+        ).scalar_one_or_none()
+        if not comp or not comp.verified:
+            missing_steps.append(
+                f"market rate for '{prop.locality}' (not yet researched from diverse sources — "
+                "run 🔎 Research Market Rate first; an unverified placeholder rate is not "
+                "reliable enough to price off)"
+            )
+
+    # Enrichment — only checkable for deals created from a synced inventory
+    # (Phase 3); manually-created deals have no inventory to check enrichment
+    # against, so `readiness` stays None and this part of the gate is a no-op
+    # for them (the 6 derive-agent check below still applies to every deal).
+    if prop and prop.source_inventory_id:
+        enrich_count, most_recent_scraped_at = (
+            await session.execute(
+                select(
+                    func.count(PropguruInventoryEnrichment.id),
+                    func.max(PropguruInventoryEnrichment.scraped_at),
+                ).where(
+                    PropguruInventoryEnrichment.inventory_id == prop.source_inventory_id,
+                    # found=True only (design doc §30) — a "searched, nothing
+                    # there" attempt is real progress but must not count as
+                    # readiness, or a re-run that finds nothing new would
+                    # still misleadingly look "more ready" than before.
+                    PropguruInventoryEnrichment.found == True,
+                )
+            )
+        ).one()
+        readiness = evaluate_inventory_readiness(enrich_count or 0, most_recent_scraped_at)
+        if not readiness["ready"]:
+            missing_steps.append(f"enrichment ({readiness['reason']})")
+
+    # 6 derive agents — checked against the deal's existing draft report, if
+    # any (deals created from inventory get a report automatically at
+    # creation time as of 2026-08-07; a deal without one yet — e.g. a
+    # manually-created deal — correctly means every derive agent is still
+    # "never attempted").
+    existing_report = (
+        await session.execute(
+            select(PropguruEvaluationReport)
+            .where(PropguruEvaluationReport.deal_id == deal.id)
+            .where(PropguruEvaluationReport.status == "draft")
+            .order_by(desc(PropguruEvaluationReport.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    attempted_codes: set[str] = set()
+    if existing_report:
+        attempted_codes = set(
+            (
+                await session.execute(
+                    select(PropguruEvaluationCriteria.criterion_code)
+                    .join(
+                        PropguruEvaluationScore,
+                        PropguruEvaluationScore.criterion_id == PropguruEvaluationCriteria.id,
+                    )
+                    .where(PropguruEvaluationScore.report_id == existing_report.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+    derive_readiness = evaluate_derive_agent_readiness(attempted_codes)
+    if not derive_readiness["ready"]:
+        missing_steps.extend(derive_readiness["missing_agents"])
+
+    return missing_steps, readiness, prop
+
+
 @router.post("/deals/{deal_id}/evaluate")
 async def trigger_evaluation(
     deal_id: str,
@@ -325,7 +436,16 @@ async def trigger_evaluation(
     session: AsyncSession = Depends(get_session),
     _: str = Depends(verify_api_key),
 ):
-    """Trigger the evaluation agent pipeline for a deal."""
+    """Trigger the AI-pipeline evaluation for a deal.
+
+    Superseded as the primary/default path by POST /finalize-price (2026-08-08
+    — user request: price is an arithmetic calculation over already-derived
+    criteria/BRE data, "should not be left for AI agent to do the
+    evaluation"). Kept working, unmodified in what it computes, for anyone
+    who still wants the AI-narrated version — both paths share the identical
+    mandatory gate (_check_evaluation_readiness) and the identical
+    calculate_price, so neither can silently drift out of sync with the other.
+    """
     try:
         uid = uuid.UUID(deal_id)
         deal = (
@@ -344,103 +464,27 @@ async def trigger_evaluation(
             detail=f"Deal is in stage '{deal.stage}'. Only leads or evaluation_pending deals can be evaluated.",
         )
 
-    # Mandatory gate (design doc §32) — enrichment + all 6 derive agents must
-    # each have been attempted at least once before AI evaluation is allowed
-    # to run, since evaluation is now criteria/BRE-driven: a criterion with no
-    # real supporting data is excluded from price entirely rather than
-    # defaulted, so an evaluation run before these steps would silently price
-    # off very little real data. This ALWAYS hard-blocks now (superseding the
-    # old strict_readiness-gated, warn-only Phase 10 behavior) — decision 1 of
+    # Mandatory gate (design doc §32, extended 2026-08-08) — enrichment, a
+    # verified market rate, and all 6 derive agents must each have been
+    # attempted/resolved before AI evaluation is allowed to run, since
+    # evaluation is now criteria/BRE-driven: a criterion with no real
+    # supporting data is excluded from price entirely rather than defaulted,
+    # so an evaluation run before these steps would silently price off very
+    # little real data. This ALWAYS hard-blocks now (superseding the old
+    # strict_readiness-gated, warn-only Phase 10 behavior) — decision 1 of
     # design doc §32: mandatory means a hard gate on the manual "Evaluate"
     # button, not an auto-trigger inside it (keeps the cost/latency decoupling
     # from design doc §5.1.1 intact).
-    readiness: dict[str, Any] | None = None
-    prop_for_readiness = (
-        await session.execute(
-            select(PropguruProperty).where(PropguruProperty.id == deal.property_id)
-        )
-    ).scalar_one_or_none()
-
-    missing_steps: list[str] = []
-
-    # carpet_area_sqft — found live 2026-08-08: a property missing this made
-    # pre_evaluate's base_price silently compute as 0 (market_rate × 0), so
-    # the AI pipeline "completed" but produced a meaningless ₹0 X/Y/Z with a
-    # misleadingly high confidence. Block here, before the (slow, costly) AI
-    # pipeline even runs, rather than let calculate_price fail deep inside it.
-    if prop_for_readiness and not prop_for_readiness.carpet_area_sqft:
-        missing_steps.append(
-            "property carpet_area_sqft (not set — base_price = market_rate × carpet_area_sqft "
-            "would be ₹0; PATCH /properties/{property_id} with a real value first)"
-        )
-
-    # Enrichment — only checkable for deals created from a synced inventory
-    # (Phase 3); manually-created deals have no inventory to check enrichment
-    # against, so `readiness` stays None and this part of the gate is a no-op
-    # for them (the 6 derive-agent check below still applies to every deal).
-    if prop_for_readiness and prop_for_readiness.source_inventory_id:
-        enrich_count, most_recent_scraped_at = (
-            await session.execute(
-                select(
-                    func.count(PropguruInventoryEnrichment.id),
-                    func.max(PropguruInventoryEnrichment.scraped_at),
-                ).where(
-                    PropguruInventoryEnrichment.inventory_id
-                    == prop_for_readiness.source_inventory_id,
-                    # found=True only (design doc §30) — a "searched, nothing
-                    # there" attempt is real progress but must not count as
-                    # readiness, or a re-run that finds nothing new would
-                    # still misleadingly look "more ready" than before.
-                    PropguruInventoryEnrichment.found == True,
-                )
-            )
-        ).one()
-        readiness = evaluate_inventory_readiness(enrich_count or 0, most_recent_scraped_at)
-        if not readiness["ready"]:
-            missing_steps.append(f"enrichment ({readiness['reason']})")
-
-    # 6 derive agents — checked against the deal's existing draft report, if
-    # any (deals created from inventory get a report automatically at
-    # creation time as of 2026-08-07; a deal without one yet — e.g. a
-    # manually-created deal — correctly means every derive agent is still
-    # "never attempted").
-    existing_report_for_gate = (
-        await session.execute(
-            select(PropguruEvaluationReport)
-            .where(PropguruEvaluationReport.deal_id == deal.id)
-            .where(PropguruEvaluationReport.status == "draft")
-            .order_by(desc(PropguruEvaluationReport.created_at))
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    attempted_codes: set[str] = set()
-    if existing_report_for_gate:
-        attempted_codes = set(
-            (
-                await session.execute(
-                    select(PropguruEvaluationCriteria.criterion_code)
-                    .join(
-                        PropguruEvaluationScore,
-                        PropguruEvaluationScore.criterion_id == PropguruEvaluationCriteria.id,
-                    )
-                    .where(PropguruEvaluationScore.report_id == existing_report_for_gate.id)
-                )
-            )
-            .scalars()
-            .all()
-        )
-    derive_readiness = evaluate_derive_agent_readiness(attempted_codes)
-    if not derive_readiness["ready"]:
-        missing_steps.extend(derive_readiness["missing_agents"])
+    missing_steps, readiness, prop_for_readiness = await _check_evaluation_readiness(session, deal)
 
     if missing_steps:
         raise HTTPException(
             status_code=422,
             detail=(
                 "Cannot run AI evaluation yet — every derive agent must be attempted at least "
-                "once first (design doc §32), and the property needs a real carpet_area_sqft. "
-                f"Missing: {', '.join(missing_steps)}. Use the ▶ Score / ▶ Enrich buttons on the "
-                "Inventory/Evaluation pages first."
+                "once first (design doc §32), and the property needs a real carpet_area_sqft and "
+                f"verified market rate. Missing: {', '.join(missing_steps)}. Use the ▶ Score / "
+                "▶ Enrich / 🔎 Research buttons on the Inventory/Evaluation pages first."
             ),
         )
 
@@ -546,4 +590,229 @@ async def trigger_evaluation(
         # means the mandatory gate above already passed (enrichment ready,
         # all 6 derive agents attempted), so this is now informational only.
         "readiness": readiness,
+    }
+
+
+def _build_deterministic_reasoning(
+    deal: PropguruDeal,
+    prop: PropguruProperty,
+    report: PropguruEvaluationReport,
+    price_result: dict[str, Any],
+    comp: PropguruMarketComp | None,
+) -> str:
+    """Pure — plain-English summary of a purely arithmetic price calculation,
+    no LLM involved (user request 2026-08-08: "the evaluation is arithmetic
+    calculation... it should not be left for AI agent"). Every number is
+    read directly from price_result (calculate_price's own persisted
+    output), never recomputed — this function only formats, it doesn't
+    calculate anything itself."""
+    property_summary = (
+        f"{prop.bedrooms}BHK, {prop.carpet_area_sqft} sqft, {prop.locality}, {prop.city}"
+    )
+    lines = [
+        f"Deterministic price calculation for {deal.deal_code} ({property_summary}).",
+        "",
+    ]
+    rate = report.market_rate_per_sqft
+    area = prop.carpet_area_sqft
+    if rate is not None and area is not None:
+        source_note = f" — {comp.sources_consulted}" if comp and comp.sources_consulted else ""
+        lines.append(
+            f"Base price = ₹{rate:,.0f}/sqft × {area} sqft = ₹{price_result['base_price']:,.0f}."
+        )
+        if source_note:
+            lines.append(f"Market rate source: {source_note.lstrip(' —')}.")
+    area_note = (
+        " (fallback: no exact area found — BHK-default estimate used, correctable via PATCH /properties)"
+        if prop.carpet_area_source == "bhk_default"
+        else ""
+    )
+    if area_note:
+        lines.append(f"Carpet area{area_note}.")
+    lines.append(
+        f"Score factor: {price_result['score_factor'] * 100:.1f}% "
+        f"({price_result['found_criteria']} of {price_result['total_criteria']} criteria had real "
+        f"supporting data and contributed to the price; {price_result['excluded_criteria']} were "
+        "genuinely attempted but excluded for lack of data — excluded criteria do NOT affect the "
+        "price, they're not defaulted to a neutral score)."
+    )
+    if price_result.get("bre_rules_applied"):
+        lines.append(
+            "Business rule adjustments applied: "
+            + "; ".join(price_result["bre_rules_applied"])
+            + "."
+        )
+    else:
+        lines.append("No business rule adjustments matched this property.")
+    lines.append(
+        f"Confidence: {price_result['confidence']} "
+        f"({price_result['coverage_pct']}% of active criteria weight backed by real data)."
+    )
+    lines.append(
+        f"Result — Floor (X): ₹{price_result['price_floor_x']:,.0f}, "
+        f"Ceiling (Y): ₹{price_result['price_ceiling_y']:,.0f}, "
+        f"Listing estimate (Z, a separate preliminary resale transaction, not a negotiation "
+        f"buffer on X/Y): ₹{price_result['listing_price_z']:,.0f}."
+    )
+    lines.append(
+        "See the ⓘ price breakdown on the Evaluation page for the full per-criterion and "
+        "per-rule detail behind these numbers."
+    )
+    return "\n".join(lines)
+
+
+@router.post("/deals/{deal_id}/finalize-price", status_code=201)
+async def finalize_price(
+    deal_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Deterministically compute and propose the evaluation price — no AI
+    agent, no LLM call, no LangGraph pipeline at all (user request
+    2026-08-08: once enrichment/derived scores/criteria/BRE data are ready,
+    computing X/Y/Z is pure arithmetic over already-derived data — it
+    "should not be left for AI agent to do the evaluation"). This is now
+    the primary/default action on the Evaluation page, replacing "Run AI
+    Evaluation". Shares the exact mandatory gate (_check_evaluation_readiness)
+    and the exact calculate_price with POST /evaluate (still available,
+    unmodified, for anyone who wants an LLM-narrated version) — both produce
+    identical X/Y/Z for identical underlying data, never a second copy of
+    the pricing formula (CLAUDE.md hard stop #3)."""
+    try:
+        uid = uuid.UUID(deal_id)
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.id == uid))
+        ).scalar_one_or_none()
+    except ValueError:
+        deal = (
+            await session.execute(select(PropguruDeal).where(PropguruDeal.deal_code == deal_id))
+        ).scalar_one_or_none()
+    if not deal:
+        raise HTTPException(status_code=404, detail=f"Deal '{deal_id}' not found")
+
+    if deal.stage not in ("lead", "evaluation_pending"):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Deal is in stage '{deal.stage}'. Only leads or evaluation_pending deals can be evaluated.",
+        )
+
+    missing_steps, readiness, prop = await _check_evaluation_readiness(session, deal)
+    if missing_steps:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Cannot finalize price yet — every derive agent must be attempted at least once "
+                "first (design doc §32), and the property needs a real carpet_area_sqft and "
+                f"verified market rate. Missing: {', '.join(missing_steps)}. Use the ▶ Score / "
+                "▶ Enrich / 🔎 Research buttons on the Inventory/Evaluation pages first."
+            ),
+        )
+    if not prop:
+        raise HTTPException(status_code=404, detail="Property not found for this deal")
+
+    # Re-run pre_evaluate — idempotent (design doc §23: reuses the deal's
+    # existing draft report, skips already-scored criteria) — this guarantees
+    # report.base_price reflects the CURRENTLY verified market comp, in case
+    # research happened after the report was first prepared.
+    pre_data = await pre_evaluate(str(deal.id), session, "internal")
+    report_id = pre_data["report_id"]
+
+    price_result = await calculate_price(report_id, session, "internal")
+
+    report = (
+        await session.execute(
+            select(PropguruEvaluationReport).where(
+                PropguruEvaluationReport.id == uuid.UUID(report_id)
+            )
+        )
+    ).scalar_one_or_none()
+    comp = (
+        await session.execute(
+            select(PropguruMarketComp).where(PropguruMarketComp.locality == prop.locality)
+        )
+    ).scalar_one_or_none()
+
+    reasoning = _build_deterministic_reasoning(deal, prop, report, price_result, comp)
+    property_summary = (
+        f"{prop.bedrooms}BHK, {prop.carpet_area_sqft} sqft, {prop.locality}, {prop.city}"
+    )
+    x_lakhs = (
+        round(price_result["price_floor_x"] / 100_000, 2) if price_result["price_floor_x"] else 0
+    )
+    y_lakhs = (
+        round(price_result["price_ceiling_y"] / 100_000, 2)
+        if price_result["price_ceiling_y"]
+        else 0
+    )
+    z_lakhs = (
+        round(price_result["listing_price_z"] / 100_000, 2)
+        if price_result["listing_price_z"]
+        else 0
+    )
+
+    display_data = [
+        {"label": "Property", "value": property_summary},
+        {
+            "label": "Score Factor",
+            "value": f"{round(price_result['score_factor'] * 100, 1)}% ({price_result['confidence']} confidence)",
+        },
+        {"label": "Acquisition Floor (X)", "value": f"₹{x_lakhs} L"},
+        {"label": "Acquisition Ceiling (Y)", "value": f"₹{y_lakhs} L"},
+        {"label": "Resale Listing Estimate (Z)", "value": f"₹{z_lakhs} L"},
+        {
+            "label": "Criteria Coverage",
+            "value": f"{price_result['found_criteria']}/{price_result['total_criteria']} criteria had "
+            f"real data ({price_result['excluded_criteria']} excluded)",
+        },
+    ]
+
+    action = AgentAction(
+        agent_name="propguru-deterministic-pricer",
+        agent_run_id=None,
+        title=f"Property Evaluation — {deal.deal_code} ({property_summary})",
+        summary=(
+            f"Acquisition ₹{x_lakhs}L–₹{y_lakhs}L, resale est. ₹{z_lakhs}L — "
+            f"confidence: {price_result['confidence']} — "
+            f"{price_result['found_criteria']}/{price_result['total_criteria']} criteria had real data"
+        ),
+        reasoning=reasoning,
+        confidence=price_result["confidence"],
+        display_data=display_data,
+        tags=[
+            "propguru",
+            "evaluation",
+            "deterministic",
+            f"{price_result['confidence']}_confidence",
+        ],
+        approval_action={
+            "method": "PATCH",
+            "url": f"/api/v1/propguru/evaluations/{report_id}/approve",
+            "url_params": {"report_id": report_id},
+            "body": {"approved_by": "analyst"},
+        },
+        status="pending_review",
+    )
+    session.add(action)
+
+    report.status = "pending_review"
+    deal.stage = "evaluation_pending"
+    deal.updated_at = datetime.now(UTC)
+
+    await session.commit()
+    await session.refresh(action)
+
+    return {
+        "action_id": str(action.id),
+        "deal_id": str(deal.id),
+        "deal_code": deal.deal_code,
+        "report_id": report_id,
+        "price_floor_x": price_result["price_floor_x"],
+        "price_ceiling_y": price_result["price_ceiling_y"],
+        "listing_price_z": price_result["listing_price_z"],
+        "confidence": price_result["confidence"],
+        "found_criteria": price_result["found_criteria"],
+        "excluded_criteria": price_result["excluded_criteria"],
+        "bre_rules_applied": price_result.get("bre_rules_applied", []),
+        "deterministic": True,
+        "message": f"Price finalized deterministically for {deal.deal_code} — no AI agent involved.",
     }

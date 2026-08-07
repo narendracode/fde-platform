@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import date
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -15,6 +16,7 @@ from fde_agent.agent.propguru_society_location import resolve_location, save_ver
 from fde_agent.api.dependencies import verify_api_key
 from fde_agent.api.routes.propguru.evaluation import _LOCATION_DISTANCE_CODES
 from fde_agent.db.models import (
+    PropguruBhkDefaultSize,
     PropguruBreRule,
     PropguruChannelPartner,
     PropguruCityScore,
@@ -350,6 +352,8 @@ def _comp_out(c: PropguruMarketComp) -> dict[str, Any]:
         "price_trend_6m_pct": c.price_trend_6m_pct,
         "transaction_count_6m": c.transaction_count_6m,
         "data_source": c.data_source,
+        "verified": c.verified,
+        "sources_consulted": c.sources_consulted,
         "as_of_date": c.as_of_date.isoformat() if c.as_of_date else None,
         "created_at": c.created_at.isoformat(),
     }
@@ -1325,6 +1329,68 @@ async def list_market_comps(
     return [_comp_out(c) for c in rows]
 
 
+class SaveResearchedMarketComp(BaseModel):
+    locality: str
+    property_type: str = "apartment"
+    avg_price_per_sqft: float
+    min_price_per_sqft: float | None = None
+    max_price_per_sqft: float | None = None
+    price_trend_6m_pct: float | None = None
+    # Required, not optional — the whole point of this endpoint vs. the
+    # seed-time placeholder methodology is a documented, diverse trail of
+    # what was actually consulted (design doc / user request 2026-08-08).
+    sources_consulted: str = Field(..., max_length=2000)
+    data_source: str = Field("web research (diverse sources)", max_length=100)
+
+
+@router.post("/market-comps/research", status_code=201)
+async def save_researched_market_comp(
+    req: SaveResearchedMarketComp,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Upsert a market comp from the propguru-market-analyst research agent
+    (or an equivalent, equally-diligent manual entry) — sets verified=true,
+    distinct from the seed-time placeholder methodology (design doc §11
+    Phase 4) that produced a real, live ₹0→then-₹9.29Cr mispricing incident
+    (2026-08-08, Amoda 2/OWNER2403): that methodology could derive a
+    locality's "market rate" from a single sample property's own asking
+    price divided by an assumed area, with no diversity of sources and no
+    way to tell a placeholder from a real rate. This endpoint is deliberately
+    the only way (besides a manual analyst PATCH) to mark a comp verified —
+    the deterministic price-finalization gate requires this before pricing
+    off it. Upserts by (locality, property_type) since a locality has at
+    most one active comp per property type."""
+    existing = (
+        await session.execute(
+            select(PropguruMarketComp).where(
+                PropguruMarketComp.locality == req.locality,
+                PropguruMarketComp.property_type == req.property_type,
+            )
+        )
+    ).scalar_one_or_none()
+    fields = {
+        "avg_price_per_sqft": req.avg_price_per_sqft,
+        "min_price_per_sqft": req.min_price_per_sqft,
+        "max_price_per_sqft": req.max_price_per_sqft,
+        "price_trend_6m_pct": req.price_trend_6m_pct,
+        "data_source": req.data_source,
+        "sources_consulted": req.sources_consulted,
+        "verified": True,
+        "as_of_date": date.today(),
+    }
+    if existing:
+        for field, value in fields.items():
+            setattr(existing, field, value)
+        row = existing
+    else:
+        row = PropguruMarketComp(locality=req.locality, property_type=req.property_type, **fields)
+        session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return _comp_out(row)
+
+
 class UpdateMarketComp(BaseModel):
     avg_price_per_sqft: float | None = None
     min_price_per_sqft: float | None = None
@@ -1336,6 +1402,11 @@ class UpdateMarketComp(BaseModel):
     # (a 500), caught live 2026-08-08 while correcting the exact market comp
     # this whole fix is about.
     data_source: str | None = Field(None, max_length=100)
+    # An analyst manually correcting a comp with real evidence is exactly as
+    # trustworthy as the research agent — both set verified=true so the
+    # deterministic price-finalization gate accepts it.
+    verified: bool | None = None
+    sources_consulted: str | None = None
 
 
 @router.patch("/market-comps/{comp_id}")
@@ -1368,6 +1439,84 @@ async def update_market_comp(
     await session.commit()
     await session.refresh(comp)
     return _comp_out(comp)
+
+
+# ── BHK default carpet-area fallback sizes ─────────────────────────────────────
+# Added 2026-08-08 — the exact fallback table that would have prevented the
+# Amoda 2/OWNER2403 incident (a property with no carpet_area_sqft at all
+# produced a silent ₹0 base_price). 9 rows, one per BHK config, seeded via
+# /simulation/seed; Ops-editable here, same pattern as city/locality scores.
+
+
+def _bhk_default_out(b: PropguruBhkDefaultSize) -> dict[str, Any]:
+    return {
+        "id": str(b.id),
+        "bhk_value": b.bhk_value,
+        "bhk_label": b.bhk_label,
+        "default_carpet_sqft": b.default_carpet_sqft,
+        "notes": b.notes,
+        "updated_at": b.updated_at.isoformat(),
+    }
+
+
+@router.get("/bhk-default-sizes")
+async def list_bhk_default_sizes(
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    rows = (
+        (
+            await session.execute(
+                select(PropguruBhkDefaultSize).order_by(PropguruBhkDefaultSize.bhk_value)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [_bhk_default_out(b) for b in rows]
+
+
+class UpdateBhkDefaultSize(BaseModel):
+    default_carpet_sqft: float | None = None
+    notes: str | None = None
+
+
+@router.put("/bhk-default-sizes/{bhk_id}")
+async def update_bhk_default_size(
+    bhk_id: str,
+    req: UpdateBhkDefaultSize,
+    session: AsyncSession = Depends(get_session),
+    _: str = Depends(verify_api_key),
+):
+    """Correct a BHK's default fallback carpet area. Only affects FUTURE
+    fallback lookups (a new deal created from an inventory with no known
+    area) — never retroactively changes an already-set property's
+    carpet_area_sqft, exactly like every other master-data correction in
+    this system."""
+    try:
+        uid = uuid.UUID(bhk_id)
+        row = (
+            await session.execute(
+                select(PropguruBhkDefaultSize).where(PropguruBhkDefaultSize.id == uid)
+            )
+        ).scalar_one_or_none()
+    except ValueError:
+        try:
+            bhk_value = float(bhk_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid bhk_id — use a UUID or bhk_value")
+        row = (
+            await session.execute(
+                select(PropguruBhkDefaultSize).where(PropguruBhkDefaultSize.bhk_value == bhk_value)
+            )
+        ).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"BHK default size '{bhk_id}' not found")
+    for field, value in req.model_dump(exclude_none=True).items():
+        setattr(row, field, value)
+    await session.commit()
+    await session.refresh(row)
+    return _bhk_default_out(row)
 
 
 # Deal list moved to deals.py (Phase 2)

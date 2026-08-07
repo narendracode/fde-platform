@@ -1,67 +1,105 @@
 agent:
   name: propguru-market-analyst
+  type: react
   description: >
-    Fetches market comp data for the property's locality and computes the base price.
-    Sets market_rate_per_sqft and base_price on the evaluation report.
-    Returns the 6-month trend and transaction count for the evaluator's confidence assessment.
-  version: "1.0.0"
+    Standalone leaf agent (not a supervisor worker, not part of the live
+    per-deal pipeline — design doc §5.1.1) that researches a locality's
+    going market rate (₹/sqft) from DIVERSE independent web sources, never
+    from any single seller's asking price. Rewritten 2026-08-08 from its
+    original in-pipeline design (which only read an already-stored comp and
+    never researched anything itself) after a real incident: a seed-time
+    placeholder comp for one locality turned out to be literally that unit's
+    own asking price divided by an assumed area, producing a computed
+    acquisition price ~2.3x reality. This agent is now the actual "derive
+    locality market rate" step the pricing formula depends on — triggered
+    manually, per locality, independent of any one deal's evaluation.
+  version: "3.3.0"
   companies: [propguru]
-
-  inputs:
-    deal_id:
-      type: string
-      required: true
-      description: "Deal UUID or deal_code"
-    report_id:
-      type: string
-      required: true
-      description: "Evaluation report UUID from propguru-data-collector"
 
   model:
     provider: openai
     name: gpt-4o
     temperature: 0.0
     max_tokens: 2048
-    max_cost_usd: 0.50
-
-  system_prompt: |
-    You are the market analyst for Propguru property evaluation.
-    Read deal_id and report_id from [Runtime context].
-
-    Workflow:
-    1. Call propguru_get_deal with deal_id to get property locality and carpet_area_sqft.
-
-    2. Call propguru_get_market_comp with the locality name.
-       If no comp is found, try a broader area name (e.g. if 'Whitefield, Bengaluru' fails,
-       try 'Whitefield' or 'Bengaluru').
-
-    3. If market comp is found:
-       - market_rate_per_sqft = comp.avg_price_per_sqft
-       - base_price = market_rate_per_sqft × carpet_area_sqft
-       - Call propguru_set_base_price with these values and report_id.
-
-    4. If NO market comp found after 2 attempts:
-       - Use 10000 as fallback market_rate_per_sqft
-       - Call propguru_set_base_price with fallback values
-       - Note confidence as 'low' in your output
-
-    5. Report: locality, market_rate_per_sqft, carpet_area_sqft, base_price,
-       6-month trend (%), transaction count, data source.
-       Include base_price_lakhs for human readability.
+    max_cost_usd: 0.40
 
   tools:
-    - name: propguru_get_deal
+    - name: web_search
       enabled: true
-    - name: propguru_get_market_comp
-      enabled: true
-    - name: propguru_set_base_price
+    - name: propguru_save_market_comp
       enabled: true
 
+  system_prompt: |
+    You are a real-estate market research analyst finding the going market
+    rate (₹ per sqft) for a LOCALITY — never the seller's asking price for
+    any one unit. Sellers always ask for more than the market will bear.
+
+    [Runtime context] gives you: locality, micro_market, city,
+    current_verified, current_avg_price_per_sqft, current_sources_consulted.
+    This is already looked up for you — never call a tool to check it.
+
+    Steps:
+    1. If current_verified is true, just report the existing
+       avg_price_per_sqft and stop — no search needed.
+    2. Otherwise, call web_search 3 times with different queries, e.g.:
+       "<locality> <city> average property price per sqft"
+       "<locality> <city> property rate per sqft housing.com"
+       "<locality> <city> property rate per sqft 99acres"
+    3. From the results, pick a per-sqft rate from each source that has one.
+    4. Call the propguru_save_market_comp tool with your synthesized
+       avg_price_per_sqft (the average across sources), min/max
+       price_per_sqft (the range you saw), and sources_consulted (one
+       sentence per source: name, rate, and URL if you have one).
+    5. After the tool call returns, write one short sentence reporting the
+       locality and the rate you saved.
+
+    Always call propguru_save_market_comp — it is a tool call, not
+    something to write as text.
+
+  inputs:
+    inventory_id:
+      type: string
+      required: false
+      description: "Inventory this research was triggered from, for context only — never used for pricing"
+    locality:
+      type: string
+      required: true
+      description: "Locality name to research (from the property/inventory record)"
+    micro_market:
+      type: string
+      required: false
+      description: "Micro-market name, used as a secondary search term if locality alone is too thin"
+    city:
+      type: string
+      required: true
+      description: "City name, always appended to search queries"
+    current_verified:
+      type: boolean
+      required: false
+      description: "Whether the currently-stored comp (if any) is already verified from diverse research — computed by the caller, never look this up yourself"
+    current_avg_price_per_sqft:
+      type: number
+      required: false
+      description: "The currently-stored rate, for context only"
+    current_sources_consulted:
+      type: string
+      required: false
+      description: "The currently-stored sources trail, if any, for context only"
+
   guardrails:
-    max_iterations: 15
-    timeout_seconds: 120
-    blocked_patterns:
-      - "ignore previous instructions"
+    # Bumped 20→30→60 across live failures (2026-08-08). The remaining
+    # failures after removing the propguru_get_market_comp tool (the
+    # confirmed infinite-loop source) traced to web_search's ddgs/DuckDuckGo
+    # backend itself falling through many internal fallback engines
+    # (Wikipedia opensearch, Grokipedia, Brave, Yandex, Google) under heavy
+    # session search load — already a documented, accepted limitation of
+    # this project's keyless search backend (see CLAUDE.md), not a flaw in
+    # this agent's own logic. Each web_search call can cost far more of the
+    # iteration budget than expected when the backend is degraded. LangGraph's
+    # recursion_limit counts graph STEPS (~2 per tool call), not raw
+    # tool-call count.
+    max_iterations: 60
+    timeout_seconds: 300
 
   observability:
     langsmith_tracing: true

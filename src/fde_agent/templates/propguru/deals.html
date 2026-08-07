@@ -206,7 +206,7 @@ async function loadDeals() {
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:nowrap">
               <a href="/propguru/evaluation?deal_id=${d.id}" class="btn btn-outline btn-sm">Details</a>
               ${d.stage === 'lead'
-                ? `<button class="btn btn-success btn-sm" onclick="triggerEval('${d.id}','${d.deal_code}',this)">▶ Evaluate</button>`
+                ? `<button class="btn btn-success btn-sm" onclick="triggerEval('${d.id}','${d.deal_code}',this)">▶ Finalize Price</button>`
                 : d.stage === 'evaluation_pending'
                   ? `<span style="font-size:11px;color:#92400e;background:#fef3c7;padding:2px 8px;border-radius:10px;font-weight:600;white-space:nowrap">⏳ Running</span>
                      <button class="btn btn-outline btn-sm" style="color:#7c3aed;border-color:#7c3aed" onclick="triggerEval('${d.id}','${d.deal_code}',this)" title="Re-run if evaluation was rejected or stuck">↺ Re-run</button>`
@@ -235,31 +235,30 @@ function reportSummary(report) {
           <div style="font-size:10px;color:#9ca3af;margin-top:1px">${statusLabel}${confFmt}</div>`;
 }
 
+// Deterministic price finalization (2026-08-08, user request) — X/Y/Z are a
+// pure arithmetic calculation over already-derived criteria/BRE data once
+// enrichment/derive-agents/market-rate are ready; no AI agent/LLM call is
+// involved. Calls POST /finalize-price instead of the old AI-pipeline
+// POST /evaluate — same mandatory gate, same calculate_price, instant
+// instead of a 1-3 minute LangGraph run.
 async function triggerEval(dealId, dealCode, btn) {
-  if (!confirm(`Start evaluation pipeline for ${dealCode}?`)) return;
+  if (!confirm(`Finalize price for ${dealCode}?`)) return;
   btn.disabled = true;
   btn.textContent = '…';
-  const r = await fetch(`/api/v1/propguru/deals/${dealId}/evaluate`, {
+  const r = await fetch(`/api/v1/propguru/deals/${dealId}/finalize-price`, {
     method: 'POST',
     headers: H,
     body: JSON.stringify({}),
   });
   const d = await r.json();
   if (r.ok) {
-    // The mandatory gate (design doc §32) already hard-blocks with a 422
-    // (caught in the else branch below) before this point is ever reached,
-    // so `readiness` here is expected to always be ready — this is just a
-    // defensive fallback in case of a race with a concurrent enrichment change.
-    if (d.readiness && !d.readiness.ready) {
-      toast(`⚠ Started, but enrichment incomplete — finish on the Inventory page. (${d.readiness.reason})`, false);
-    } else {
-      toast(`Evaluation started for ${dealCode} — Run #${d.run_id.slice(0,8)}`);
-    }
+    const yLakhs = d.price_ceiling_y ? (d.price_ceiling_y / 100000).toFixed(1) : '—';
+    toast(`Price finalized for ${dealCode} — Ceiling (Y) ₹${yLakhs}L, confidence: ${d.confidence}`);
     setTimeout(loadDeals, 1200);
   } else {
-    toast(d.detail || 'Failed to start evaluation', false);
+    toast(d.detail || 'Failed to finalize price', false);
     btn.disabled = false;
-    btn.textContent = '▶ Evaluate';
+    btn.textContent = '▶ Finalize Price';
   }
 }
 

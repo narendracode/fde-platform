@@ -103,7 +103,67 @@ def propguru_get_market_comp(locality: str) -> str:
                 "transaction_count_6m": comp["transaction_count_6m"],
                 "data_source": comp["data_source"],
                 "as_of_date": comp["as_of_date"],
+                # verified=false means this is a seed-time PLACEHOLDER estimate
+                # (design doc §11 Phase 4 — sometimes literally one unit's own
+                # asking price ÷ an assumed area), not real market data. If
+                # false, you should still research and call
+                # propguru_save_market_comp — do not treat an unverified
+                # number as a reason to skip research.
+                "verified": comp.get("verified", False),
+                "sources_consulted": comp.get("sources_consulted"),
             },
+            indent=2,
+        )
+
+
+@tool
+def propguru_save_market_comp(
+    locality: str,
+    avg_price_per_sqft: float,
+    sources_consulted: str,
+    property_type: str = "apartment",
+    min_price_per_sqft: float | None = None,
+    max_price_per_sqft: float | None = None,
+    price_trend_6m_pct: float | None = None,
+) -> str:
+    """Save a researched market rate for a locality, from DIVERSE independent
+    web sources — never from the seller's/customer's own asking price for the
+    specific unit being evaluated (a seller always has an incentive to ask
+    for more; the market rate must be independent of any one deal).
+
+    This marks the comp 'verified' — Propguru's price-finalization step
+    refuses to compute a price from an unverified (placeholder) comp, so
+    this is a required step before that can succeed for a new locality.
+
+    Args:
+        locality: Locality name (match the property record exactly)
+        avg_price_per_sqft: Your synthesized average rate across all sources consulted
+        sources_consulted: Plain-English trail of what you actually checked, e.g.
+            "99acres (₹19,500/sqft avg), housing.com (₹21,000/sqft avg), magicbricks
+            (₹20,200/sqft avg), general web search (2 more listings, ₹18,800-22,000/sqft)
+            — 4 independent sources, converged around ₹19,500-21,000/sqft, median ₹20,200"
+        property_type: 'apartment' or 'independent_house' (default 'apartment')
+        min_price_per_sqft: Lowest credible rate seen across sources (optional)
+        max_price_per_sqft: Highest credible rate seen across sources (optional)
+        price_trend_6m_pct: 6-month price trend percentage if you found one (optional)
+    """
+    with _client() as c:
+        resp = c.post(
+            "/api/v1/propguru/market-comps/research",
+            json={
+                "locality": locality,
+                "property_type": property_type,
+                "avg_price_per_sqft": avg_price_per_sqft,
+                "min_price_per_sqft": min_price_per_sqft,
+                "max_price_per_sqft": max_price_per_sqft,
+                "price_trend_6m_pct": price_trend_6m_pct,
+                "sources_consulted": sources_consulted,
+            },
+        )
+        if resp.status_code not in (200, 201):
+            return json.dumps({"error": f"Failed to save market comp: {resp.text}"})
+        return json.dumps(
+            {"success": True, "locality": locality, "avg_price_per_sqft": avg_price_per_sqft},
             indent=2,
         )
 

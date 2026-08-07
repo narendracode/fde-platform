@@ -25,7 +25,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fde_agent.agent.propguru_society_location import resolve_location
 from fde_agent.api.dependencies import verify_api_key
-from fde_agent.api.routes.propguru.evaluation import pre_evaluate
+from fde_agent.api.routes.propguru.evaluation import (
+    _bhk_default_carpet_sqft,
+    _bhk_value_from_bhk_name,
+    pre_evaluate,
+)
 from fde_agent.api.routes.propguru.master import get_or_create_cp_anchor
 from fde_agent.db.models import (
     Agent,
@@ -1286,6 +1290,23 @@ async def create_deal_from_inventory(
     except Exception:
         pass  # never let a geocoding failure block deal creation
 
+    # Carpet area: real mirror value first; if genuinely unknown (the exact
+    # gap that once left a property with carpet_area_sqft=None entirely and
+    # a silent ₹0 base_price — see design doc's Amoda 2 incident), fall back
+    # to the Ops-editable BHK-default table instead of leaving it null.
+    # Always analyst-correctable afterward via PATCH /properties, same as
+    # every other field here — carpet_area_source just tracks how confident
+    # this starting value is.
+    carpet_area_sqft = ref.unit_size_sqft
+    carpet_area_source = "mirror" if carpet_area_sqft else None
+    if not carpet_area_sqft:
+        fallback_sqft = await _bhk_default_carpet_sqft(
+            session, _bhk_value_from_bhk_name(ref.bhk_name)
+        )
+        if fallback_sqft:
+            carpet_area_sqft = fallback_sqft
+            carpet_area_source = "bhk_default"
+
     prop = PropguruProperty(
         property_code=_property_code_for(inventory_id),
         address_line1=_address_line1_for(ref),
@@ -1303,7 +1324,8 @@ async def create_deal_from_inventory(
         # unit_size_id were never synced at all). Both now come straight from
         # MySQL's own deterministic columns via the mirror, not a guess.
         bedrooms=_bedrooms_from_bhk_name(ref.bhk_name),
-        carpet_area_sqft=ref.unit_size_sqft,
+        carpet_area_sqft=carpet_area_sqft,
+        carpet_area_source=carpet_area_source,
         latitude=lat,
         longitude=lon,
         geocode_precision=geocode_precision,

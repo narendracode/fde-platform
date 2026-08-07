@@ -257,6 +257,13 @@ class TestComputePriceAnchorIssue:
         assert _compute_price_anchor_issue(92_927_855, None) is None
         assert _compute_price_anchor_issue(92_927_855, 0) is None
 
+    def test_implausibly_low_asking_price_ignored(self):
+        # Live incident 2026-08-08 (DEAL-YNLQ0582): a real
+        # initial_customer_asking_price of ₹25 (a CRM data-entry artifact)
+        # would otherwise have produced a nonsensical "625,799% above
+        # asking" flag.
+        assert _compute_price_anchor_issue(15_644_992.0, 25.0) is None
+
     def test_no_y_passes(self):
         assert _compute_price_anchor_issue(None, 40_000_000) is None
         assert _compute_price_anchor_issue(0, 40_000_000) is None

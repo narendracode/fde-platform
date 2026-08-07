@@ -309,24 +309,26 @@
       <div class="lc-step">
         <div class="lc-box">
           <div class="lc-badge lc-badge-lead">Step 1</div>
-          <div class="lc-who">Deal Manager</div>
-          <div class="lc-label">Deal created → ready</div>
-          <div class="lc-desc">Deterministic criteria are scored automatically the moment a deal is created, unlocking Vastu/Reputation scoring below. "▶ Run AI Evaluation" then queues the AI pipeline.</div>
+          <div class="lc-who">Deal Manager + 🤖 Derive Agents</div>
+          <div class="lc-label">Prepare the data</div>
+          <div class="lc-desc">
+            Deterministic property/location criteria score automatically at deal creation.
+            Run enrichment, the 6 derive agents (Amenities, Society Facilities, Vastu, Builder/Society/Water
+            Reputation), and <strong>🔎 Research Market Rate</strong> below — each is a standalone,
+            one-off AI research step, not part of any automatic pipeline.
+          </div>
         </div>
       </div>
 
       <div class="lc-step">
         <div class="lc-box">
           <div class="lc-badge lc-badge-running">Step 2</div>
-          <div class="lc-who">🤖 AI Agents (automated)</div>
-          <div class="lc-label">Pipeline Runs</div>
+          <div class="lc-who">📐 Deterministic Calculation</div>
+          <div class="lc-label">Finalize Price</div>
           <div class="lc-desc">
-            5 agents run in sequence:<br>
-            <strong>Data Collector</strong> — reads property attributes, scores 10 criteria<br>
-            <strong>Market Analyst</strong> — fetches locality comps, sets base price<br>
-            <strong>Scorer</strong> — scores 20 location &amp; amenity criteria<br>
-            <strong>Vastu Scorer</strong> — scores Vastu compliance (CRIT-031) from knowledge base<br>
-            <strong>Evaluator</strong> — calculates price, raises approval request
+            "▶ Finalize Price" is a pure arithmetic calculation over the criteria/BRE data prepared
+            in Step 1 — no AI agent decides the price. A criterion or rule with no real supporting
+            data is excluded, never guessed. Instant, not a multi-minute pipeline run.
           </div>
         </div>
       </div>
@@ -337,7 +339,7 @@
           <div class="lc-who">👤 Analyst (you)</div>
           <div class="lc-label">Review &amp; Decide</div>
           <div class="lc-desc">
-            Review AI-recommended price, score breakdown, and reasoning.<br>
+            Review the recommended price, score breakdown, and the ⓘ full calculation detail.<br>
             Optionally use <strong>✦ Refine with AI</strong> to correct individual scores before deciding.
           </div>
         </div>
@@ -357,14 +359,16 @@
           <div class="lc-badge lc-badge-ng">✗ Reject</div>
           <div class="lc-who">Outcome B</div>
           <div class="lc-label">Re-evaluate</div>
-          <div class="lc-desc">Report is rejected. Manager can re-trigger the AI pipeline with updated inputs.</div>
+          <div class="lc-desc">Report is rejected. Manager can re-finalize the price (deterministic) with updated inputs.</div>
         </div>
       </div>
 
     </div>
   </div>
 
-  <!-- Run status bar (shown while pipeline runs) -->
+  <!-- Run status bar (legacy — no longer shown by the deterministic finalize-
+       price flow, which completes instantly with no polling needed; kept
+       for the still-available backend AI-pipeline path, POST /evaluate). -->
   <div class="run-status" id="run-status">
     <span class="spinner"></span>
     <span id="run-status-text">AI evaluation pipeline running…</span>
@@ -386,7 +390,7 @@
       </div>
 
       <div class="eval-origin">
-        <span class="chip chip-ai">🤖 AI Evaluation</span>
+        <span class="chip chip-ai">📐 Deterministic Pricing</span>
         <span class="chip chip-analyst" id="rpt-refined-chip" style="display:none">👤 Analyst Refined</span>
       </div>
 
@@ -454,12 +458,13 @@
         <div id="bre-list"></div>
       </div>
 
-      <!-- Mandatory pre-flight checklist (design doc §32) — enrichment + all 6
-           derive agents must be attempted before Run AI Evaluation is allowed.
-           Only populated/shown while the report is prepared but not yet run
+      <!-- Mandatory pre-flight checklist (design doc §32, extended 2026-08-08
+           with a verified market rate) — enrichment + all 6 derive agents +
+           market rate must be ready before Finalize Price is allowed. Only
+           populated/shown while the report is prepared but not yet finalized
            (see renderReadinessChecklist). -->
       <div class="bre-panel" id="readiness-panel" style="display:none">
-        <div class="bre-panel-title">☑ Before You Run AI Evaluation</div>
+        <div class="bre-panel-title">☑ Before You Finalize Price</div>
         <div id="readiness-list"></div>
       </div>
 
@@ -469,9 +474,9 @@
         <button class="btn-open-refine" id="refine-btn"  onclick="openRefineCanvas()" style="display:none">✦ Refine with AI</button>
         <button class="btn btn-outline"  id="rerun-btn"
                 style="display:none;color:#7c3aed;border-color:#7c3aed"
-                onclick="rerunEvaluation()">↺ Re-run Evaluation</button>
+                onclick="rerunEvaluation()">↺ Re-run</button>
         <button class="btn btn-primary" id="run-ai-btn" style="display:none"
-                onclick="startAiFromReport()">▶ Run AI Evaluation</button>
+                onclick="startAiFromReport()">▶ Finalize Price</button>
         <span id="action-hint" style="color:#9ca3af;font-size:12px;margin-left:6px">Approval locks the price and advances the deal</span>
       </div>
     </div>
@@ -858,7 +863,7 @@ async function selectDeal(dealId, { scroll = false } = {}) {
     } else if (stage === 'lead') {
       emptyEl.textContent = `Could not prepare an evaluation report for ${code}. Try re-selecting the deal, or check the deal's property has locality/carpet area set.`;
     } else if (['evaluation_done', 'listed', 'sold'].includes(stage)) {
-      emptyEl.innerHTML = `<strong>${code}</strong> is in <em>${stage}</em> stage but has no evaluation report on record — it was likely advanced to this stage manually or via seed data, bypassing the AI pipeline. To generate a report, the deal stage would need to be reset to <em>lead</em> first.`;
+      emptyEl.innerHTML = `<strong>${code}</strong> is in <em>${stage}</em> stage but has no evaluation report on record — it was likely advanced to this stage manually or via seed data, bypassing price finalization. To generate a report, the deal stage would need to be reset to <em>lead</em> first.`;
     } else {
       emptyEl.textContent = `No evaluation report found for ${code}.`;
     }
@@ -892,39 +897,43 @@ async function autoPrepareEvaluation(dealId, scroll) {
   }
 }
 
-// Second step, from the report panel once it's been prepared — starts the
-// actual AI pipeline (trigger_evaluation, which internally reuses the report
-// pre-evaluate already created rather than making a new one).
+// Second step, from the report panel once it's been prepared — finalizes
+// the price deterministically (no AI agent — user request 2026-08-08:
+// "the evaluation is arithmetic calculation... it should not be left for
+// AI agent to do the evaluation").
 function startAiFromReport() {
   if (!_currentDeal) return;
   triggerEval(_currentDeal.id, _currentDeal.deal_code, document.getElementById('run-ai-btn'));
 }
 
+// Deterministic price finalization — calls POST /finalize-price (pure
+// arithmetic over already-derived criteria/BRE data, computed instantly,
+// no LangGraph pipeline, no polling needed since the result is ready the
+// moment the call returns). Replaces the old AI-pipeline trigger; the
+// backend AI path (POST /evaluate) still exists, unmodified, for anyone who
+// wants an LLM-narrated version, but is no longer wired to any button here.
 async function triggerEval(dealId, dealCode, btn) {
-  if (!confirm(`Start AI evaluation pipeline for ${dealCode}?\n\nThis computes the recommended price from whatever criteria have real data (~1–3 min). Excluded/missing criteria won't affect the price.`)) return;
+  if (!confirm(`Finalize price for ${dealCode}?\n\nThis computes X/Y/Z from whatever criteria/BRE data have real support — instant, deterministic, no AI agent involved. Excluded/missing criteria won't affect the price.`)) return;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span>';
 
-  const r = await fetch(`/api/v1/propguru/deals/${dealId}/evaluate`, {
+  const r = await fetch(`/api/v1/propguru/deals/${dealId}/finalize-price`, {
     method: 'POST', headers: H, body: JSON.stringify({}),
   });
   const d = await r.json();
   if (r.ok) {
-    // Phase 10 readiness gate (design doc §5.1.1/§11/§12.2) — non-strict by
-    // default, so evaluation still proceeds; this is the informational warning.
-    if (d.readiness && !d.readiness.ready) {
-      toast(`⚠ Started, but enrichment incomplete — see the Inventory page. (${d.readiness.reason})`, false);
-    } else {
-      toast(`Pipeline started — Run ${d.run_id.slice(0,8)}`);
-    }
-    showRunStatus('AI evaluation pipeline running… (typically 2–5 minutes)');
+    const yLakhs = d.price_ceiling_y ? (d.price_ceiling_y / 100000).toFixed(1) : '—';
+    toast(`Price finalized — Ceiling (Y) ₹${yLakhs}L, confidence: ${d.confidence}`);
     await refreshCurrentDeal();
-    _pollTimer = setInterval(() => pollForReport(dealId), 5000);
+    const er = await fetch(`/api/v1/propguru/deals/${dealId}/evaluation`, { headers: H });
+    if (er.ok) {
+      _currentReport = await er.json();
+      await renderReport(_currentReport);
+    }
   } else {
-    toast(d.detail || 'Failed to start evaluation', false);
+    toast(d.detail || 'Failed to finalize price', false);
     btn.disabled = false;
-    btn.innerHTML = btn.id === 'rerun-btn' ? '↺ Re-run Evaluation'
-      : btn.id === 'run-ai-btn' ? '▶ Run AI Evaluation' : '▶ Evaluate';
+    btn.innerHTML = btn.id === 'rerun-btn' ? '↺ Re-run' : '▶ Finalize Price';
   }
 }
 
@@ -1010,21 +1019,21 @@ async function renderReport(report) {
     refineBtn.style.display  = 'none';
     runAiBtn.style.display   = 'none';
     rerunBtn.style.display   = 'inline-flex';
-    actionHint.textContent   = 'Re-run will start a fresh AI evaluation pipeline for this deal.';
+    actionHint.textContent   = 'Re-run recomputes the price deterministically from current data.';
   } else if (!report.price_ceiling_y) {
     // Prepared (deterministic scores present, report.status is still 'draft')
-    // but the AI pipeline hasn't produced a price yet — nothing to
-    // approve/reject/refine. All 6 derive agents (DERIVE_SCORERS) should be
+    // but price hasn't been finalized yet — nothing to approve/reject/
+    // refine. All 6 derive agents + market rate (DERIVE_SCORERS) should be
     // run below — the pre-flight checklist (renderReadinessChecklist) shows
     // exactly what's missing and disables run-ai-btn until they're done;
-    // this is the mandatory gate into the actual AI run (design doc §32).
+    // this is the mandatory gate into calculate_price (design doc §32).
     actionRow.style.display  = 'flex';
     approveBtn.style.display = 'none';
     rejectBtn.style.display  = 'none';
     refineBtn.style.display  = 'none';
     rerunBtn.style.display   = 'none';
     runAiBtn.style.display   = 'inline-flex';
-    actionHint.textContent   = 'Complete the checklist above, then run the AI pipeline to compute price.';
+    actionHint.textContent   = 'Complete the checklist above, then finalize the price (instant, deterministic).';
   } else {
     actionRow.style.display  = 'flex';
     approveBtn.style.display = '';
@@ -1080,14 +1089,38 @@ async function renderReadinessChecklist(groups) {
     } catch (e) { /* fail open — server-side gate is authoritative regardless */ }
   }
 
-  const allRows = enrichmentRow ? [enrichmentRow, ...rows] : rows;
+  // Market rate (added 2026-08-08) — a verified, diversely-researched comp
+  // is required before Finalize Price (see _check_evaluation_readiness).
+  // Fetched client-side purely for the checklist display; the server-side
+  // gate is authoritative regardless of what this shows.
+  let marketRateRow = null;
+  if (prop.locality) {
+    try {
+      const cr = await fetch(`/api/v1/propguru/market-comps?locality=${encodeURIComponent(prop.locality)}`, { headers: H });
+      if (cr.ok) {
+        const comps = await cr.json();
+        const comp = comps[0];
+        marketRateRow = { label: 'Market Rate', ready: !!(comp && comp.verified), isMarketRate: true };
+      } else {
+        marketRateRow = { label: 'Market Rate', ready: false, isMarketRate: true };
+      }
+    } catch (e) { marketRateRow = { label: 'Market Rate', ready: false, isMarketRate: true }; }
+  }
+
+  const allRows = [enrichmentRow, marketRateRow, ...rows].filter(Boolean);
   const allReady = allRows.every(r => r.ready);
 
   panel.style.display = 'block';
   document.getElementById('readiness-list').innerHTML = allRows.map(r => `
-    <div class="bre-item">
-      <span style="color:${r.ready ? '#16a34a' : '#dc2626'};font-weight:700">${r.ready ? '✓' : '○'}</span>
-      ${r.label}${!r.ready && r.reason ? ` <span class="bre-condition">— ${r.reason}</span>` : ''}
+    <div class="bre-item" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <span><span style="color:${r.ready ? '#16a34a' : '#dc2626'};font-weight:700">${r.ready ? '✓' : '○'}</span>
+      ${r.label}${!r.ready && r.reason ? ` <span class="bre-condition">— ${r.reason}</span>` : ''}</span>
+      ${!r.ready && r.isMarketRate
+        ? `<span style="display:flex;gap:6px;white-space:nowrap">
+             <button class="btn btn-outline" style="font-size:11px;padding:3px 10px" onclick="researchMarketRate(this)">🔎 Research</button>
+             <button class="btn btn-outline" style="font-size:11px;padding:3px 10px" onclick="enterMarketRateManually()">✎ Enter Manually</button>
+           </span>`
+        : ''}
     </div>`).join('');
 
   runAiBtn.disabled = !allReady;
@@ -1118,8 +1151,12 @@ function renderFormulaWalkthrough(d) {
   const inr = v => v != null ? `₹${Number(v).toLocaleString('en-IN', {maximumFractionDigits:0})}` : '—';
   const lakh = v => v != null ? `₹${(v/100000).toFixed(2)}L` : '—';
   const rate = d.market_rate_per_sqft, area = d.carpet_area_sqft;
+  const areaSource = (d.carpet_area_info || {}).source;
+  const areaBadge = areaSource === 'bhk_default'
+    ? ' <span style="color:#d97706">(⚠ BHK-default fallback, not a confirmed real area — correct via PATCH /properties if known)</span>'
+    : '';
   const rateLine = (rate != null && area != null)
-    ? `${inr(rate)}/sqft &times; ${area} sqft = <strong>${lakh(d.base_price)}</strong> (Base Price)`
+    ? `${inr(rate)}/sqft &times; ${area} sqft${areaBadge} = <strong>${lakh(d.base_price)}</strong> (Base Price)`
     : `<strong>${lakh(d.base_price)}</strong> (Base Price — market rate/carpet area not both available)`;
   const premiumPct = d.price_premium_pct != null ? d.price_premium_pct.toFixed(2) : '—';
   const scoreFactorPct = d.score_factor != null ? (d.score_factor*100).toFixed(1) : '—';
@@ -1130,6 +1167,21 @@ function renderFormulaWalkthrough(d) {
     <div class="bd-formula-line">📈 <strong>Ceiling (Y)</strong> = Base Price × (1 + Score Factor × 35% premium)</div>
     <div class="bd-formula-line" style="margin-left:22px">${lakh(d.base_price)} × (1 + ${scoreFactorPct}% × 35%, i.e. +${premiumPct}% premium) → <strong>${lakh(d.price_ceiling_y)}</strong>${hasBreOnPrice ? ' (after BRE adjustments — see below)' : ''}</div>
     <div class="bd-formula-line">↔ <strong>Floor (X)</strong> = Y × (1 − 10%) = <strong>${lakh(d.price_floor_x)}</strong> &nbsp;·&nbsp; <strong>Listing Est. (Z)</strong> = Y × (1 + 20%) = <strong>${lakh(d.listing_price_z)}</strong></div>
+  </div>`;
+}
+
+// Market-rate provenance (added 2026-08-08, user request) — is base_price
+// built on a diversely-researched, verified rate (propguru-market-analyst)
+// or still an unverified seed-time placeholder (design doc §11 Phase 4)?
+function renderMarketRateInfo(info) {
+  if (!info) return '';
+  const verified = !!info.verified;
+  return `<div class="bd-anchors ${verified ? 'bd-anchors-ok' : 'bd-anchors-warn'}">
+    <div class="bd-anchors-title">${verified ? '✓' : '⚠'} Market Rate for ${info.locality}</div>
+    <div class="bd-anchor-row"><span>Rate used</span><span>₹${(info.avg_price_per_sqft||0).toLocaleString('en-IN')}/sqft
+      ${info.min_price_per_sqft && info.max_price_per_sqft ? ` (range ₹${info.min_price_per_sqft.toLocaleString('en-IN')}–₹${info.max_price_per_sqft.toLocaleString('en-IN')})` : ''}</span></div>
+    <div class="bd-anchor-row"><span>Status</span><span>${verified ? 'Verified — diverse sources researched' : 'NOT verified — seed-time placeholder estimate'}</span></div>
+    ${info.sources_consulted ? `<div style="margin-top:6px;font-size:11px;color:#6b7280">${info.sources_consulted}</div>` : ''}
   </div>`;
 }
 
@@ -1196,14 +1248,25 @@ async function loadPriceBreakdown(reportId) {
   </div>`;
 
   html += renderFormulaWalkthrough(d);
+  html += renderMarketRateInfo(d.market_rate_info);
   html += renderPriceAnchors(d.price_anchors);
 
   // Price/confidence-level BRE adjustments (not tied to a specific criterion)
   const priceApps = d.price_bre_applications || {};
   const priceAppRows = Object.entries(priceApps).flatMap(([scope, apps]) => apps.map(a => ({ scope, ...a })));
   if (priceAppRows.length) {
-    html += `<div class="bd-cat-title">⚖️ Price/Confidence-Level BRE Adjustments</div>`;
+    html += `<div class="bd-cat-title">⚖️ Price/Confidence-Level BRE Adjustments Applied</div>`;
     html += priceAppRows.map(a => `<div class="bd-bre-note"><strong>${a.scope}</strong> — ${a.rule_code}: ${a.effect_applied} (${a.condition_snapshot})</div>`).join('');
+  }
+
+  // "What was ignored" — every active BRE rule that was checked but did NOT
+  // match, so an analyst sees the full picture, not just what fired.
+  const notMatched = d.bre_rules_not_matched || [];
+  if (notMatched.length) {
+    html += `<div class="bd-cat-title" style="color:#9ca3af">⊘ BRE Rules Checked but Not Applicable (${notMatched.length})</div>
+      <div style="font-size:11px;color:#9ca3af;margin-bottom:10px">${notMatched.map(r =>
+        `${r.rule_code} (${r.name}) — condition "${r.condition_field} ${r.condition_operator}${r.condition_value != null ? ' ' + r.condition_value : ''}" not met`
+      ).join('<br>')}</div>`;
   }
 
   const byCat = {};
@@ -1446,18 +1509,104 @@ async function runManualScorer(btn, agentName) {
   pollManualScorerRun(d.run_id, btn, originalLabel);
 }
 
-function pollManualScorerRun(runId, btn, originalLabel) {
+// Trigger propguru-market-analyst (added 2026-08-08) — locality-scoped, not
+// report-scoped, so it builds its own extra_context rather than reusing
+// buildManualScorerContext. The agent has no tool to check the current comp
+// itself (that caused a real infinite-loop bug — see the agent YAML's
+// version history) — current_verified/current_avg_price_per_sqft/
+// current_sources_consulted are looked up here and injected directly.
+async function researchMarketRate(btn) {
+  if (!_currentDeal) return;
+  const prop = _currentDeal.property || {};
+  if (!prop.locality || !prop.city) { toast('Property has no locality/city set', false); return; }
+  btn.disabled = true;
+  const originalLabel = btn.innerHTML;
+  btn.innerHTML = '<span class="spinner"></span>';
+
+  let currentVerified = false, currentAvg = null, currentSources = null, microMarket = null;
+  try {
+    const cr = await fetch(`/api/v1/propguru/market-comps?locality=${encodeURIComponent(prop.locality)}`, { headers: H });
+    if (cr.ok) {
+      const comps = await cr.json();
+      const comp = comps[0];
+      if (comp) { currentVerified = !!comp.verified; currentAvg = comp.avg_price_per_sqft; currentSources = comp.sources_consulted; }
+    }
+  } catch (e) { /* fail open — agent treats missing context as "not verified" */ }
+  if (prop.source_inventory_id) {
+    try {
+      const ir = await fetch(`/api/v1/propguru/inventory/${prop.source_inventory_id}`, { headers: H });
+      if (ir.ok) { const inv = await ir.json(); microMarket = inv.micro_market_name || null; }
+    } catch (e) { /* optional context only */ }
+  }
+
+  const extra_context = {
+    inventory_id: prop.source_inventory_id || undefined,
+    locality: prop.locality,
+    micro_market: microMarket || undefined,
+    city: prop.city,
+    current_verified: currentVerified,
+    current_avg_price_per_sqft: currentAvg,
+    current_sources_consulted: currentSources,
+  };
+
+  const r = await fetch(`/api/v1/agents/propguru-market-analyst/run/async`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({ message: 'Research market rate for this locality.', extra_context }),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    toast(d.detail || 'Failed to start market rate research', false);
+    btn.disabled = false;
+    btn.innerHTML = originalLabel;
+    return;
+  }
+  toast(`Market rate research started — Run ${d.run_id.slice(0, 8)}`);
+  pollManualScorerRun(d.run_id, btn, originalLabel, 'Market rate researched');
+}
+
+// Manual fallback (added 2026-08-08) — an analyst who already knows the
+// going rate (or whose research agent run failed/is unavailable) can enter
+// it directly, same POST /market-comps/research upsert the agent uses, just
+// with sources_consulted honestly labeled as a manual entry rather than
+// agent research. Sets verified=true either way — a human's own knowledge
+// is exactly as trustworthy as the agent's diverse-source research.
+async function enterMarketRateManually() {
+  if (!_currentDeal) return;
+  const prop = _currentDeal.property || {};
+  if (!prop.locality) { toast('Property has no locality set', false); return; }
+  const rateStr = prompt(`Market rate for "${prop.locality}" (₹ per sqft):`);
+  if (rateStr === null) return;
+  const rate = parseFloat(rateStr);
+  if (!rate || rate <= 0) { toast('Enter a positive number', false); return; }
+  const source = prompt('Where did this rate come from? (shown to other analysts in the price breakdown)', '') || 'Manually entered by analyst, no source noted';
+
+  const r = await fetch(`/api/v1/propguru/market-comps/research`, {
+    method: 'POST', headers: H,
+    body: JSON.stringify({
+      locality: prop.locality,
+      avg_price_per_sqft: rate,
+      sources_consulted: `Manually entered: ${source}`,
+      data_source: 'analyst manual entry',
+    }),
+  });
+  const d = await r.json();
+  if (!r.ok) { toast(d.detail || 'Failed to save market rate', false); return; }
+  toast(`Market rate saved for ${prop.locality}`);
+  if (_currentReport) await loadScores(_currentReport.id);
+}
+
+function pollManualScorerRun(runId, btn, originalLabel, successMsg = 'Score saved') {
   const timer = setInterval(async () => {
     const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
     if (!r.ok) return;
     const run = await r.json();
     if (run.status === 'completed') {
       clearInterval(timer);
-      toast('Score saved');
+      toast(successMsg);
       if (_currentReport) await loadScores(_currentReport.id);
     } else if (run.status === 'failed' || run.status === 'cancelled') {
       clearInterval(timer);
-      toast(run.error || 'Scoring failed', false);
+      toast(run.error || 'Run failed', false);
       btn.disabled = false;
       btn.innerHTML = originalLabel;
     }

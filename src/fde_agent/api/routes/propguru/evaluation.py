@@ -26,6 +26,7 @@ from fde_agent.db.models import (
     Agent,
     AgentAction,
     AgentRun,
+    PropguruBhkDefaultSize,
     PropguruBreRule,
     PropguruBreRuleApplication,
     PropguruCityScore,
@@ -87,6 +88,38 @@ def normalize_score(score: float, scoring_type: str) -> float:
     return min(1.0, max(0.0, score))
 
 
+def _bhk_value_from_bhk_name(bhk_name: str | None) -> float | None:
+    """Pure — parses '3.5 BHK' -> 3.5 (kept as a float, unlike
+    inventory.py's _bedrooms_from_bhk_name which floors to a whole bedroom
+    count) — used to look up PropguruBhkDefaultSize, keyed by this exact
+    value so a 3.5 BHK gets a different fallback area than a 3 BHK. Lives
+    here (not inventory.py) so both inventory.py's create_deal_from_inventory
+    and this module's own pre_evaluate self-heal can import it without a
+    circular import (inventory.py already imports pre_evaluate from here)."""
+    if not bhk_name:
+        return None
+    match = re.match(r"\s*(\d+(?:\.\d+)?)", bhk_name)
+    if not match:
+        return None
+    return float(match.group(1))
+
+
+async def _bhk_default_carpet_sqft(session: AsyncSession, bhk_value: float | None) -> float | None:
+    """Look up the Ops-editable BHK-default fallback table (added 2026-08-08
+    — see PropguruBhkDefaultSize). Only ever consulted when neither the
+    mirror nor a confident enrichment scrape has a real area — the exact gap
+    that once left a property with carpet_area_sqft=None entirely and a
+    silent ₹0 base_price (the Amoda 2 / OWNER2403 incident)."""
+    if bhk_value is None:
+        return None
+    row = (
+        await session.execute(
+            select(PropguruBhkDefaultSize).where(PropguruBhkDefaultSize.bhk_value == bhk_value)
+        )
+    ).scalar_one_or_none()
+    return row.default_carpet_sqft if row else None
+
+
 # Found live 2026-08-08 (Birla Navya Amoda 2, unit 2403) — the price
 # calculation itself was internally consistent (score_factor, BRE, X/Y/Z
 # ordering all correct) but wildly disconnected from reality: base_price came
@@ -124,13 +157,30 @@ def _parse_inr_range(raw: str | None) -> dict[str, Any] | None:
     return {"low": round(min(values), 2), "high": round(max(values), 2), "raw": raw}
 
 
+# Found live 2026-08-08 — a real MySQL-mirrored inventory
+# (initial_customer_asking_price) had a value of literally ₹25, a CRM
+# data-entry artifact, not a real price. Comparing Y against it produced a
+# "625,799% above asking" ratio — technically correct arithmetic, but
+# actively confusing rather than informative. No genuine Indian residential
+# unit is priced below this floor, so a value under it is treated as
+# implausible/garbage, the same "don't trust obviously-bad data" discipline
+# used throughout this codebase (e.g. §31's found="" guardrail).
+_MIN_PLAUSIBLE_ASKING_PRICE = 100_000.0
+
+
 def _compute_price_anchor_comparison(
     price_ceiling_y: float | None, asking_price: float | None
 ) -> dict[str, Any] | None:
     """Pure — structured comparison of Y against the seller's real known
     asking price, for display. Returns None when there's no real anchor to
-    compare against (never fabricates one)."""
-    if not price_ceiling_y or price_ceiling_y <= 0 or not asking_price or asking_price <= 0:
+    compare against (never fabricates one) or the asking price itself is
+    implausibly low (a data-entry artifact, not a real price)."""
+    if (
+        not price_ceiling_y
+        or price_ceiling_y <= 0
+        or not asking_price
+        or asking_price < _MIN_PLAUSIBLE_ASKING_PRICE
+    ):
         return None
     ratio = price_ceiling_y / asking_price
     if ratio > 1.5:
@@ -376,6 +426,32 @@ async def pre_evaluate(
     ).scalar_one_or_none()
     if not prop:
         raise HTTPException(status_code=404, detail="Property not found for this deal")
+
+    # Carpet-area self-heal (2026-08-08) — same pattern as the geocoding
+    # self-heal further below: a property created before the BHK-default
+    # fallback existed (or whose mirror/enrichment genuinely never had a
+    # real area) can still be missing carpet_area_sqft entirely. Retried
+    # every pre_evaluate call, cheap once it succeeds (the column is simply
+    # already set and this is skipped) — never overwrites a real value.
+    if not prop.carpet_area_sqft and prop.source_inventory_id:
+        ref_for_area = (
+            await session.execute(
+                select(PropguruInventoryReference).where(
+                    PropguruInventoryReference.inventory_id == prop.source_inventory_id
+                )
+            )
+        ).scalar_one_or_none()
+        if ref_for_area:
+            fallback_sqft = ref_for_area.unit_size_sqft
+            source = "mirror"
+            if not fallback_sqft:
+                fallback_sqft = await _bhk_default_carpet_sqft(
+                    session, _bhk_value_from_bhk_name(ref_for_area.bhk_name)
+                )
+                source = "bhk_default"
+            if fallback_sqft:
+                prop.carpet_area_sqft = fallback_sqft
+                prop.carpet_area_source = source
 
     # ── Fetch all active criteria keyed by criterion_code ─────────────────────
     all_criteria = (
@@ -1194,6 +1270,17 @@ async def calculate_price(
                         "initial_customer_asking_price": ref_for_bre.initial_customer_asking_price,
                         "total_floor": ref_for_bre.total_floor,
                         "floor_number": ref_for_bre.floor_number,
+                        # Added 2026-08-08 (design doc §35's mirror columns
+                        # were never wired into bre_context before) — real,
+                        # deterministic legal/registry facts, not scored by
+                        # any existing criterion, so a BRE rule on these
+                        # doesn't double-count anything score_factor already
+                        # weighs in. Missing/null values evaluate to "not
+                        # met" (fail-open), same as every other bre_context
+                        # field — see propguru_bre.rule_condition_met.
+                        "registry_status_name": ref_for_bre.registry_status_name,
+                        "registry_maxima": ref_for_bre.registry_maxima,
+                        "last_registry_year": ref_for_bre.last_registry_year,
                     }
                 )
 
@@ -1407,6 +1494,43 @@ async def get_price_breakdown(
         "listing_ranges": listing_ranges,
     }
 
+    # Market-rate provenance (user request 2026-08-08) — is base_price built
+    # on a diversely-researched, verified rate, or still an unverified
+    # placeholder (design doc §11 Phase 4)? Shown explicitly rather than
+    # leaving the analyst to infer trustworthiness from the number alone.
+    market_rate_info: dict[str, Any] | None = None
+    if prop_for_anchors and prop_for_anchors.locality:
+        comp_for_display = (
+            await session.execute(
+                select(PropguruMarketComp).where(
+                    PropguruMarketComp.locality == prop_for_anchors.locality
+                )
+            )
+        ).scalar_one_or_none()
+        if comp_for_display:
+            market_rate_info = {
+                "locality": comp_for_display.locality,
+                "avg_price_per_sqft": comp_for_display.avg_price_per_sqft,
+                "min_price_per_sqft": comp_for_display.min_price_per_sqft,
+                "max_price_per_sqft": comp_for_display.max_price_per_sqft,
+                "verified": comp_for_display.verified,
+                "sources_consulted": comp_for_display.sources_consulted,
+                "data_source": comp_for_display.data_source,
+            }
+
+    # Carpet-area provenance — "mirror" (real data) vs. "bhk_default" (the
+    # 2026-08-08 fallback table) vs. "analyst" (manual correction), so a
+    # BHK-default-derived price is never mistaken for one built on a
+    # confirmed real area.
+    carpet_area_info = (
+        {
+            "carpet_area_sqft": prop_for_anchors.carpet_area_sqft,
+            "source": prop_for_anchors.carpet_area_source,
+        }
+        if prop_for_anchors
+        else None
+    )
+
     scores = (
         (
             await session.execute(
@@ -1463,6 +1587,34 @@ async def get_price_breakdown(
             "condition_snapshot": a.condition_snapshot,
             "effect_applied": a.effect_applied,
         }
+
+    # "What was ignored" for BRE (user request 2026-08-08) — every ACTIVE
+    # rule that was evaluated but did NOT match, so an analyst can see not
+    # just what adjusted the price but what was checked and found not
+    # applicable. Computed as the complement of "rules with an application
+    # row for this report" against "all active rules" — application rows
+    # are recomputed fresh on every calculate_price call (design doc §6.4),
+    # so this is always in sync with the report's current state without
+    # rebuilding bre_context here (which would risk a second, drifting copy
+    # of calculate_price's own context-assembly logic).
+    all_active_rules = (
+        (await session.execute(select(PropguruBreRule).where(PropguruBreRule.is_active == True)))
+        .scalars()
+        .all()
+    )
+    fired_rule_ids = {a.rule_id for a in applications if a.rule_id}
+    bre_rules_not_matched = [
+        {
+            "rule_code": r.rule_code,
+            "name": r.name,
+            "scope": r.scope,
+            "condition_field": r.condition_field,
+            "condition_operator": r.condition_operator,
+            "condition_value": r.condition_value,
+        }
+        for r in all_active_rules
+        if r.id not in fired_rule_ids
+    ]
 
     apps_by_score_scope: dict[str, list[dict]] = {}
     apps_by_price_scope: dict[str, list[dict]] = {
@@ -1556,7 +1708,10 @@ async def get_price_breakdown(
         "total_criteria": len(all_criteria),
         "criteria": rows,
         "price_bre_applications": apps_by_price_scope,
+        "bre_rules_not_matched": bre_rules_not_matched,
         "price_anchors": price_anchors,
+        "market_rate_info": market_rate_info,
+        "carpet_area_info": carpet_area_info,
     }
 
 

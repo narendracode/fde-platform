@@ -30,6 +30,7 @@ from fde_agent.agent.tools.propguru.evaluation import (
     propguru_get_market_comp,
     propguru_propose_evaluation,
     propguru_save_evaluation_score,
+    propguru_save_market_comp,
     propguru_score_proximity,
     propguru_set_base_price,
 )
@@ -117,6 +118,7 @@ _TOOL_REGISTRY: dict[str, BaseTool] = {
     "propguru_list_deals": propguru_list_deals,
     "propguru_get_criteria": propguru_get_criteria,
     "propguru_get_market_comp": propguru_get_market_comp,
+    "propguru_save_market_comp": propguru_save_market_comp,
     "propguru_create_evaluation_report": propguru_create_evaluation_report,
     "propguru_save_evaluation_score": propguru_save_evaluation_score,
     "propguru_calculate_price": propguru_calculate_price,
