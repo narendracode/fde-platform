@@ -1,0 +1,292 @@
+{% extends "base.html" %}
+{% block title %}Forecast — E902AI{% endblock %}
+
+{% block head_extra %}
+  <style>
+    .main { max-width: 1200px; margin: 0 auto; padding: 24px 28px; }
+    h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+    .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 24px; line-height: 1.5; }
+    .card { background: #fff; border-radius: 10px; padding: 22px;
+            box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 1px solid #e5e7eb;
+            margin-bottom: 20px; }
+    .card-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+    .card-desc { font-size: 13px; color: #6b7280; margin-bottom: 16px; line-height: 1.5; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 18px;
+           border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+           border: none; transition: opacity .15s; }
+    .btn:hover:not(:disabled) { opacity: .85; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: #7c3aed; color: #fff; }
+    .btn-outline { background: #fff; color: #1a1a2e; border: 1px solid #d1d5db; }
+    .btn-sm { padding: 5px 12px; font-size: 12px; }
+    .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.4);
+               border-top-color: #fff; border-radius: 50%; animation: spin .6s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #toast { position: fixed; bottom: 24px; right: 24px; background: #1a1a2e; color: white;
+             padding: 10px 18px; border-radius: 8px; font-size: 13px; display: none;
+             box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 999; }
+    .trigger-row { display: flex; align-items: flex-end; gap: 14px; flex-wrap: wrap; }
+    .form-group label { display: block; font-size: 11px; font-weight: 700; color: #374151;
+                         text-transform: uppercase; letter-spacing: .4px; margin-bottom: 5px; }
+    .form-group select, .form-group input { padding: 8px 12px; border: 1px solid #d1d5db;
+      border-radius: 6px; font-size: 14px; }
+    .form-group select { min-width: 240px; }
+    .form-group input[type=number] { width: 90px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; padding: 6px 10px; font-size: 10px; font-weight: 700; color: #9ca3af;
+         text-transform: uppercase; background: #fafafa; border-bottom: 1px solid #f3f4f6; }
+    td { padding: 7px 10px; border-bottom: 1px solid #f9fafb; }
+    .table-wrap { border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; overflow-x: auto; }
+    .empty-row { color: #9ca3af; text-align: center; padding: 20px; font-size: 13px; }
+    .run-row { cursor: pointer; }
+    .run-row:hover { background: #faf5ff; }
+    .run-row.selected { background: #ede9fe; }
+    .badge { font-size: 10px; padding: 2px 7px; border-radius: 8px; font-weight: 700; }
+    .badge-baseline_ready { background: #dcfce7; color: #16a34a; }
+    .badge-pending { background: #f3f4f6; color: #6b7280; }
+    .badge-failed { background: #fee2e2; color: #dc2626; }
+    .badge-running { background: #fef3c7; color: #92400e; }
+    .badge-review { background: #fef3c7; color: #92400e; }
+    .badge-approved { background: #dcfce7; color: #16a34a; }
+    .badge-auto_approved { background: #f3f4f6; color: #6b7280; }
+    .badge-rejected { background: #fee2e2; color: #dc2626; }
+    .badge-grader-pass { background: #dcfce7; color: #16a34a; }
+    .badge-grader-fail { background: #fee2e2; color: #dc2626; }
+    .conf-high { color: #16a34a; font-weight: 700; }
+    .conf-medium { color: #d97706; font-weight: 700; }
+    .conf-low { color: #dc2626; font-weight: 700; }
+    .reasoning-cell { max-width: 320px; color: #6b7280; font-size: 11.5px; }
+    .pagination { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12.5px; }
+    .filter-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .filter-row input { padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; width: 160px; }
+  </style>
+{% endblock %}
+
+{% block content %}
+<div class="main">
+  <h2>Demand Forecast — Statistical Baseline</h2>
+  <p class="subtitle">
+    Phase 2 computes a deterministic seasonal-naive baseline (zero LLM calls). Phase 3 then runs an
+    AI pipeline that adjusts it for seasonality/promotions and classifies each line as auto-approved
+    or needing human review — exceptions are batched into one proposal at
+    <a href="/approvals" target="_blank">/approvals</a>, the platform's shared HITL inbox (no
+    E902AI-specific review UI needed — the generic approve/reject mechanism handles it).
+    See <code>docs/e902ai-demand-forecasting-design.md</code> §7/§13.
+  </p>
+
+  <div class="card">
+    <div class="card-title">▶ Generate Baseline Forecast</div>
+    <div class="card-desc">Requires sales history to already be synced for the selected company (Master Data page).</div>
+    <div class="trigger-row">
+      <div class="form-group">
+        <label>Client Company</label>
+        <select id="company-selector" onchange="onCompanyChange()">
+          <option value="">— select a client company —</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Horizon (months)</label>
+        <input type="number" id="horizon-input" value="6" min="1" max="24">
+      </div>
+      <button class="btn btn-primary" id="generate-btn" onclick="generateForecast()">Generate Baseline Forecast</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">🗂 Forecast Runs</div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Period</th><th>Horizon</th><th>Status</th><th>Auto / Exceptions</th><th>Grader</th><th>Created</th><th>Actions</th></tr></thead>
+        <tbody id="runs-tbody"><tr><td colspan="7" class="empty-row">Select a client company</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card" id="lines-card" style="display:none;">
+    <div class="card-title">📋 Forecast Lines</div>
+    <div class="card-desc" id="lines-run-label"></div>
+    <div class="filter-row">
+      <input type="text" id="sku-filter" placeholder="Filter by SKU code…" onkeyup="if(event.key==='Enter') loadLines(1)">
+      <button class="btn btn-outline btn-sm" onclick="loadLines(1)">Filter</button>
+      <button class="btn btn-outline btn-sm" onclick="document.getElementById('sku-filter').value='';loadLines(1)">Clear</button>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>SKU</th><th>Location</th><th>Period</th><th>Baseline</th><th>AI Adjusted</th><th>Final</th><th>Confidence</th><th>Review</th><th>Basis</th></tr></thead>
+        <tbody id="lines-tbody"><tr><td colspan="6" class="empty-row">—</td></tr></tbody>
+      </table>
+    </div>
+    <div class="pagination" id="lines-pagination"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
+let _selectedCompanyId = '';
+let _selectedRunId = '';
+let _linesPage = 1;
+
+function toast(msg, ok = true) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.background = ok ? '#1a1a2e' : '#dc2626';
+  t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 3000);
+}
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString();
+}
+
+async function loadCompanies() {
+  const r = await fetch('/api/v1/e902ai/client-companies', { headers: H });
+  const data = await r.json();
+  const companies = data.items || [];
+  const sel = document.getElementById('company-selector');
+  sel.innerHTML = '<option value="">— select a client company —</option>' +
+    companies.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+}
+
+function onCompanyChange() {
+  _selectedCompanyId = document.getElementById('company-selector').value;
+  document.getElementById('lines-card').style.display = 'none';
+  _selectedRunId = '';
+  if (_selectedCompanyId) loadRuns();
+  else document.getElementById('runs-tbody').innerHTML = '<tr><td colspan="6" class="empty-row">Select a client company</td></tr>';
+}
+
+async function generateForecast() {
+  if (!_selectedCompanyId) { toast('Select a company first', false); return; }
+  const horizon = parseInt(document.getElementById('horizon-input').value, 10) || 6;
+  const btn = document.getElementById('generate-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Generating…';
+  try {
+    const r = await fetch('/api/v1/e902ai/forecast-runs', {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ client_company_id: _selectedCompanyId, horizon_periods: horizon }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Forecast generation failed');
+    if (data.status === 'failed') {
+      toast(`Forecast run failed: ${data.error}`, false);
+    } else {
+      toast(`Baseline forecast generated — ${data.total_lines} lines (${data.period_start} to ${data.period_end})`);
+    }
+    await loadRuns();
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Generate Baseline Forecast';
+  }
+}
+
+function runActionCell(run) {
+  if (run.status === 'baseline_ready' || run.status === 'failed') {
+    return `<button class="btn btn-primary btn-sm" onclick="event.stopPropagation(); runAiPipeline('${run.id}')">▶ Run AI Pipeline</button>`;
+  }
+  if (run.status === 'running') {
+    return '<span class="spinner" style="border-top-color:#7c3aed;"></span> Running…';
+  }
+  if (run.status === 'review') {
+    return '<a href="/approvals" target="_blank" class="btn btn-outline btn-sm">Review at /approvals →</a>';
+  }
+  return '—';
+}
+
+function graderCell(run) {
+  if (run.verification_retries === 0 && (!run.grader_flags || run.grader_flags.length === 0)) {
+    if (run.status === 'review' || run.status === 'approved') {
+      return '<span class="badge badge-grader-pass">pass</span>';
+    }
+    return '—';
+  }
+  const flags = (run.grader_flags || []).join(', ') || 'retried';
+  return `<span class="badge badge-grader-fail" title="${flags}">${run.verification_retries} retry(s)</span>`;
+}
+
+async function loadRuns() {
+  const r = await fetch(`/api/v1/e902ai/forecast-runs?client_company_id=${_selectedCompanyId}`, { headers: H });
+  const data = await r.json();
+  const runs = data.items || [];
+  const tbody = document.getElementById('runs-tbody');
+  tbody.innerHTML = runs.length
+    ? runs.map(run => `
+        <tr class="run-row ${run.id === _selectedRunId ? 'selected' : ''}" onclick="selectRun('${run.id}', '${run.period_start} → ${run.period_end}')">
+          <td>${run.period_start} → ${run.period_end}</td>
+          <td>${run.horizon_periods} mo</td>
+          <td><span class="badge badge-${run.status}">${run.status}</span></td>
+          <td>${run.auto_approved_lines} / ${run.exception_lines}</td>
+          <td>${graderCell(run)}</td>
+          <td>${fmtDate(run.created_at)}</td>
+          <td>${runActionCell(run)}</td>
+        </tr>
+      `).join('')
+    : '<tr><td colspan="7" class="empty-row">No forecast runs yet — click "Generate Baseline Forecast"</td></tr>';
+
+  // Poll while any run in this company is still executing
+  if (runs.some(run => run.status === 'running')) {
+    setTimeout(loadRuns, 3000);
+  }
+}
+
+async function runAiPipeline(runId) {
+  try {
+    const r = await fetch(`/api/v1/e902ai/forecast-runs/${runId}/execute`, { method: 'POST', headers: H });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Failed to start AI pipeline');
+    toast('AI adjustment pipeline started — this can take a minute or two.');
+    await loadRuns();
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+function selectRun(runId, label) {
+  _selectedRunId = runId;
+  document.getElementById('lines-card').style.display = 'block';
+  document.getElementById('lines-run-label').textContent = `Run: ${label}`;
+  loadRuns(); // re-render to highlight selection
+  loadLines(1);
+}
+
+async function loadLines(page) {
+  if (!_selectedRunId) return;
+  _linesPage = page;
+  const skuFilter = document.getElementById('sku-filter').value.trim();
+  let url = `/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines?page=${page}&page_size=50`;
+  if (skuFilter) url += `&sku_code=${encodeURIComponent(skuFilter)}`;
+  const r = await fetch(url, { headers: H });
+  const data = await r.json();
+  const lines = data.items || [];
+  document.getElementById('lines-tbody').innerHTML = lines.length
+    ? lines.map(l => `
+        <tr>
+          <td>${l.sku_code}</td><td>${l.location_code}</td><td>${l.period}</td>
+          <td>${l.statistical_baseline_units}</td>
+          <td>${l.ai_adjusted_units ?? '—'}</td>
+          <td><strong>${l.final_units ?? l.statistical_baseline_units}</strong></td>
+          <td class="conf-${l.confidence}">${l.confidence || '—'}</td>
+          <td>${l.review_status === 'pending_review'
+              ? `<span class="badge badge-review">${l.exception_reason || 'review'}</span>`
+              : `<span class="badge badge-${l.review_status}">${l.review_status}</span>`}</td>
+          <td class="reasoning-cell">${l.adjustment_reasoning || '—'}</td>
+        </tr>
+      `).join('')
+    : '<tr><td colspan="9" class="empty-row">No lines match this filter</td></tr>';
+
+  const pag = document.getElementById('lines-pagination');
+  pag.innerHTML = `
+    <button class="btn btn-outline btn-sm" ${page <= 1 ? 'disabled' : ''} onclick="loadLines(${page - 1})">← Prev</button>
+    <span>Page ${data.page} of ${data.total_pages || 1} (${data.total} lines)</span>
+    <button class="btn btn-outline btn-sm" ${page >= data.total_pages ? 'disabled' : ''} onclick="loadLines(${page + 1})">Next →</button>
+  `;
+}
+
+loadCompanies();
+</script>
+{% endblock %}

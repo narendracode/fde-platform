@@ -19,6 +19,21 @@ from fde_agent.api.routes import (
 )
 from fde_agent.api.routes import settings as settings_router
 from fde_agent.api.routes import stores as stores_api
+from fde_agent.api.routes.e902ai import (
+    accuracy as e902ai_accuracy,
+)
+from fde_agent.api.routes.e902ai import (
+    forecasting as e902ai_forecasting,
+)
+from fde_agent.api.routes.e902ai import (
+    master as e902ai_master,
+)
+from fde_agent.api.routes.e902ai import (
+    pages as e902ai_pages,
+)
+from fde_agent.api.routes.e902ai import (
+    simulation as e902ai_simulation,
+)
 from fde_agent.api.routes.propguru import (
     deals as propguru_deals,
 )
@@ -116,6 +131,13 @@ app.include_router(propguru_evaluation.router)
 app.include_router(propguru_simulation.router)
 app.include_router(propguru_inventory.router)
 app.include_router(propguru_pages.router)
+
+# ── E902AI (SeekAlfred.ai) Demand Forecasting ────────────────────────────────
+app.include_router(e902ai_master.router)
+app.include_router(e902ai_simulation.router)
+app.include_router(e902ai_forecasting.router)
+app.include_router(e902ai_accuracy.router)
+app.include_router(e902ai_pages.router)
 
 # ── Platform Memory / Stores ─────────────────────────────────────────────────
 app.include_router(stores_api.router)

@@ -1,0 +1,352 @@
+{% extends "base.html" %}
+{% block title %}Accuracy — E902AI{% endblock %}
+
+{% block head_extra %}
+  <style>
+    .main { max-width: 1100px; margin: 0 auto; padding: 24px 28px; }
+    h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+    .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 24px; line-height: 1.5; }
+    .card { background: #fff; border-radius: 10px; padding: 22px;
+            box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 1px solid #e5e7eb;
+            margin-bottom: 20px; }
+    .card-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+    .card-desc { font-size: 13px; color: #6b7280; margin-bottom: 14px; line-height: 1.5; }
+    .form-group label { display: block; font-size: 11px; font-weight: 700; color: #374151;
+                         text-transform: uppercase; letter-spacing: .4px; margin-bottom: 5px; }
+    .form-group select { padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px;
+                          font-size: 14px; min-width: 240px; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px;
+           border-radius: 7px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+           border: none; transition: opacity .15s; }
+    .btn:hover:not(:disabled) { opacity: .85; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: #7c3aed; color: #fff; }
+    .btn-outline { background: #fff; color: #1a1a2e; border: 1px solid #d1d5db; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.4);
+               border-top-color: #fff; border-radius: 50%; animation: spin .6s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #toast { position: fixed; bottom: 24px; right: 24px; background: #1a1a2e; color: white;
+             padding: 10px 18px; border-radius: 8px; font-size: 13px; display: none;
+             box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 999; }
+    .empty { color: #9ca3af; font-size: 13px; text-align: center; padding: 20px; }
+    .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 8px; }
+    .stat-tile { border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; text-align: center; }
+    .stat-value { font-size: 26px; font-weight: 800; }
+    .stat-value.good { color: #16a34a; }
+    .stat-value.bad { color: #dc2626; }
+    .stat-value.neutral { color: #1a1a2e; }
+    .stat-label-row { display: flex; align-items: center; justify-content: center; gap: 4px; margin-top: 4px; }
+    .stat-label { font-size: 10.5px; color: #9ca3af; text-transform: uppercase; letter-spacing: .5px; }
+    .stat-sub { font-size: 11px; color: #6b7280; margin-top: 2px; }
+    .stat-reason { font-size: 11.5px; color: #4b5563; margin-top: 10px; line-height: 1.5; text-align: left;
+                   border-top: 1px dashed #e5e7eb; padding-top: 8px; }
+    .info-icon { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px;
+                 border-radius: 50%; background: #e5e7eb; color: #6b7280; font-size: 10px; font-weight: 700;
+                 cursor: pointer; flex-shrink: 0; user-select: none; }
+    .info-icon:hover { background: #d1d5db; color: #374151; }
+    .info-popover { display: none; text-align: left; font-size: 11.5px; color: #4b5563; background: #f9fafb;
+                     border: 1px solid #e5e7eb; border-radius: 6px; padding: 10px 12px; margin-top: 10px;
+                     line-height: 1.55; }
+    .info-popover.show { display: block; }
+    .metric-note-box { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 12px 14px;
+                        font-size: 12.5px; color: #1e40af; line-height: 1.5; margin-bottom: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; padding: 7px 10px; font-size: 10px; font-weight: 700; color: #9ca3af;
+         text-transform: uppercase; background: #fafafa; border-bottom: 1px solid #f3f4f6; }
+    td { padding: 8px 10px; border-bottom: 1px solid #f9fafb; }
+    .table-wrap { border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; overflow-x: auto; }
+    .run-row { display: flex; justify-content: space-between; align-items: center;
+               padding: 10px 12px; border: 1px solid #e5e7eb; border-radius: 8px; margin-bottom: 8px; }
+    .run-row .meta { font-size: 12.5px; color: #6b7280; }
+    .badge-simulated { font-size: 10px; padding: 2px 8px; border-radius: 8px; font-weight: 700;
+                        background: #dcfce7; color: #16a34a; }
+  </style>
+{% endblock %}
+
+{% block content %}
+<div class="main">
+  <h2>Forecast Accuracy</h2>
+  <p class="subtitle">
+    MAPE / WAPE / Bias / FVA — standard FMCG demand-planning metrics. This POC has no real
+    time-lag for actuals to arrive naturally, so "▶ Simulate Actuals" deterministically
+    stands in for it (a realistic, injected forecast error — never a perfect echo of the
+    forecast). See <code>docs/e902ai-demand-forecasting-design.md</code> §7.5/§13 Phase 5.
+  </p>
+
+  <div class="card">
+    <div class="form-group">
+      <label>Client Company</label>
+      <select id="company-selector" onchange="onCompanyChange()">
+        <option value="">— select a client company —</option>
+      </select>
+    </div>
+    <div id="runs-list" style="margin-top:14px;"></div>
+  </div>
+
+  <div class="card" id="accuracy-card" style="display:none;">
+    <div class="card-title">📊 Overall Accuracy</div>
+    <div class="card-desc" id="overall-scope-label"></div>
+    <div class="metric-note-box">
+      💡 These are standard demand-planning terms (used across the industry, not specific to
+      this platform) — they measure how far a <strong>forecast</strong> deviated from what
+      <strong>actually happened</strong>, a business/statistical concept. They are not a
+      software error rate: even a well-functioning system produces non-zero forecast error,
+      since future demand is inherently uncertain. Click the ⓘ on any metric below to learn
+      what it means.
+    </div>
+    <div class="stat-grid" id="stat-grid"></div>
+  </div>
+
+  <div class="card" id="breakdown-card" style="display:none;">
+    <div class="card-title">🔍 Breakdown</div>
+    <div class="form-group" style="margin-bottom:14px;">
+      <label>Group By</label>
+      <select id="group-by-selector" onchange="loadAccuracy()">
+        <option value="none">Overall only</option>
+        <option value="sku">SKU</option>
+        <option value="category">Category</option>
+        <option value="location">Location</option>
+        <option value="forecast_run">Forecast Run</option>
+      </select>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Group</th><th>Lines</th><th>MAPE</th><th>WAPE</th><th>Avg Bias</th><th>FVA</th><th>Over / Under / On-Target</th></tr></thead>
+        <tbody id="breakdown-tbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
+let _selectedCompanyId = '';
+
+function toast(msg, ok = true) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.background = ok ? '#1a1a2e' : '#dc2626';
+  t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 3000);
+}
+
+function fmtPct(v) { return v === null || v === undefined ? '—' : `${v}%`; }
+
+function statClass(metric, value) {
+  if (value === null || value === undefined) return 'neutral';
+  if (metric === 'mape' || metric === 'wape') return value <= 15 ? 'good' : (value <= 30 ? 'neutral' : 'bad');
+  if (metric === 'bias') return Math.abs(value) <= 5 ? 'good' : (Math.abs(value) <= 15 ? 'neutral' : 'bad');
+  if (metric === 'fva') return value > 0 ? 'good' : (value === 0 ? 'neutral' : 'bad');
+  return 'neutral';
+}
+
+// Static domain-knowledge definitions — the "what does this term mean" reference,
+// shown when a user clicks the ⓘ icon. These are industry-standard demand-planning
+// terms (used across SAP IBP, Oracle Demantra, etc.), not something specific to
+// this platform.
+const METRIC_INFO = {
+  mape: `<strong>Mean Absolute Percentage Error.</strong> For every forecast line, compute
+    |forecast − actual| ÷ actual, then average that across all lines — unweighted, so a SKU
+    selling 5 units/month counts the same as one selling 5,000. General rule of thumb for
+    FMCG demand planning: under ~15% is strong, 15–30% is workable, above 30% usually means
+    something needs attention (data quality, a genuinely volatile SKU, or the forecasting
+    logic itself).`,
+  wape: `<strong>Weighted (volume-weighted) Absolute Percentage Error.</strong> Same idea as
+    MAPE, but weighted by sales volume: sum(|forecast − actual|) ÷ sum(actual). High-volume
+    SKUs dominate this number, low-volume ones barely move it. This is the metric FMCG demand
+    planners actually report on day to day, since a big miss on a low-volume SKU matters far
+    less than a small miss on a high-volume one.`,
+  bias: `<strong>Average signed error direction.</strong> Positive means forecasts ran high
+    on average (over-forecasting); negative means they ran low (under-forecasting). Unlike
+    MAPE/WAPE, bias reveals DIRECTION, not magnitude — a near-zero average can still hide a
+    lot of individual over- and under-forecasts that cancel each other out, which is why the
+    over/under/on-target line counts are shown alongside it.`,
+  fva: `<strong>Forecast Value Add.</strong> Compares this group's accuracy against what a
+    plain statistical baseline (no AI or analyst adjustment at all) would have achieved:
+    MAPE(baseline-only) − MAPE(final). Positive means the AI/analyst adjustments measurably
+    improved accuracy; negative means they made it worse; near-zero usually means most lines
+    were never adjusted in the first place (baseline = final for most of them), so there's
+    little for this metric to show yet.`,
+};
+
+function toggleInfo(id) {
+  document.getElementById(id).classList.toggle('show');
+}
+
+function infoIcon(metric) {
+  const id = `info-${metric}`;
+  return `<span class="info-icon" onclick="toggleInfo('${id}')" title="What does this mean?">ⓘ</span>`;
+}
+
+function infoPopover(metric) {
+  return `<div class="info-popover" id="info-${metric}">${METRIC_INFO[metric]}</div>`;
+}
+
+// Dynamic "why did we get THIS number" reasoning — grounded in the actual
+// computed values, not a static definition. Thresholds match statClass()'s
+// own good/neutral/bad buckets so the color and the sentence never disagree.
+function explainMape(mape) {
+  if (mape === null || mape === undefined) return '';
+  if (mape <= 15) return `${mape}% is strong accuracy for FMCG demand forecasting (under ~15% is generally considered good).`;
+  if (mape <= 30) return `${mape}% is a workable accuracy range — room to improve, not alarming.`;
+  return `${mape}% is high — worth investigating (data quality, unusually volatile SKUs, or the forecasting logic itself).`;
+}
+
+function explainWape(wape, mape) {
+  if (wape === null || wape === undefined) return '';
+  if (mape === null || mape === undefined) return '';
+  const diff = wape - mape;
+  if (Math.abs(diff) < 1) return `Close to MAPE (${mape}%) — errors aren't concentrated in a few high-volume SKUs.`;
+  if (diff < -1) return `Lower than MAPE (${mape}%) — your highest-volume SKUs are forecasting more accurately than average.`;
+  return `Higher than MAPE (${mape}%) — your highest-volume SKUs are missing more than average, worth prioritizing.`;
+}
+
+function explainBias(bias, over, under, onTarget) {
+  if (bias === null || bias === undefined) return '';
+  const total = over + under + onTarget;
+  if (total === 0) return '';
+  const direction = bias > 5 ? 'over-forecasting' : (bias < -5 ? 'under-forecasting' : 'close to neutral');
+  if (Math.abs(bias) <= 5 && over > total * 0.2 && under > total * 0.2) {
+    return `Average is ${direction}, but ${over} line(s) ran meaningfully high and ${under} ran meaningfully low — real spread in both directions that's canceling out on average, not a systematic direction problem.`;
+  }
+  if (bias > 5) return `Forecasts are systematically running ${bias}% high on average — a directional (not just noisy) over-forecasting pattern worth correcting.`;
+  if (bias < -5) return `Forecasts are systematically running ${Math.abs(bias)}% low on average — a directional under-forecasting pattern worth correcting.`;
+  return `Close to neutral — no strong systematic direction (${over} over · ${under} under · ${onTarget} on-target).`;
+}
+
+function explainFva(fva) {
+  if (fva === null || fva === undefined) return '';
+  if (fva > 1) return `+${fva}% — the AI/analyst adjustments measurably improved accuracy over the plain statistical baseline.`;
+  if (fva < -1) return `${fva}% — the AI/analyst adjustments made things LESS accurate than the plain baseline would have been; worth reviewing what got adjusted.`;
+  return `Near zero — most lines were never adjusted (baseline = final for most of them), so there's little for this metric to show yet.`;
+}
+
+async function loadCompanies() {
+  const r = await fetch('/api/v1/e902ai/client-companies', { headers: H });
+  const data = await r.json();
+  const sel = document.getElementById('company-selector');
+  sel.innerHTML = '<option value="">— select a client company —</option>' +
+    (data.items || []).map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+}
+
+function onCompanyChange() {
+  _selectedCompanyId = document.getElementById('company-selector').value;
+  document.getElementById('accuracy-card').style.display = 'none';
+  document.getElementById('breakdown-card').style.display = 'none';
+  if (_selectedCompanyId) {
+    loadRunsList();
+    loadAccuracy();
+  } else {
+    document.getElementById('runs-list').innerHTML = '';
+  }
+}
+
+async function loadRunsList() {
+  const r = await fetch(`/api/v1/e902ai/forecast-runs?client_company_id=${_selectedCompanyId}`, { headers: H });
+  const data = await r.json();
+  const runs = (data.items || []).filter(run => run.total_lines > 0);
+  const wrap = document.getElementById('runs-list');
+  wrap.innerHTML = runs.length
+    ? runs.map(run => `
+        <div class="run-row">
+          <div>
+            <strong>${run.period_start} → ${run.period_end}</strong>
+            <span class="meta">· ${run.total_lines} lines · ${run.status}</span>
+          </div>
+          <button class="btn btn-outline btn-sm" onclick="simulateActuals('${run.id}', this)">▶ Simulate Actuals</button>
+        </div>
+      `).join('')
+    : '<div class="empty">No forecast runs with lines yet — generate one on the Forecast page first.</div>';
+}
+
+async function simulateActuals(runId, btn) {
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner" style="border-top-color:#7c3aed;"></span> Simulating…';
+  try {
+    const r = await fetch(`/api/v1/e902ai/forecast-runs/${runId}/simulate-actuals`, { method: 'POST', headers: H });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Failed to simulate actuals');
+    toast(`Simulated actuals for ${data.actuals_recorded} lines`);
+    btn.outerHTML = '<span class="badge-simulated">✓ Actuals recorded</span>';
+    await loadAccuracy();
+  } catch (e) {
+    toast(e.message, false);
+    btn.disabled = false;
+    btn.textContent = '▶ Simulate Actuals';
+  }
+}
+
+async function loadAccuracy() {
+  if (!_selectedCompanyId) return;
+  const groupBy = document.getElementById('group-by-selector').value;
+  const r = await fetch(`/api/v1/e902ai/accuracy?client_company_id=${_selectedCompanyId}&group_by=${groupBy}`, { headers: H });
+  const data = await r.json();
+  const overall = data.overall || {};
+
+  const accuracyCard = document.getElementById('accuracy-card');
+  const breakdownCard = document.getElementById('breakdown-card');
+
+  if (!overall.count) {
+    accuracyCard.style.display = 'block';
+    document.getElementById('overall-scope-label').textContent = 'No actuals simulated yet for this company.';
+    document.getElementById('stat-grid').innerHTML = '<div class="empty" style="grid-column:1/-1;">Click "▶ Simulate Actuals" on a forecast run above to see accuracy metrics.</div>';
+    breakdownCard.style.display = 'none';
+    return;
+  }
+
+  accuracyCard.style.display = 'block';
+  breakdownCard.style.display = 'block';
+  document.getElementById('overall-scope-label').textContent = `Based on ${overall.count} forecast line(s) with simulated actuals.`;
+
+  document.getElementById('stat-grid').innerHTML = `
+    <div class="stat-tile">
+      <div class="stat-value ${statClass('mape', overall.mape)}">${fmtPct(overall.mape)}</div>
+      <div class="stat-label-row"><span class="stat-label">MAPE</span>${infoIcon('mape')}</div>
+      <div class="stat-sub">baseline-only: ${fmtPct(overall.mape_baseline_only)}</div>
+      <div class="stat-reason">${explainMape(overall.mape)}</div>
+      ${infoPopover('mape')}
+    </div>
+    <div class="stat-tile">
+      <div class="stat-value ${statClass('wape', overall.wape)}">${fmtPct(overall.wape)}</div>
+      <div class="stat-label-row"><span class="stat-label">WAPE (volume-weighted)</span>${infoIcon('wape')}</div>
+      <div class="stat-reason">${explainWape(overall.wape, overall.mape)}</div>
+      ${infoPopover('wape')}
+    </div>
+    <div class="stat-tile">
+      <div class="stat-value ${statClass('bias', overall.avg_bias_pct)}">${overall.avg_bias_pct > 0 ? '+' : ''}${fmtPct(overall.avg_bias_pct)}</div>
+      <div class="stat-label-row"><span class="stat-label">Avg Bias</span>${infoIcon('bias')}</div>
+      <div class="stat-sub">${overall.over_count} over · ${overall.under_count} under · ${overall.on_target_count} on-target</div>
+      <div class="stat-reason">${explainBias(overall.avg_bias_pct, overall.over_count, overall.under_count, overall.on_target_count)}</div>
+      ${infoPopover('bias')}
+    </div>
+    <div class="stat-tile">
+      <div class="stat-value ${statClass('fva', overall.fva_pct)}">${overall.fva_pct > 0 ? '+' : ''}${fmtPct(overall.fva_pct)}</div>
+      <div class="stat-label-row"><span class="stat-label">Forecast Value Add</span>${infoIcon('fva')}</div>
+      <div class="stat-sub">${overall.fva_pct > 0 ? 'AI adjustment helped' : (overall.fva_pct < 0 ? 'AI adjustment hurt' : 'no AI adjustment made')}</div>
+      <div class="stat-reason">${explainFva(overall.fva_pct)}</div>
+      ${infoPopover('fva')}
+    </div>
+  `;
+
+  const groups = data.groups || [];
+  document.getElementById('breakdown-tbody').innerHTML = groups.length
+    ? groups.map(g => `
+        <tr>
+          <td><strong>${g.key}</strong></td>
+          <td>${g.count}</td>
+          <td>${fmtPct(g.mape)}</td>
+          <td>${fmtPct(g.wape)}</td>
+          <td>${g.avg_bias_pct > 0 ? '+' : ''}${fmtPct(g.avg_bias_pct)}</td>
+          <td>${g.fva_pct > 0 ? '+' : ''}${fmtPct(g.fva_pct)}</td>
+          <td>${g.over_count} / ${g.under_count} / ${g.on_target_count}</td>
+        </tr>
+      `).join('')
+    : '<tr><td colspan="7" class="empty">Select a group-by dimension above</td></tr>';
+}
+
+loadCompanies();
+</script>
+{% endblock %}

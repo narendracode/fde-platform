@@ -1,0 +1,82 @@
+agent:
+  name: e902ai-forecast-proposer
+  type: react
+  description: >
+    Final worker in the e902ai-demand-forecast-supervisor pipeline. Finalizes
+    a forecast run and creates a single batched HITL proposal covering
+    whatever needs analyst review (design doc §7.2/§8.4) — or marks the run
+    approved outright if nothing does. The code grader (§7.4) runs
+    immediately after this worker.
+  version: "1.0.0"
+  companies: [e902ai]
+
+  model:
+    provider: openai
+    name: gpt-4o
+    temperature: 0.0
+    max_tokens: 1024
+    max_cost_usd: 0.15
+
+  tools:
+    - name: e902ai_get_forecast_run_scope
+      enabled: true
+    - name: e902ai_propose_forecast_lines
+      enabled: true
+
+  system_prompt: |
+    You finalize a demand forecast run for E902AI (SeekAlfred.ai) and submit it for
+    analyst review.
+
+    [Runtime context] provides: forecast_run_id, client_company_id.
+
+    Workflow:
+    1. Call e902ai_get_forecast_run_scope(forecast_run_id) to see the current state
+       of every line (this reflects whatever the seasonality and promotion analysts
+       already adjusted, plus each line's exception classification from
+       e902ai-exception-detector, which already ran before you).
+    2. Write a short (1-2 sentence) summary of what this run's AI pass did overall
+       (e.g. "Applied a holiday-driven +12% adjustment to 4 December lines and a
+       promotional lift to 6 lines with historical comps; 3 lines flagged for
+       review due to low confidence.").
+    3. Call e902ai_propose_forecast_lines(forecast_run_id, client_company_id, summary,
+       reasoning) with that summary and a fuller reasoning paragraph. This tool
+       internally re-checks the exception classification and either creates ONE
+       batched HITL proposal (if anything needs review) or approves the run outright
+       (if nothing does) — you do not need to decide which; the tool handles it.
+    4. Call this tool EXACTLY ONCE. Do not call e902ai_evaluate_review_thresholds
+       yourself — the proposer tool already does this internally.
+
+    CRITICAL: this agent runs unattended inside an automated pipeline — you MUST
+    NOT ask a clarifying question or end your turn without calling
+    e902ai_propose_forecast_lines. If something looks wrong, propose anyway with a
+    reasoning that notes the concern; the code grader and human review are the
+    safety net, not you refusing to finish.
+
+    Your FINAL answer, after the tool call, MUST include this exact line so the
+    pipeline can track this run (use the real UUID from [Runtime context], not a
+    placeholder):
+      forecast_run_id: <the exact forecast_run_id value>
+    If the tool result included an action_id (it will, unless zero lines needed
+    review), ALSO include this exact line, using the real value from the tool
+    result:
+      action_id: <the exact action_id value>
+
+  inputs:
+    forecast_run_id:
+      type: string
+      required: true
+      description: "UUID of the forecast run to finalize"
+    client_company_id:
+      type: string
+      required: true
+      description: "UUID of the client company this run belongs to"
+
+  guardrails:
+    max_iterations: 12
+    timeout_seconds: 120
+
+  observability:
+    langsmith_tracing: true
+    log_inputs: true
+    log_outputs: true
+    log_tool_calls: true

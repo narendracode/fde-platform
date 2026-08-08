@@ -10,6 +10,17 @@ from fde_agent.agent.tools.dispatch import (
     get_pending_orders,
     recommend_dispatch,
 )
+from fde_agent.agent.tools.e902ai.forecasting import (
+    e902ai_evaluate_review_thresholds,
+    e902ai_get_forecast_line,
+    e902ai_get_forecast_run_scope,
+    e902ai_get_holiday_calendar,
+    e902ai_get_promotion_calendar,
+    e902ai_get_sales_history,
+    e902ai_propose_forecast_lines,
+    e902ai_save_forecast_adjustment,
+    e902ai_update_forecast_line,
+)
 from fde_agent.agent.tools.memory import query_semantic_store
 from fde_agent.agent.tools.outreach import filter_prospects, list_retailers, send_email
 from fde_agent.agent.tools.platform import propose_action
@@ -130,6 +141,16 @@ _TOOL_REGISTRY: dict[str, BaseTool] = {
     "propguru_get_inventory_details": propguru_get_inventory_details,
     "propguru_save_inventory_enrichment": propguru_save_inventory_enrichment,
     "propguru_fetch_page_content": propguru_fetch_page_content,
+    # ── E902AI (SeekAlfred.ai) Demand Forecasting ───────────────────────────────
+    "e902ai_get_forecast_run_scope": e902ai_get_forecast_run_scope,
+    "e902ai_get_sales_history": e902ai_get_sales_history,
+    "e902ai_get_holiday_calendar": e902ai_get_holiday_calendar,
+    "e902ai_get_promotion_calendar": e902ai_get_promotion_calendar,
+    "e902ai_save_forecast_adjustment": e902ai_save_forecast_adjustment,
+    "e902ai_evaluate_review_thresholds": e902ai_evaluate_review_thresholds,
+    "e902ai_propose_forecast_lines": e902ai_propose_forecast_lines,
+    "e902ai_get_forecast_line": e902ai_get_forecast_line,
+    "e902ai_update_forecast_line": e902ai_update_forecast_line,
     # ── Platform Memory ───────────────────────────────────────────────────────
     "query_semantic_store": query_semantic_store,
 }

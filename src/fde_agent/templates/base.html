@@ -154,6 +154,29 @@
   </div>
   {% endif %}
 
+  {% if 'e902ai' in companies %}
+  <div class="sidebar-divider"></div>
+
+  <div class="sidebar-section">
+    <div class="sidebar-section-label">E902AI</div>
+    <a href="/e902ai" class="sidebar-link {% if active_page == 'e902ai_dashboard' %}active{% endif %}">
+      <span class="icon">🧭</span> Dashboard
+    </a>
+    <a href="/e902ai/master" class="sidebar-link {% if active_page == 'e902ai_master' %}active{% endif %}">
+      <span class="icon">🗂</span> Master Data
+    </a>
+    <a href="/e902ai/forecast" class="sidebar-link {% if active_page == 'e902ai_forecast' %}active{% endif %}">
+      <span class="icon">📈</span> Forecast
+    </a>
+    <a href="/e902ai/review" class="sidebar-link {% if active_page == 'e902ai_review' %}active{% endif %}">
+      <span class="icon">🔎</span> Review
+    </a>
+    <a href="/e902ai/accuracy" class="sidebar-link {% if active_page == 'e902ai_accuracy' %}active{% endif %}">
+      <span class="icon">🎯</span> Accuracy
+    </a>
+  </div>
+  {% endif %}
+
   <div class="sidebar-footer">
     <a href="/docs" target="_blank">
       <span>📖</span> API Docs

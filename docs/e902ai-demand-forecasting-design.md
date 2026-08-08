@@ -702,6 +702,32 @@ gate (design doc §32) already established.
 
 ## 9. API & auth
 
+### 9.0 UI visibility — reusing the platform's existing `COMPANIES_TO_SHOW` mechanism, not a new one
+
+E902AI's nav/pages are gated behind the platform's existing `COMPANIES_TO_SHOW` env
+var (`src/fde_agent/config/settings.py`), the exact same mechanism that already
+controls whether `sandhar`/`propguru`/`fundly` nav sections render
+(`src/fde_agent/api/_templates.py` exposes it to every template as the `companies`
+Jinja global; `base.html` wraps each domain's nav block in
+`{% if '<domain>' in companies %}`). **No new, second visibility mechanism was
+introduced** — `e902ai` is simply a new valid token for this already-generic,
+comma-separated field, following the identical pattern every prior domain used to
+become visible.
+
+**To see only E902AI + the common platform pages (Agents/Runs/Actions — the
+`{% if %}`-ungated "Platform" nav section) with every other domain's pages hidden**,
+set in `.env`:
+
+```bash
+COMPANIES_TO_SHOW=e902ai
+```
+
+To see E902AI alongside an existing domain (e.g. keep Propguru visible too), use a
+comma list as before: `COMPANIES_TO_SHOW=e902ai,propguru`. This env var is read once
+at process start (`Jinja2Templates`'s globals are set at import time) — changing it
+requires an `api` container restart (`make up` or `docker compose restart api`), same
+as every other env-driven setting in this platform.
+
 ### 9.1 Auth — the one place this domain cannot reuse Propguru/Sandhar's approach unchanged
 
 Propguru and Sandhar both use a single, platform-wide `X-API-Key` (`dev-secret-key-
@@ -767,20 +793,101 @@ GET    /api/v1/e902ai/accuracy?group_by=sku|category|location|planner
 
 ---
 
-## 11. Simulation / seed data layer
+## 11. Master Data & Simulation UI — ✅ Implemented (Phase 0 + Phase 1)
 
-Following Propguru's `/simulation/seed` + `/simulation/reset` precedent
-(`src/fde_agent/api/routes/e902ai/simulation.py`, new):
+This is the concrete, buildable expression of Section 8.2's "no real SAP/Oracle
+available" constraint, and it's the first thing this domain actually ships — a
+**Master Data page, `/e902ai/master`, with one button per simulated source system**.
+Clicking a button doesn't open a form — it deterministically generates and upserts
+synthetic, ERP/CRM-shaped rows directly into the `e902ai_integration` tables (Section
+6.2), exactly as if a real nightly SAP/Salesforce extract had just landed. This is the
+same "simulate the integration until the real one exists" precedent Propguru already
+set (`docker-compose.yml`'s seeded `mysql` service standing in for a real CRM,
+`scripts/generate_synthetic_documents.py` standing in for real uploaded documents) —
+applied here to two systems instead of one, and triggered live per click rather than
+pre-generated once into a file, since this data isn't reused verbatim per unit the way
+Propguru's two sample documents are — every company's synthetic extract is its own,
+distinct, deterministically-generated dataset.
 
-- **Seed**: creates 2 synthetic client companies (proving tenant isolation, per 4.3),
-  runs the synthetic ERP generator (8.2) for each, seeds a small Ops-managed holiday
-  calendar, and — like Propguru's seed, which deliberately creates zero deals — does
-  **not** auto-trigger a forecast run. A demoable "Trigger Forecast" action stays
-  manual, keeping seed fast/free/offline, consistent with every prior domain's seed
-  design in this repo.
-- **Reset**: wipes forecast runs/lines/accuracy + review history for the seeded
-  companies, leaves the integration mirror untouched by default (mirrors Propguru's
-  `?resync=true` opt-in pattern for a full re-pull).
+### 11.1 What each button does
+
+| Button | Simulated source | Tables populated | Endpoint |
+|---|---|---|---|
+| 🌱 Seed Demo Client Companies | — (onboarding, not a system sync) | `e902ai_client_company`, `e902ai_user`, `e902ai_holiday_calendar` | `POST /api/v1/e902ai/simulation/seed-companies` |
+| 🏭 Sync from SAP ERP | SAP ECC — Sales & Distribution | `e902ai_integration.product`, `.location`, `.sales_history`, `.promotion` | `POST /api/v1/e902ai/integrations/sync {"source_system": "sap_erp"}` |
+| 🤝 Sync from Salesforce CRM | Salesforce CRM | `e902ai_integration.customer` | `POST /api/v1/e902ai/integrations/sync {"source_system": "salesforce_crm"}` |
+| ♻ Reset E902AI Demo Data | — | wipes every `e902ai_*`/`e902ai_integration.*` row | `POST /api/v1/e902ai/simulation/reset?full=true` |
+
+The ERP/CRM split mirrors a real FMCG systems landscape deliberately, not arbitrarily:
+product/location/sales-transaction data genuinely lives in an ERP (SAP/Oracle EBS);
+account/customer/sales-hierarchy data genuinely lives in a CRM (Salesforce or
+equivalent) — a real connector replacing either button later would target the exact
+same `source_system` value and the exact same tables, only the extraction mechanism
+changes (Section 8.2's existing "sync target, not sync mechanism, is what the schema
+commits to" point, restated here as the concrete UI contract).
+
+### 11.2 Determinism, idempotency, and tenant isolation — the three properties this had to get right
+
+- **Deterministic, not random** — every generated value (SKU names, category mix,
+  sales volume, seasonal pattern, promotion timing) is derived from a stable
+  `hashlib.sha256` seed built from `(client_company_id, entity index)`, never Python's
+  `random` module — the same discipline `scripts/generate_synthetic_documents.py`
+  already established for Propguru and restated explicitly in that project's own
+  history after it mattered for reproducibility. Re-running a sync for the same company
+  regenerates the *same* dataset, not a new one each time.
+- **Idempotent (safe to re-click)** — every insert is an upsert keyed on each table's
+  natural key (`(client_company_id, sku_code)` for products, etc.) — same discipline as
+  Propguru's `POST /inventory/sync`. A second click of "🏭 Sync from SAP ERP" updates
+  `synced_at` and leaves the data otherwise unchanged, never duplicates rows.
+- **Tenant-isolated by construction** — every generated row carries the clicked
+  company's `client_company_id`; the Master Data page requires selecting one company
+  before any sync button is enabled, and every read on the page is scoped to that
+  selection only. Section 4.3 named this the single hardest correctness requirement in
+  the whole document — seeding **two** demo companies (not one) via the first button is
+  a deliberate design choice, not a demo nicety, so isolation is something the page can
+  visibly prove (switch the company selector, watch the tables change) rather than
+  something taken on faith with only one company ever having existed.
+
+### 11.3 Every sync is audited, same as every other domain's sync in this platform
+
+Each button click writes one `e902ai_integration.sync_run` row (`source_system`,
+`rows_seen`/`rows_upserted`, `triggered_by = "manual"`) — the Master Data page shows a
+small sync-run history table underneath the buttons, identical in spirit to Propguru's
+`GET /inventory/sync-runs` panel. There is no scheduled/automatic sync in this phase —
+every sync is a deliberate, operator-triggered click, matching Section 13's phased
+scope (Celery-beat-driven periodic sync, if ever wanted, is explicitly a later phase,
+not part of this one).
+
+### 11.4 Verification
+
+Alembic migration `041_e902ai_domain_schema.py` applied cleanly against the running
+`postgres` container. `uv run ruff check --select F821,F401,F841` clean on every new
+file. `uv run pytest -q` — 560/561 pass (25 new tests for the synthetic generator's
+pure functions — determinism, natural-key collision-freedom, discontinued-SKU
+exclusion — in `tests/test_e902ai_simulation.py`), same single pre-existing unrelated
+failure as every other domain in this repo since Propguru's own Phase 0
+(`TestCheckCategoryZeros::test_all_zeros_in_category_flagged`, unrelated to this
+domain). `app.openapi()` resolves cleanly — 183 total paths, 15 new under
+`/api/v1/e902ai/*`. **Live-verified end-to-end in a real browser**
+(`/e902ai/master`, `/e902ai`): seeded 2 demo companies, synced SAP ERP (1,103 rows:
+30 products, 6 locations, sales history, promotions) and Salesforce CRM (8 customers)
+for one company, confirmed the *other* company showed zero rows across every table
+(tenant isolation, Section 4.3's hardest requirement, holding in practice not just in
+schema), confirmed re-sync is idempotent (product count stayed 30, not doubled), and
+confirmed reset wipes cleanly. Zero browser console errors during the full click-through.
+
+### 11.5 Forecast-domain reset — ✅ Implemented (§13 Phase 6)
+
+Originally planned to follow Propguru's precedent literally (wipe forecast/review
+state, leave the integration mirror untouched by default). Once actually implemented,
+this turned out to need a real adjustment specific to E902AI's tenant model — see
+§13's Phase 6 implementation notes for the full reasoning and live verification: the
+DEFAULT reset wipes only `e902ai_forecast_run`/`.._line`/`.._accuracy`; client
+companies, users, holiday calendar, and the `e902ai_integration` mirror are all left
+untouched by default (not just the mirror, unlike Propguru — because unlike Propguru's
+deals/properties, `client_company_id` here is the tenant ROOT the mirror itself is
+keyed to, so wiping the company while preserving mirror rows would orphan them). A new
+`?full=true` flag wipes everything, matching the original Phase 1 reset behavior.
 
 ---
 
@@ -849,15 +956,409 @@ none of these are silently baked in.
 Sequenced so each phase is independently demoable, mirroring Propguru's own phased
 rollout discipline (small, reviewable, testable increments — not one big-bang build).
 
-| Phase | Delivers | Depends on |
-|---|---|---|
-| **0 — Platform scaffolding** | `e902ai` company registered in `settings.companies_to_show` + `base.html` nav; empty domain route/template/tool packages created; `e902ai_client_company`/`e902ai_user` tables + basic onboarding endpoint | Nothing — pure scaffolding, same shape as any new domain's day-one skeleton |
-| **1 — Master data + tenant scoping** | `e902ai_integration` schema + tables (6.2); tenant-scoped auth (9.1); the synthetic ERP generator (8.2) seeding 2 client companies; explicit multi-tenant isolation tests | Phase 0 |
-| **2 — Statistical baseline** | Deterministic forecast baseline computation (7.1), zero LLM involvement, `e902ai_forecast_run`/`e902ai_forecast_line` tables, a "Generate Baseline Forecast" trigger with no AI layer yet — a real, demoable milestone on its own | Phase 1 |
-| **3 — AI agent pipeline** | The 4-worker supervisor pipeline (7.2), verification loop (7.4), review-by-exception routing (7.3), `AgentAction` HITL wiring (8.4) | Phase 2 |
-| **4 — Review UI + refinement** | `/e902ai/review` exception queue, `e902ai-forecast-refiner` leaf agent, analyst-override tracking | Phase 3 |
-| **5 — Accuracy tracking** | `e902ai_forecast_accuracy`, MAPE/WAPE/bias/FVA computation, `/e902ai/accuracy` dashboards | Phase 3 (needs at least one completed forecast run; doesn't need Phase 4) |
-| **6 — Simulation/seed + reset** | `/simulation/seed`/`/simulation/reset` for demoability (Section 11) | Phases 1–5 |
+| Phase | Delivers | Depends on | Status |
+|---|---|---|---|
+| **0 — Platform scaffolding** | `e902ai` added as a valid `COMPANIES_TO_SHOW` token (9.0) + `base.html` nav block; empty domain route/template/tool packages created (`api/routes/e902ai/`, `templates/e902ai/`, `agent/tools/e902ai/`); routers registered in `app.py` | Nothing — pure scaffolding, same shape as any new domain's day-one skeleton | ✅ Implemented |
+| **1 — Master data + tenant scoping + simulated integrations** | `e902ai_integration` schema + tables (6.2); `e902ai_client_company`/`e902ai_user`/`e902ai_holiday_calendar` (6.3/6.4); per-company API key auth (9.1); the Master Data page + seed-button-driven synthetic ERP/CRM sync (Section 11, in full) | Phase 0 | ✅ Implemented |
+| **2 — Statistical baseline** | Deterministic forecast baseline computation (7.1), zero LLM involvement, `e902ai_forecast_run`/`e902ai_forecast_line` tables, a "Generate Baseline Forecast" trigger with no AI layer yet — a real, demoable milestone on its own | Phase 1 | ✅ Implemented |
+| **3 — AI agent pipeline** | The 4-worker supervisor pipeline (7.2), verification loop (7.4), review-by-exception routing (7.3), `AgentAction` HITL wiring (8.4) | Phase 2 | ✅ Implemented |
+| **4 — Review UI + refinement** | `/e902ai/review` exception queue, `e902ai-forecast-refiner` leaf agent, analyst-override tracking | Phase 3 | ✅ Implemented |
+| **5 — Accuracy tracking** | `e902ai_forecast_accuracy`, MAPE/WAPE/bias/FVA computation, `/e902ai/accuracy` dashboards | Phase 3 (needs at least one completed forecast run; doesn't need Phase 4) | ✅ Implemented |
+| **6 — Forecast-domain reset** | Extend `/simulation/reset` to also wipe forecast/review state (11.4), leaving the integration mirror untouched by default | Phases 1–5 | ✅ Implemented |
+
+**Phase 0/1 implementation notes** (what was actually built, why some choices were
+made the way they were, kept here rather than scattered across Section 11 so the build
+history stays in one place per the existing convention in this repo's other design
+docs):
+
+- **Two demo client companies seeded, not one** — "Northfield Foods Ltd" and
+  "Everclean Home Care" — specifically so tenant isolation (4.3, the hardest
+  correctness requirement in this whole document) is something the Master Data page
+  can visibly demonstrate by switching the company selector, not something asserted
+  with only one company ever having existed to test against.
+- **`e902ai_client_company.api_key` is generated at seed time** (a random 32-byte
+  token, distinct per company) per Section 9.1's design — but request-level enforcement
+  of "this key may only see this company's data" is deferred to whichever phase first
+  builds a genuinely tenant-scoped read (Phase 2+, once forecast runs exist and there's
+  real risk of cross-tenant leakage through a query). Phase 1's own endpoints all take
+  `client_company_id` as an explicit path/query parameter rather than deriving it from
+  auth, since the Master Data page itself needs to switch between companies within one
+  operator session (an Ops/platform-operator page, not a per-tenant planner page) —
+  this is *not* yet the tenant-isolated auth boundary Section 9.1 describes for
+  eventual planner-facing pages, and shouldn't be mistaken for it.
+- **Sales history volume was deliberately capped, not a full SKU × location × customer
+  × 24-month cross product** — each product is assigned 2–3 "home" locations
+  (deterministically, via the same seeded hash) rather than being sold everywhere, and
+  `customer_code` is left null for most rows (representing an all-channel aggregate)
+  with only a handful of rows attributed to a specific key account. This keeps a synced
+  company's `sales_history` in the low thousands of rows rather than tens of thousands,
+  while still exercising every column the schema defines.
+
+**Phase 2 implementation notes**:
+
+- **`generate_forecast_lines()` (`src/fde_agent/agent/e902ai_forecast_baseline.py`) is a
+  pure function with zero DB access** — same discipline as Propguru's
+  `_compute_canonical_assignments`/BRE engine — so the seasonal-naive math (§7.1) is
+  directly unit-tested (13 tests) without a database, including a dedicated regression
+  test that a deliberately-seasonal SKU (Dec 3x every other month) actually produces a
+  higher December baseline than June.
+- **Only (SKU, location) combinations that have ever appeared in `sales_history` get a
+  forecast line** — not every theoretical SKU × every company location. This wasn't
+  fully spelled out in the original §7.1 text and was a real scope decision made during
+  implementation: forecasting a SKU for a location it's never been distributed to would
+  produce a meaningless zero-history number, and real FMCG demand planning doesn't work
+  that way either. A brand-new SKU with literally zero sales anywhere (not even 1-2
+  sparse months) still gets no line — the category-fallback path only helps a SKU that
+  has *started* selling somewhere but not long enough yet for its own seasonal pattern.
+- **The category-level fallback is location-agnostic** — a SKU below the 3-month
+  minimum gets the *same* category-average baseline at every location it's sold at,
+  not a per-location category average. Confirmed live: SKU-0001 (deliberately launched
+  2 months ago, per §11's synthetic generator) produced byte-identical baseline numbers
+  at both of its home locations. Acceptable for Phase 2 — a genuinely new SKU has no
+  location-specific signal to differentiate on yet anyway — but worth knowing before
+  assuming the fallback path is location-aware.
+- **`source="system"` and `status="baseline_ready"` are additions to the vocabulary
+  §6.5 originally sketched** (which only anticipated `agent`/`analyst` sources and
+  `pending`/`running`/`review`/`approved`/`failed` statuses) — a plain deterministic
+  computation is neither an agent nor an analyst, and "the baseline exists, no AI has
+  run yet" is a real, distinct state from anything in the original enum. Both are
+  documented directly on the ORM classes (`E902aiForecastRun`/`E902aiForecastLine` in
+  `db/models.py`) so Phase 3 doesn't rediscover this the hard way.
+- **A lightweight readiness gate, not the full §8.5 mechanism** — `POST /forecast-runs`
+  422s with a clear message if zero sales-history rows exist for the company, verified
+  live against an unsynced company. This is *not* `evaluate_forecast_readiness()` from
+  §8.5 (which needs Phase 3's derived-score concepts to mean anything) — just enough to
+  avoid the "silently emit an all-zero forecast" failure mode this platform has
+  repeatedly had to fix after the fact in other domains (e.g. Propguru §32).
+- **Verified live end-to-end**, not just unit-tested: generated a real 6-month baseline
+  against a synced company (360 lines: ~60 SKU×location combos × 6 periods), confirmed
+  an established SKU used its own 17-24 months of history at `confidence="high"`, a
+  deliberately-recent SKU fell back to its category average at `confidence="medium"`
+  with the fallback correctly named in `adjustment_reasoning`, the readiness gate
+  blocked an unsynced company with a clear 422, and forecast runs/lines for one company
+  were completely invisible when querying as the other (tenant isolation holding for
+  this new domain area too, not just Section 11's). Browser click-through (Playwright)
+  on `/e902ai/forecast` — company selection, "Generate Baseline Forecast", the runs
+  table, expanding a run's lines with pagination and SKU filtering — zero console
+  errors. `uv run pytest -q` — 573/574 pass (13 new tests), same single pre-existing
+  unrelated failure since Propguru's own Phase 0. `app.openapi()` — 186 total paths (3
+  new under `/api/v1/e902ai/forecast-runs*`).
+
+**Phase 3 implementation notes**:
+
+- **The verification loop is NOT actually domain-pluggable in the platform today, despite
+  "platform core is never touched per use case" being this project's stated principle** —
+  checked before building anything: `supervisor_agent.py:build_supervisor_graph` hardcodes
+  a `verification_domain` feature-flag dispatch with exactly two branches (`"sandhar"` →
+  `_make_sandhar_verifier_node`, else → Propguru's `_make_verifier_node`). Every domain
+  that wants Phase-1-code-grader-style verification has, in practice, added its own
+  branch here. Rather than treating this as an untouchable rule the empirical precedent
+  already contradicts, Phase 3 follows the established pattern exactly: added
+  `_make_e902ai_verifier_node` (mirroring Sandhar's single-deterministic-check shape,
+  not Propguru's two-phase code+model grader — Phase 2/model-grading is explicitly
+  skipped, matching §7.4's "optional") plus a third `elif verification_domain == "e902ai"`
+  branch. This is the one genuine, deliberate platform-core touch in this whole domain —
+  everything else (HITL, Celery, LangGraph orchestration itself) is reused with zero
+  changes.
+- **No new review UI was built, deliberately** — `/api/v1/actions/{id}/approve` already
+  generically replays whatever `approval_action` HTTP call a proposal's creator supplied;
+  `e902ai_propose_forecast_lines` just points that call at
+  `PATCH /forecast-runs/{id}/approve`. The existing, platform-wide `/approvals` page
+  needed zero E902AI-specific code to display and let an analyst approve/reject a batched
+  forecast-exception proposal — verified live (§ below), not assumed.
+- **One `AgentAction` per forecast run, not per line** — a deliberate, explicit departure
+  from Propguru's "every AI output is its own proposal" granularity, justified purely by
+  scale (§7.3): a mid-size run can have hundreds of exception lines; requiring individual
+  sign-off would recreate the bottleneck this whole use case exists to remove. Approving
+  the one action bulk-resolves every `pending_review` line in that run.
+- **Review-by-exception implemented 3 of the design's original 5 thresholds** — large
+  deviation (>25%) and low confidence are both implemented as literally specified;
+  "no historical analog" was folded into the low-confidence check rather than kept
+  separate, since Phase 2's own confidence heuristic (`e902ai_forecast_baseline.py`'s
+  `_confidence_for`) already assigns "low" specifically when a line fell back to a
+  category-level average with too little history — a second, independent check for the
+  same underlying condition would be redundant, not additive. `promo_no_comp` (an active
+  promotion with no historical promo-period sales to estimate a lift from) is
+  implemented as its own distinct check. The 5th ("planner-flagged SKU watchlist") is
+  **not implemented** — no watchlist data source exists anywhere in this schema yet;
+  documented as a real gap in `e902ai_review_thresholds.py`'s own docstring, not silently
+  dropped.
+- **Two real bugs found and fixed via live testing, not caught by unit tests** (both
+  pure-function suites — 32 new tests across the threshold classifier and code-grader
+  checks — passed throughout; neither bug lived in logic those tests could reach):
+  1. **`e902ai_forecast_run.status` never transitioned to `"review"` when real exceptions
+     existed** — `evaluate-and-finalize` updated line-level `review_status` but never
+     the run's own `status`, so `_check_proposal_completed`'s `PROPOSAL_INCOMPLETE` check
+     correctly kept failing every single retry (confirmed live: a real run with 20
+     genuine exceptions, a correctly-created `AgentAction`, and correctly-adjusted
+     forecast lines still escalated after 3 attempts purely because nothing ever flipped
+     `status` off `"running"`). Fixed by having `evaluate-and-finalize` itself set
+     `status = "review"` whenever `exception_count > 0` — placed in the deterministic
+     endpoint, not the tool, so it's correct regardless of how many times or in what
+     order an agent's own turn-taking calls it (the same "don't trust agent turn order,
+     make correctness structural" discipline Propguru's own history is full of).
+  2. **After escalation, the supervisor's LLM kept calling `e902ai-forecast-proposer`
+     again anyway** — confirmed live: the verifier's escalate message said "escalating
+     with grader-flag marker" but never explicitly told the supervisor to stop, and the
+     supervisor is a separate per-round LLM decision that isn't bound by what an earlier
+     message implied. Result: several more rounds, each creating a fresh duplicate
+     `AgentAction` for the same already-escalated run, until `max_rounds` finally cut it
+     off — 3 stale duplicate proposals were found and manually dismissed during this
+     investigation. This is the **exact same failure mode Sandhar's own verifier had
+     already hit and fixed** (`_guard_escalated_shifts`, its own docstring: "observed in
+     testing: it kept re-calling sandhar-resource-allocator... for a dozen+ rounds") —
+     recognizing the precedent, applied the identical two-part fix rather than trusting
+     the prompt wording alone a second time: (a) the escalate message now explicitly says
+     "STOP — do NOT call e902ai-forecast-proposer again... call FINISH", **and** (b) a
+     new hard guardrail, `_guard_escalated_e902ai_run` (a simpler, single-scope version
+     of Sandhar's per-shift guard, appropriate since a forecast run has one scope, not
+     Sandhar's many parallel shifts) — wraps the worker node so a repeat call after
+     `grader_verdict == "escalate"` is a free no-op, never a real LLM invocation, no
+     matter what the supervisor's own model decides.
+- **Verified fully live, end-to-end, after both fixes**: generated a fresh 3-month
+  baseline (180 lines) for a real synced company, triggered the AI pipeline, watched it
+  correctly adjust and classify lines (165 auto-approved, 15 flagged — all
+  `low_confidence`, correctly correlated with the deliberately-recent SKU from Phase 1's
+  synthetic data), pass the code grader on the **first** attempt (`verification_retries:
+  0`, `grader_flags: null`) — confirming the status-transition fix actually resolved the
+  root cause rather than just masking it — found the real `AgentAction` at `/approvals`
+  with correctly-grouped `display_data`, approved it through the platform's generic
+  endpoint, and confirmed both the forecast run (`status: "approved"`) and all 15
+  previously-`pending_review` lines (`review_status: "approved"`) updated correctly.
+  Tenant isolation re-confirmed for this new surface (an unsynced company's
+  `GET /forecast-runs` returns empty). Browser click-through on the updated
+  `/e902ai/forecast` page (▶ Run AI Pipeline button, live status polling, grader-result
+  badge, per-line review-status badges) — zero console errors.
+  `uv run pytest -q` — 605/606 pass (32 new tests: threshold classification + code-grader
+  checks), same single pre-existing unrelated failure since Propguru's own Phase 0.
+  `app.openapi()` — 193 total paths (7 new under `/api/v1/e902ai/forecast-runs/*`).
+- **Not yet done** (deliberately out of scope for this phase): no live test of an
+  Anthropic-backed worker (none of these 5 configs use `provider: anthropic`); the
+  5th review threshold (planner watchlist) remains unimplemented, as noted above; no
+  automated test reproduces either of the two live-found bugs end-to-end (both required
+  a real multi-round LangGraph execution against a real LLM — the same
+  "verified live, not unit-testable" limitation this project has repeatedly noted for
+  cross-request orchestration bugs in every other domain).
+
+**Phase 4 implementation notes**:
+
+- **`/e902ai/review` complements `/approvals`, it doesn't replace it** — both remain
+  live, coexisting entry points into the same underlying data. `/approvals` (Phase 3,
+  unchanged) is the "I trust the AI, bulk-approve everything" path; `/e902ai/review`
+  (new) is the "let me look at each flagged line individually" path — a planner can use
+  either, or both, on the same run. This mirrors the intent behind Propguru's refine
+  canvas existing alongside its plain Approve button, not a novel pattern for this
+  domain.
+- **No new schema/migration was needed** — every column Phase 4 needed
+  (`review_status`, `exception_reason`, `reviewed_by`, `reviewed_at`, `source`,
+  `adjustment_reasoning`) was already added to `E902aiForecastLine` back in Phase 2/3;
+  this phase's job was to actually *use* the full 5-value `review_status` vocabulary
+  design doc §6.5 originally specified (`auto_approved | pending_review | approved |
+  adjusted | rejected`) — Phase 3 had only ever produced the first two. `reviewed_by`
+  (a `UUID` FK to `e902ai_user`) is left unset by every Phase 4 endpoint — there is no
+  session/identity system yet to populate it from (the same deferred-auth scope already
+  flagged in Phase 1's own implementation notes, §4.3); `reviewed_at` is set correctly
+  throughout.
+- **Three distinct per-line outcomes, deliberately different `source`/`review_status`
+  combinations** (verified live, not just designed): "Keep As-Is" leaves the VALUE
+  untouched (still whatever an AI adjustment or the plain baseline computed) and only
+  changes the DECISION — `review_status="approved"`, `source` unchanged. "Revert to
+  Baseline" discards any AI adjustment entirely — `final_units` reset to
+  `statistical_baseline_units`, `ai_adjusted_units` cleared, `review_status="rejected"`,
+  `source="system"` (the value is deterministic again, not analyst-authored). "Refine
+  with AI" is the only path that produces `review_status="adjusted"`, `source="analyst"`
+  — the audit trail can tell "analyst endorsed the AI's number" apart from "analyst
+  directed a specific new number" apart from "analyst discarded the AI's number
+  entirely," a real, load-bearing distinction the original 5-value vocabulary was built
+  for but Phase 3 alone never exercised.
+- **`e902ai-forecast-refiner` is a synchronous single-shot leaf agent invoked via the
+  existing generic `POST /agents/{name}/run/async` + `GET /runs/{id}` poll mechanism**
+  (the same pattern Propguru's `propguru-vastu-scorer`/reputation scorers use for their
+  "▶ Score X" buttons) — **not** a full SSE-streaming multi-turn refine canvas like
+  Propguru's `propguru-evaluation-refiner`. This is a deliberate scope reduction, not an
+  oversight: a streaming chat-style canvas is real additional infrastructure (an SSE
+  endpoint, incremental preview rendering) that Phase 4's actual ask (a planner corrects
+  one line, sees the result) doesn't need — one instruction in, one concrete number out,
+  matches the async-run-and-poll pattern already proven elsewhere in this codebase.
+  Registering + activating this agent is required before first use (the same one-time
+  step every standalone leaf agent in this project needs, per the Phase 0 finding that
+  the standalone REST route checks DB activation even though a supervisor's internal
+  workers don't) — added to `CLAUDE.md`.
+- **`_maybe_complete_run()` closes a real coherence gap the design's own two entry
+  points would otherwise have left open**: if every exception line gets resolved
+  individually via `/e902ai/review` (never touching the batched Approve button at
+  `/approvals`), nothing else would ever flip `forecast_run.status` off `"review"` —
+  confirmed this matters by testing it directly: resolving all 15 exception lines
+  one-by-one via the API correctly auto-transitioned the run to `"approved"` with zero
+  manual bulk-approve call. The batched `AgentAction` is deliberately **not**
+  auto-dismissed when this fires (documented trade-off, not a bug) — it can look stale
+  at `/approvals` afterward, but approving it there is a harmless, verified-live
+  idempotent no-op (zero lines left `pending_review` for it to touch), which is the
+  actual correctness bar, not "the UI never shows anything redundant."
+- **Verified fully live, end-to-end, on all three per-line paths and the refiner's
+  arithmetic**: approved one line as-is, rejected a second (confirmed `final_units`
+  reverted exactly to `statistical_baseline_units`), and refined a third by typing
+  *"increase by 25%, we're launching a national ad campaign for this SKU"* — the agent
+  read the line's current baseline (200.9), computed 200.9 × 1.25 = **251.125** exactly,
+  and called the tool with that precise figure and a reasoning quoting the planner's own
+  stated rationale, not a generic restatement. Progress bar and run-pill counts updated
+  correctly after each action (browser click-through, zero console errors). Resolved the
+  remaining 12 lines via direct API calls and confirmed the run auto-completed to
+  `"approved"` with no bulk-approve call, then confirmed approving the now-redundant
+  `AgentAction` at `/approvals` was a genuine no-op. `uv run pytest -q` — 605/606 (no new
+  pure-function tests this phase — every new surface is either endpoint glue code or a
+  leaf-agent config, matching this project's own established practice of verifying that
+  kind of code live rather than via unit tests, e.g. Propguru's own scorer-agent
+  additions), same single pre-existing unrelated failure since Phase 0 of this whole
+  project. `app.openapi()` — 197 total paths (4 new).
+- **Not yet done** (deliberately out of scope for this phase): no live test of an
+  ambiguous/qualitative refinement instruction with no explicit number (e.g. "this SKU
+  is being discontinued next quarter") — the prompt instructs the agent to use judgment
+  for this case, but it wasn't exercised live, only the explicit-percentage case was;
+  no bulk multi-select on `/e902ai/review` (e.g. "approve all `low_confidence` lines at
+  once") — every action there is still one line at a time, `/approvals`' single-click
+  bulk action remains the only true one-click-for-everything path; no UI surfacing of
+  `source`/`reviewed_at` on `/e902ai/review` itself once a line resolves (it just
+  disappears from the pending list) — the full audit detail is only visible via the API
+  or `/e902ai/forecast`'s lines table, not inline on the review page itself.
+
+**Phase 5 implementation notes**:
+
+- **"Simulate Actuals" stands in for the one thing this POC structurally cannot have:
+  real time passing.** Real accuracy tracking needs sales actuals to land for a period
+  that already had a forecast — which only happens once that period is actually in the
+  past. Every forecast run in this design always targets FUTURE periods
+  (`future_periods()`, Phase 2), so there's nothing to compare against without either
+  waiting for real months to elapse or synthesizing what "the real numbers, once they
+  came in" would plausibly look like. Chose the latter, following the exact precedent
+  already established for "connect to a real system, eventually" gaps in this project
+  (Phase 1's synthetic ERP/CRM sync) — documented explicitly in
+  `e902ai_forecast_accuracy.py`'s own module docstring, not left implicit.
+- **The injected forecast error is deliberately real, not a perfect echo** — `generate_
+  actuals()` applies a deterministic ±20% error per line (seeded on company+SKU+
+  location+period+"actual", distinct from every other seed used elsewhere in this
+  domain) rather than simply setting `actual_units = final_units`. A perfect echo would
+  make every accuracy metric trivially 0%/100%-perfect and useless as a demo — verified
+  live this matters: the real run showed a realistic 10.11% MAPE, not 0%.
+- **MAPE/WAPE/bias/FVA are computed fresh on every read, never persisted** — only the
+  one genuinely new fact (`actual_units`) is stored on `E902aiForecastAccuracy`;
+  everything else is derived in `compute_accuracy_metrics()`/`group_accuracy_records()`
+  at request time. This is a direct extension of design doc §6.5's own stated principle
+  ("aggregated views computed on read") down to the per-line derived metrics too — the
+  same "never a second, drifting copy of a formula" discipline CLAUDE.md's hard stop #3
+  already established for Propguru's price normalization.
+- **FVA (Forecast Value Add) is the metric that actually validates whether Phase 3's AI
+  layer is earning its keep** — `mape(baseline-only) - mape(final)` for the same group,
+  only computable because Phase 2 kept `statistical_baseline_units` as a permanent,
+  never-overwritten column (design doc §7.1's own stated precondition for this metric,
+  confirmed still holding 3 phases later). Verified live: overall FVA was a small
+  positive 0.09% (barely any AI adjustment happened in the tested run — most lines were
+  `auto_approved`, baseline untouched), while the Personal Care category (which had more
+  analyst-refined lines from Phase 4 testing) showed a distinctly higher +0.43% FVA —
+  the metric correctly reflects that AI/analyst adjustment helped more where it was
+  actually applied, not a flat number regardless of input.
+- **`simulate-actuals` also backfills the generated numbers into `e902ai_integration.
+  sales_history` itself** (as `source_system="synthetic_actuals"`), not just into the
+  accuracy table — so a FUTURE forecast run's trailing-history window naturally picks
+  these periods up as real data, exactly matching how a real production system's history
+  organically grows as time passes. This wasn't strictly required to answer "what's the
+  accuracy," but was cheap to add correctly and keeps the whole domain's data model
+  internally consistent rather than leaving simulated actuals as a dead-end side table.
+- **Idempotent by construction** — both the accuracy row (upsert by the unique
+  `forecast_line_id`) and the sales_history backfill (upsert by the existing natural
+  key) use the same `on_conflict_do_update` pattern established in Phase 1 — verified
+  live that calling `simulate-actuals` twice in a row produces the identical
+  `actuals_recorded` count with no duplicate rows.
+- **Verified fully live, end-to-end**: simulated actuals for a real 201-line approved
+  run, got a realistic overall MAPE of 10.11% / WAPE of 10.31% / avg bias +0.39% (72
+  over-forecast, 81 under-forecast, 48 on-target) / FVA +0.09%; confirmed the category
+  breakdown (`group_by=category`) correctly joins through `e902ai_integration.product`
+  and shows meaningfully different metrics per category; confirmed tenant isolation
+  holds (the OTHER company's `/accuracy` call correctly returned all-null metrics, no
+  crash, no cross-tenant leakage). Browser click-through on the new `/e902ai/accuracy`
+  dashboard (company selector, per-run "▶ Simulate Actuals" button, color-coded stat
+  tiles, group-by breakdown table) — zero console errors.
+  `uv run pytest -q` — 623/624 pass (18 new tests for the pure metrics-computation
+  module, covering the zero-actual-units divide-by-zero guard, WAPE-vs-MAPE volume
+  weighting, and positive/negative/zero FVA cases), same single pre-existing unrelated
+  failure since Phase 0. `app.openapi()` — 200 total paths (3 new).
+- **Not yet done** (deliberately out of scope for this phase): no automatic/scheduled
+  actuals simulation (it's a manual per-run button, matching every other "simulate
+  external reality" action in this domain — Phase 1's ERP/CRM sync buttons are the same
+  shape); the `forecast_run` group-by option groups by raw UUID (no period-range label
+  join) — usable but less readable than the sku/category/location options, a minor
+  polish gap; no accuracy trend-over-time view (e.g. "is MAPE improving run over run for
+  this company") — the current dashboard shows a snapshot across whatever's been
+  simulated, not a time series, since a company only had one forecast run with
+  simulated actuals available to verify against in this session.
+
+**Phase 6 implementation notes**:
+
+- **A real, latent bug was found and fixed while extending this endpoint, not just
+  extended** — `/simulation/reset`'s original (Phase 1) implementation predates
+  `e902ai_forecast_run`/`.._line`/`.._accuracy` entirely and never deleted them. Left
+  as-is, every reset from Phase 3 onward would have silently orphaned forecast rows
+  (still referencing a `client_company_id` that no longer resolves to anything, since
+  the company itself WAS being deleted) — invisible cruft, not a crash. Worse: since
+  `e902ai_forecast_line.reviewed_by` is a REAL foreign key to `e902ai_user.id` (added in
+  Phase 4), deleting `e902ai_user` while any forecast line still had `reviewed_by` set
+  would have hit a live FK violation and failed the whole reset outright. This never
+  fired in this project's own testing purely because `reviewed_by` happens to have been
+  left unset throughout (Phase 4's own documented "no auth/identity system yet" gap) —
+  a real production/demo user resolving lines through `/e902ai/review` first and then
+  hitting reset would have found this the hard way. Fixed by adding the 3 forecast
+  tables to the delete list in FK-safe order (`accuracy` → `line` → `run`, before
+  anything that references or is referenced by them).
+- **Deliberately departs from Propguru's literal reset precedent, for a reasoned reason
+  specific to this domain's own tenant model** — Propguru's reset wipes its authored
+  domain data (deals/properties/evaluation reports) by default and leaves its
+  `propguru_inventory` mirror schema untouched; naively copying that split onto E902AI
+  would mean wiping `e902ai_client_company` by default while leaving
+  `e902ai_integration.*` untouched. That's structurally wrong for this domain
+  specifically: `client_company_id` is the TENANT ROOT the mirror is keyed to (unlike
+  Propguru's deals/properties, which are peer authored objects, not a tenant anchor) —
+  wiping the company while preserving mirror rows that reference it would leave those
+  rows permanently orphaned and unreachable (no company left to scope a read to under),
+  the opposite of what a clean reset should produce. Resolved by keeping company/user/
+  holiday-calendar/mirror together as one unit, touched only by the new `?full=true`
+  flag — the DEFAULT reset instead wipes only the genuinely new "forecast/review state"
+  Phase 6 was actually asked to add (forecast runs/lines/accuracy), leaving companies,
+  users, and the synced ERP/CRM data completely untouched. This is a real, deliberate
+  divergence from the literal wording of design doc §11.5's own original plan ("leaving
+  the integration mirror untouched by default" — true here too, just paired with also
+  leaving the company/user data untouched, which §11.5 didn't originally anticipate
+  needing to say explicitly since Phase 6 hadn't been reached yet when that section was
+  written).
+- **The existing Master Data page's "Reset E902AI Demo Data" button keeps its original,
+  already-documented promise** (full wipe) rather than silently changing behavior out
+  from under a button whose warning text explicitly said what it does — updated to call
+  `?full=true` explicitly and updated its confirm-dialog text to also mention forecast
+  runs. No new UI entry point was added for the lighter, new default reset — it's
+  reachable via the API/CLAUDE.md only for now (see "Not yet done" below).
+- **Verified fully live, both modes, against real data with real FK relationships
+  present** (2 companies, a completed forecast run with 134+ lines, simulated accuracy
+  records, synced ERP/CRM mirror data): default reset correctly wiped the forecast run
+  (1 → 0) while leaving both companies and the full ERP/CRM mirror completely untouched
+  (`product_count`/`sales_history_row_count` identical before and after) — then
+  confirmed immediately regenerating a fresh baseline forecast worked with zero
+  re-seeding or re-syncing (134 lines, `status: "baseline_ready"`), the actual value
+  proposition this phase exists for. Separately verified `?full=true` correctly wiped
+  companies down to zero with no FK errors (the fixed deletion order holding under real
+  data, not just in theory). Browser-verified the Master Data reset button's actual
+  network request includes `?full=true` and its confirm dialog shows the updated
+  warning text — zero console errors. `uv run pytest -q` — 623/624 pass (unchanged count
+  — this phase is pure DB-deletion endpoint logic with no new pure function to unit
+  test, verified live instead, matching this project's own established practice for
+  this class of glue code), same single pre-existing unrelated failure since Phase 0.
+- **Not yet done** (deliberately out of scope for this phase): no dedicated UI button
+  for the new lighter default reset (e.g. a "Clear Forecast History" action on
+  `/e902ai/forecast` or `/e902ai/accuracy`) — the reset endpoint itself is domain-wide,
+  not company-scoped (matching Propguru's own reset, which is also domain-wide, not
+  per-deal), so a company-scoped-looking button in a company-scoped page would be
+  subtly misleading about its actual blast radius; adding one well would need either
+  scoping the reset itself to one company or a clearer "this affects every company"
+  warning, neither of which felt worth the added complexity for what wasn't explicitly
+  asked for this phase.
 
 **Explicitly deferred, not designed in this document**: Planning, Supplier Cost of
 Goods, Supply/Lead-Time Risk, and Scenario Planning (use cases 2–5) — each would get
