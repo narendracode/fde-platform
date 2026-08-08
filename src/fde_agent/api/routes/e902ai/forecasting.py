@@ -207,18 +207,40 @@ async def get_forecast_run(forecast_run_id: str, session: AsyncSession = Depends
     return _run_out(run)
 
 
+_RESOLVED_REVIEW_STATUSES = ("approved", "rejected", "adjusted")
+
+
 @router.get("/forecast-runs/{forecast_run_id}/lines")
 async def list_forecast_lines(
     forecast_run_id: str,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     sku_code: str | None = Query(None),
+    review_status: str | None = Query(
+        None,
+        description="Filter by exact review_status (pending_review|auto_approved|approved|"
+        "rejected|adjusted), or the special value 'resolved' meaning "
+        "approved|rejected|adjusted (any line a human has explicitly decided on).",
+    ),
+    ai_adjusted: bool | None = Query(
+        None,
+        description="If true, only lines where ai_adjusted_units is set — i.e. either the "
+        "Phase 3 seasonality/promotion pipeline or an analyst's AI refinement actually moved "
+        "the number away from the statistical baseline. Independent of review_status: an "
+        "AI-adjusted line can be auto_approved, pending_review, approved, rejected, or adjusted.",
+    ),
     session: AsyncSession = Depends(get_session),
 ):
     rid = _parse_uuid(forecast_run_id, "forecast_run_id")
     stmt = select(E902aiForecastLine).where(E902aiForecastLine.forecast_run_id == rid)
     if sku_code:
         stmt = stmt.where(E902aiForecastLine.sku_code == sku_code)
+    if review_status == "resolved":
+        stmt = stmt.where(E902aiForecastLine.review_status.in_(_RESOLVED_REVIEW_STATUSES))
+    elif review_status:
+        stmt = stmt.where(E902aiForecastLine.review_status == review_status)
+    if ai_adjusted:
+        stmt = stmt.where(E902aiForecastLine.ai_adjusted_units.isnot(None))
 
     total = (await session.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
     stmt = (

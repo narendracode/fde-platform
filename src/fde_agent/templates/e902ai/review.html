@@ -35,11 +35,16 @@
     .run-pill:hover { border-color: #7c3aed; background: #faf5ff; }
     .run-pill.selected { border-color: #7c3aed; background: #ede9fe; }
     .run-pill .count { font-weight: 700; color: #92400e; }
-    .progress-bar-row { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+    .progress-bar-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
     .progress-track { flex: 1; height: 8px; background: #f3f4f6; border-radius: 4px; overflow: hidden; }
     .progress-fill { height: 100%; background: #16a34a; transition: width .3s; }
+    .filter-tab-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+    .filter-tab { border: 1px solid #e5e7eb; border-radius: 20px; padding: 7px 14px; cursor: pointer;
+                  font-size: 12.5px; font-weight: 600; color: #6b7280; background: #fff;
+                  transition: border-color .15s, background .15s, color .15s; }
+    .filter-tab:hover { border-color: #7c3aed; color: #7c3aed; }
+    .filter-tab.active { border-color: #7c3aed; background: #7c3aed; color: #fff; }
     .line-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin-bottom: 12px; }
-    .line-card.resolved { opacity: .5; }
     .line-card-header { display: flex; justify-content: space-between; align-items: flex-start;
                          margin-bottom: 8px; flex-wrap: wrap; gap: 8px; }
     .line-title { font-weight: 700; font-size: 14px; }
@@ -50,6 +55,10 @@
     .badge-promo_no_comp { background: #dbeafe; color: #1e40af; }
     .badge-approved, .badge-adjusted { background: #dcfce7; color: #16a34a; }
     .badge-rejected { background: #f3f4f6; color: #6b7280; }
+    .badge-auto_approved { background: #f3f4f6; color: #6b7280; }
+    .badge-pending_review { background: #fef3c7; color: #92400e; }
+    .resolved-note { font-size: 11.5px; color: #16a34a; font-weight: 600; margin: 6px 0; }
+    .pagination { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12.5px; }
     .metric-row { display: flex; gap: 24px; margin: 10px 0; font-size: 13px; }
     .metric-label { color: #9ca3af; font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }
     .metric-value { font-weight: 700; font-size: 15px; }
@@ -58,7 +67,6 @@
     .refine-box { margin-top: 10px; display: none; gap: 8px; }
     .refine-box.show { display: flex; }
     .refine-box input { flex: 1; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }
-    .fallback-note { font-size: 12px; color: #6b7280; margin-top: 16px; }
   </style>
 {% endblock %}
 
@@ -66,10 +74,12 @@
 <div class="main">
   <h2>Review Queue</h2>
   <p class="subtitle">
-    Line-level triage for AI-flagged demand forecast exceptions — the alternative to
-    bulk-approving a whole run at once at <a href="/approvals" target="_blank">/approvals</a>.
-    Approve a line as-is, revert it to the statistical baseline, or ask AI to refine it in
-    plain English. See <code>docs/e902ai-demand-forecasting-design.md</code> §13 Phase 4.
+    Every forecast line in a run is visible here, not just the AI-flagged ones — use the tabs
+    below to switch between what needs your attention and what's already been decided. Approve
+    a line as-is, revert it to the statistical baseline, or ask AI to refine it in plain
+    English; every line stays editable regardless of its current status. Prefer to bulk-approve
+    everything flagged at once instead? Head to <a href="/approvals" target="_blank">/approvals</a>.
+    See <code>docs/e902ai-demand-forecasting-design.md</code> §13 Phase 4.
   </p>
 
   <div class="card">
@@ -87,12 +97,9 @@
       <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:0%"></div></div>
       <span id="progress-label" style="font-size:13px;color:#6b7280;"></span>
     </div>
+    <div class="filter-tab-row" id="filter-tabs"></div>
     <div id="line-cards"></div>
-    <div class="fallback-note">
-      Prefer to just approve everything at once instead? Head to
-      <a href="/approvals" target="_blank">/approvals</a> — approving the batched proposal there
-      resolves every line still pending in this run.
-    </div>
+    <div class="pagination" id="lines-pagination"></div>
   </div>
 </div>
 
@@ -102,6 +109,17 @@
 const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
 let _selectedCompanyId = '';
 let _selectedRunId = '';
+let _currentFilter = 'all';   // 'all' | 'pending_review' | 'auto_approved' | 'resolved'
+let _currentPage = 1;
+const PAGE_SIZE = 15;
+
+const FILTERS = [
+  { key: 'all', label: 'All Lines' },
+  { key: 'pending_review', label: 'Needs Review' },
+  { key: 'auto_approved', label: 'Auto-Approved' },
+  { key: 'ai_adjusted', label: 'AI Adjusted' },
+  { key: 'resolved', label: 'Resolved by You' },
+];
 
 function toast(msg, ok = true) {
   const t = document.getElementById('toast');
@@ -112,6 +130,23 @@ function toast(msg, ok = true) {
 }
 
 function lineKey(l) { return `${l.sku_code}__${l.location_code}__${l.period}`; }
+
+// 'ai_adjusted' is a distinct dimension from review_status (design doc §7.2 —
+// a line can be ai_adjusted AND auto_approved, AND pending_review, etc.), so
+// it needs its own query param rather than fitting into review_status.
+function filterParams(filterKey, extra) {
+  const params = new URLSearchParams(extra);
+  if (filterKey === 'ai_adjusted') params.set('ai_adjusted', 'true');
+  else if (filterKey !== 'all') params.set('review_status', filterKey);
+  return params;
+}
+
+async function fetchLineCount(filterKey) {
+  const params = filterParams(filterKey, { page: 1, page_size: 1 });
+  const r = await fetch(`/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines?${params}`, { headers: H });
+  const data = await r.json();
+  return data.total || 0;
+}
 
 async function loadCompanies() {
   const r = await fetch('/api/v1/e902ai/client-companies', { headers: H });
@@ -132,54 +167,98 @@ function onCompanyChange() {
 async function loadRunPills() {
   const r = await fetch(`/api/v1/e902ai/forecast-runs?client_company_id=${_selectedCompanyId}`, { headers: H });
   const data = await r.json();
-  const needsReview = (data.items || []).filter(run => run.status === 'review');
+  const runs = (data.items || []).filter(run => run.total_lines > 0);
   const wrap = document.getElementById('run-pills');
-  wrap.innerHTML = needsReview.length
-    ? needsReview.map(run => `
+  wrap.innerHTML = runs.length
+    ? runs.map(run => `
         <div class="run-pill ${run.id === _selectedRunId ? 'selected' : ''}" onclick="selectRun('${run.id}')">
           ${run.period_start} → ${run.period_end}
-          <span class="count">· ${run.exception_lines} to review</span>
+          <span class="count">· ${run.total_lines} lines · ${run.status}</span>
+          ${run.exception_lines > 0 ? `<span class="count">· ${run.exception_lines} flagged</span>` : ''}
         </div>
       `).join('')
-    : '<div class="empty">No forecast runs currently need review for this company 🎉</div>';
+    : '<div class="empty">No forecast runs with lines yet — generate one on the Forecast page first.</div>';
 }
 
 async function selectRun(runId) {
   _selectedRunId = runId;
+  _currentFilter = 'all';
+  _currentPage = 1;
   document.getElementById('lines-card').style.display = 'block';
   await loadRunPills();
-  await loadPendingLines();
+  await refreshTabsAndProgress();
+  await loadLines(1);
 }
 
-async function loadPendingLines() {
-  if (!_selectedRunId) return;
-  const r = await fetch(`/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines?page_size=500`, { headers: H });
-  const data = await r.json();
-  const all = data.items || [];
-  const pending = all.filter(l => l.review_status === 'pending_review');
-  const resolvedThisRun = all.filter(l =>
-    ['approved', 'rejected', 'adjusted'].includes(l.review_status)
-  ).length;
-  const totalNeedingReview = pending.length + resolvedThisRun;
-
-  const pct = totalNeedingReview ? Math.round((resolvedThisRun / totalNeedingReview) * 100) : 100;
+async function refreshTabsAndProgress() {
+  const counts = {};
+  for (const f of FILTERS) {
+    counts[f.key] = await fetchLineCount(f.key);
+  }
+  const totalNeedingReview = counts.pending_review + counts.resolved;
+  const pct = totalNeedingReview ? Math.round((counts.resolved / totalNeedingReview) * 100) : 100;
   document.getElementById('progress-fill').style.width = `${pct}%`;
-  document.getElementById('progress-label').textContent = `${resolvedThisRun} of ${totalNeedingReview} resolved`;
+  document.getElementById('progress-label').textContent =
+    totalNeedingReview
+      ? `${counts.resolved} of ${totalNeedingReview} flagged line(s) resolved by you`
+      : 'No lines have ever been flagged for review in this run';
+
+  document.getElementById('filter-tabs').innerHTML = FILTERS.map(f => `
+    <div class="filter-tab ${f.key === _currentFilter ? 'active' : ''}" onclick="selectFilter('${f.key}')">
+      ${f.label} (${counts[f.key]})
+    </div>
+  `).join('');
+}
+
+function selectFilter(filterKey) {
+  _currentFilter = filterKey;
+  _currentPage = 1;
+  document.querySelectorAll('.filter-tab').forEach(el => el.classList.remove('active'));
+  loadLines(1);
+  refreshTabsAndProgress(); // re-render tabs with correct active state
+}
+
+async function loadLines(page) {
+  if (!_selectedRunId) return;
+  _currentPage = page;
+  const params = filterParams(_currentFilter, { page, page_size: PAGE_SIZE });
+  const r = await fetch(`/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines?${params}`, { headers: H });
+  const data = await r.json();
+  const lines = data.items || [];
 
   const container = document.getElementById('line-cards');
-  if (!pending.length) {
-    container.innerHTML = '<div class="empty">All exceptions in this run have been resolved 🎉 — reload the page to see the next run needing review.</div>';
-    return;
-  }
-  container.innerHTML = pending.map(l => `
-    <div class="line-card" id="card-${lineKey(l)}">
+  container.innerHTML = lines.length
+    ? lines.map(renderLineCard).join('')
+    : '<div class="empty">No lines match this filter.</div>';
+
+  const pag = document.getElementById('lines-pagination');
+  pag.innerHTML = `
+    <button class="btn btn-outline btn-sm" ${page <= 1 ? 'disabled' : ''} onclick="loadLines(${page - 1})">← Prev</button>
+    <span>Page ${data.page} of ${data.total_pages || 1} (${data.total} line(s))</span>
+    <button class="btn btn-outline btn-sm" ${page >= data.total_pages ? 'disabled' : ''} onclick="loadLines(${page + 1})">Next →</button>
+  `;
+}
+
+function renderLineCard(l) {
+  const key = lineKey(l);
+  const isPending = l.review_status === 'pending_review';
+  const statusBadge = isPending
+    ? `<span class="badge badge-${l.exception_reason}">${l.exception_reason || 'review'}</span>`
+    : `<span class="badge badge-${l.review_status}">${l.review_status}</span>`;
+  const resolvedNote = !isPending && l.review_status !== 'auto_approved'
+    ? `<div class="resolved-note">✓ Already resolved (${l.review_status}) — you can still change this decision below.</div>`
+    : '';
+
+  return `
+    <div class="line-card" id="card-${key}">
       <div class="line-card-header">
         <div>
           <div class="line-title">${l.sku_code} — ${l.location_code} — ${l.period}</div>
-          <div class="line-sub">confidence: ${l.confidence || '—'}</div>
+          <div class="line-sub">confidence: ${l.confidence || '—'} · source: ${l.source}</div>
         </div>
-        <span class="badge badge-${l.exception_reason}">${l.exception_reason || 'review'}</span>
+        ${statusBadge}
       </div>
+      ${resolvedNote}
       <div class="metric-row">
         <div><div class="metric-label">Baseline</div><div class="metric-value">${l.statistical_baseline_units}</div></div>
         <div><div class="metric-label">AI Adjusted</div><div class="metric-value">${l.ai_adjusted_units ?? '—'}</div></div>
@@ -189,18 +268,24 @@ async function loadPendingLines() {
       <div class="line-actions">
         <button class="btn btn-success btn-sm" onclick="resolveLine('${l.sku_code}','${l.location_code}','${l.period}','approve')">✓ Keep As-Is</button>
         <button class="btn btn-outline btn-sm" onclick="resolveLine('${l.sku_code}','${l.location_code}','${l.period}','reject')">↩ Revert to Baseline</button>
-        <button class="btn btn-outline btn-sm" onclick="toggleRefine('${lineKey(l)}')">💬 Refine with AI</button>
+        <button class="btn btn-outline btn-sm" onclick="toggleRefine('${key}')">💬 Refine with AI</button>
       </div>
-      <div class="refine-box" id="refine-${lineKey(l)}">
-        <input type="text" id="refine-input-${lineKey(l)}" placeholder="e.g. 'increase by 20%, we're expanding into 2 new stores'">
+      <div class="refine-box" id="refine-${key}">
+        <input type="text" id="refine-input-${key}" placeholder="e.g. 'increase by 20%, we're expanding into 2 new stores'">
         <button class="btn btn-primary btn-sm" onclick="applyRefine('${l.sku_code}','${l.location_code}','${l.period}')">Apply</button>
       </div>
     </div>
-  `).join('');
+  `;
 }
 
 function toggleRefine(key) {
   document.getElementById(`refine-${key}`).classList.toggle('show');
+}
+
+async function afterLineChange() {
+  await loadLines(_currentPage);
+  await refreshTabsAndProgress();
+  await loadRunPills();
 }
 
 async function resolveLine(skuCode, locationCode, period, decision) {
@@ -212,8 +297,7 @@ async function resolveLine(skuCode, locationCode, period, decision) {
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || 'Failed to resolve line');
     toast(`${skuCode}/${locationCode}/${period} — ${decision === 'approve' ? 'kept as-is' : 'reverted to baseline'}`);
-    await loadPendingLines();
-    await loadRunPills();
+    await afterLineChange();
   } catch (e) {
     toast(e.message, false);
   }
@@ -258,8 +342,7 @@ async function pollRefineRun(runId, skuCode, locationCode, period, attempt = 0) 
   const data = await r.json();
   if (data.status === 'completed') {
     toast(`AI refinement applied to ${skuCode}/${locationCode}/${period}`);
-    await loadPendingLines();
-    await loadRunPills();
+    await afterLineChange();
     return;
   }
   if (data.status === 'failed') {

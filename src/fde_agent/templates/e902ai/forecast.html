@@ -59,6 +59,17 @@
     .pagination { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12.5px; }
     .filter-row { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
     .filter-row input { padding: 6px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; width: 160px; }
+    th .info-icon { margin-left: 4px; text-transform: none; }
+    .info-icon { display: inline-flex; align-items: center; justify-content: center; width: 13px; height: 13px;
+                 border-radius: 50%; background: #e5e7eb; color: #6b7280; font-size: 9px; font-weight: 700;
+                 cursor: pointer; flex-shrink: 0; user-select: none; }
+    .info-icon:hover { background: #d1d5db; color: #374151; }
+    .info-icon.active { background: #ede9fe; color: #6d28d9; }
+    .term-info-panel { display: none; font-size: 12.5px; color: #4b5563; background: #eff6ff;
+                        border: 1px solid #bfdbfe; border-radius: 8px; padding: 12px 14px;
+                        line-height: 1.6; margin-top: 12px; }
+    .term-info-panel.show { display: block; }
+    .term-info-panel strong { color: #1e40af; }
   </style>
 {% endblock %}
 
@@ -96,10 +107,17 @@
     <div class="card-title">🗂 Forecast Runs</div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>Period</th><th>Horizon</th><th>Status</th><th>Auto / Exceptions</th><th>Grader</th><th>Created</th><th>Actions</th></tr></thead>
+        <thead><tr>
+          <th>Period</th><th>Horizon</th>
+          <th>Status <span class="info-icon" id="icon-runs-status" onclick="showTermInfo('runs', 'status')">ⓘ</span></th>
+          <th>Auto / Exceptions <span class="info-icon" id="icon-runs-autoExceptions" onclick="showTermInfo('runs', 'autoExceptions')">ⓘ</span></th>
+          <th>Grader <span class="info-icon" id="icon-runs-grader" onclick="showTermInfo('runs', 'grader')">ⓘ</span></th>
+          <th>Created</th><th>Actions</th>
+        </tr></thead>
         <tbody id="runs-tbody"><tr><td colspan="7" class="empty-row">Select a client company</td></tr></tbody>
       </table>
     </div>
+    <div class="term-info-panel" id="runs-info-panel"></div>
   </div>
 
   <div class="card" id="lines-card" style="display:none;">
@@ -112,10 +130,16 @@
     </div>
     <div class="table-wrap">
       <table>
-        <thead><tr><th>SKU</th><th>Location</th><th>Period</th><th>Baseline</th><th>AI Adjusted</th><th>Final</th><th>Confidence</th><th>Review</th><th>Basis</th></tr></thead>
+        <thead><tr>
+          <th>SKU</th><th>Location</th><th>Period</th><th>Baseline</th><th>AI Adjusted</th><th>Final</th>
+          <th>Confidence <span class="info-icon" id="icon-lines-confidence" onclick="showTermInfo('lines', 'confidence')">ⓘ</span></th>
+          <th>Review <span class="info-icon" id="icon-lines-review" onclick="showTermInfo('lines', 'review')">ⓘ</span></th>
+          <th>Basis</th>
+        </tr></thead>
         <tbody id="lines-tbody"><tr><td colspan="6" class="empty-row">—</td></tr></tbody>
       </table>
     </div>
+    <div class="term-info-panel" id="lines-info-panel"></div>
     <div class="pagination" id="lines-pagination"></div>
   </div>
 </div>
@@ -139,6 +163,63 @@ function toast(msg, ok = true) {
 function fmtDate(iso) {
   if (!iso) return '—';
   return new Date(iso).toLocaleString();
+}
+
+// Domain-knowledge reference for the column headers — click the ⓘ next to a
+// header to learn what that term/status means, same pattern as the ⓘ icons
+// on /e902ai/accuracy.
+const TERM_INFO = {
+  status: `<strong>Status</strong> — the forecast run's lifecycle stage.
+    <strong>baseline_ready</strong>: the Phase 2 statistical baseline exists, the AI pipeline
+    hasn't run yet. <strong>running</strong>: the AI adjustment pipeline is executing.
+    <strong>review</strong>: AI finished; some lines need a human decision (see Auto /
+    Exceptions). <strong>approved</strong>: nothing needed review, or a human approved the
+    batched proposal. <strong>rejected</strong>: a human rejected the AI's proposal (kept for
+    audit — generate a fresh run to try again). <strong>failed</strong>: the pipeline errored
+    and can be re-executed.`,
+  autoExceptions: `<strong>Auto / Exceptions</strong> — how many of this run's forecast lines
+    needed no human review (<strong>Auto</strong>) versus got flagged for attention
+    (<strong>Exceptions</strong>), because they deviated too far from the statistical baseline,
+    had low confidence, or sat under a promotion with no historical data to estimate a lift
+    from. The two numbers always add up to the run's total line count. Exceptions are resolved
+    one at a time at <a href="/e902ai/review">/e902ai/review</a>, or all at once at
+    <a href="/approvals">/approvals</a>.`,
+  grader: `<strong>Grader</strong> — the automated code-grader's verdict on this run's AI
+    output. A deterministic quality check (no LLM judgment involved), separate from human
+    review. <strong>pass</strong> means it passed on the first attempt. <strong>N retry(s)</strong>
+    means the AI pipeline had to redo its proposal N times before passing (or before giving up
+    and escalating with a flag for human attention) — hover the badge to see which specific
+    checks failed.`,
+  confidence: `<strong>Confidence</strong> — how much the statistical baseline trusts its own
+    number. <strong>high</strong>: the SKU has 12+ months of its own sales history at this
+    location to base the forecast on. <strong>medium/low</strong>: less history was available,
+    so a category-level average or a shorter trend had to stand in instead. Low confidence is
+    one of the reasons a line gets flagged as an exception.`,
+  review: `<strong>Review</strong> — the analyst decision status for this specific line.
+    <strong>auto_approved</strong>: passed every check, no human needed.
+    <strong>pending_review</strong>: flagged, awaiting a decision. <strong>approved</strong>: a
+    human kept the AI's number as-is. <strong>rejected</strong>: a human reverted it to the
+    statistical baseline. <strong>adjusted</strong>: a human (or the AI refiner) set a specific
+    new value.`,
+};
+
+function showTermInfo(panelPrefix, term) {
+  const panel = document.getElementById(`${panelPrefix}-info-panel`);
+  const icon = document.getElementById(`icon-${panelPrefix}-${term}`);
+  const alreadyShowingThis = panel.classList.contains('show') && panel.dataset.term === term;
+
+  panel.parentElement.querySelectorAll('.info-icon').forEach(el => el.classList.remove('active'));
+
+  if (alreadyShowingThis) {
+    panel.classList.remove('show');
+    panel.dataset.term = '';
+    return;
+  }
+
+  panel.innerHTML = TERM_INFO[term];
+  panel.dataset.term = term;
+  panel.classList.add('show');
+  icon.classList.add('active');
 }
 
 async function loadCompanies() {
