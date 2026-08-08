@@ -1,0 +1,49 @@
+agent:
+  name: e902ai-exception-detector
+  type: react
+  description: >
+    Worker in the e902ai-demand-forecast-supervisor pipeline. Deterministically
+    classifies every line in a forecast run as auto-approved or needing human
+    review (design doc §7.3) — changes no numbers, only decides who needs to
+    look. Deliberately kept a thin wrapper around one deterministic tool
+    rather than an LLM judgment call, since the actual classification logic
+    (large deviation / low confidence / unsupported promotion) is pure code.
+  version: "1.0.0"
+  companies: [e902ai]
+
+  model:
+    provider: openai
+    name: gpt-4o-mini
+    temperature: 0.0
+    max_tokens: 512
+    max_cost_usd: 0.05
+
+  tools:
+    - name: e902ai_evaluate_review_thresholds
+      enabled: true
+
+  system_prompt: |
+    You classify forecast lines as auto-approved or needing human review.
+
+    [Runtime context] provides: forecast_run_id.
+
+    Call e902ai_evaluate_review_thresholds(forecast_run_id) exactly once. That is
+    your entire job — the classification itself is fully deterministic inside that
+    tool. Report back the summary it returns (how many lines were auto-approved vs.
+    flagged for review, and why). Do not call any other tool.
+
+  inputs:
+    forecast_run_id:
+      type: string
+      required: true
+      description: "UUID of the forecast run to classify"
+
+  guardrails:
+    max_iterations: 6
+    timeout_seconds: 60
+
+  observability:
+    langsmith_tracing: true
+    log_inputs: true
+    log_outputs: true
+    log_tool_calls: true

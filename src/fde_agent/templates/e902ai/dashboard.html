@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — E902AI{% endblock %}
+
+{% block head_extra %}
+  <style>
+    .main { max-width: 1000px; margin: 0 auto; padding: 24px 28px; }
+    h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+    .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 24px; line-height: 1.5; }
+    .stat-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 24px; }
+    .stat-card { background: #fff; border-radius: 10px; padding: 20px;
+                 box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 1px solid #e5e7eb; }
+    .stat-value { font-size: 28px; font-weight: 800; color: #1a1a2e; }
+    .stat-label { font-size: 12px; color: #6b7280; text-transform: uppercase; letter-spacing: .5px; margin-top: 4px; }
+    .card { background: #fff; border-radius: 10px; padding: 22px;
+            box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 1px solid #e5e7eb; margin-bottom: 20px; }
+    .card-title { font-size: 15px; font-weight: 700; margin-bottom: 6px; }
+    .card-desc { font-size: 13px; color: #6b7280; margin-bottom: 14px; line-height: 1.5; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 18px;
+           border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+           border: none; text-decoration: none; }
+    .btn-primary { background: #7c3aed; color: #fff; }
+  </style>
+{% endblock %}
+
+{% block content %}
+<div class="main">
+  <h2>E902AI — AI Chief of Staff</h2>
+  <p class="subtitle">
+    SeekAlfred.ai's platform for FMCG demand planning.
+  </p>
+
+  <div class="stat-grid">
+    <div class="stat-card"><div class="stat-value" id="stat-companies">—</div><div class="stat-label">Client Companies</div></div>
+    <div class="stat-card"><div class="stat-value" id="stat-erp">—</div><div class="stat-label">ERP-Synced</div></div>
+    <div class="stat-card"><div class="stat-value" id="stat-crm">—</div><div class="stat-label">CRM-Synced</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">🗂 Master Data &amp; Integrations</div>
+    <div class="card-desc">Onboard client companies and simulate their ERP/CRM syncs (SAP, Salesforce).</div>
+    <a class="btn btn-primary" href="/e902ai/master">Open Master Data →</a>
+  </div>
+
+  <div class="card">
+    <div class="card-title">📈 Forecast</div>
+    <div class="card-desc">Generate a statistical baseline forecast, then run the AI adjustment pipeline.</div>
+    <a class="btn btn-primary" href="/e902ai/forecast">Open Forecast →</a>
+  </div>
+
+  <div class="card">
+    <div class="card-title">🔎 Review</div>
+    <div class="card-desc">Line-level triage for AI-flagged exceptions — approve, revert, or refine with AI.</div>
+    <a class="btn btn-primary" href="/e902ai/review">Open Review →</a>
+  </div>
+
+  <div class="card">
+    <div class="card-title">🎯 Accuracy</div>
+    <div class="card-desc">MAPE / WAPE / Bias / Forecast Value Add — how close forecasts came to reality.</div>
+    <a class="btn btn-primary" href="/e902ai/accuracy">Open Accuracy →</a>
+  </div>
+
+</div>
+
+<script>
+const H = { 'X-API-Key': '{{ api_key }}' };
+(async () => {
+  try {
+    const companiesRes = await fetch('/api/v1/e902ai/client-companies', { headers: H }).then(r => r.json());
+    const companies = companiesRes.items || [];
+    document.getElementById('stat-companies').textContent = companies.length;
+
+    let erpCount = 0, crmCount = 0;
+    for (const c of companies) {
+      const r = await fetch(`/api/v1/e902ai/integrations/readiness?client_company_id=${c.id}`, { headers: H }).then(r => r.json());
+      if (r.erp_synced) erpCount++;
+      if (r.crm_synced) crmCount++;
+    }
+    document.getElementById('stat-erp').textContent = erpCount;
+    document.getElementById('stat-crm').textContent = crmCount;
+  } catch (e) {
+    // fail open — dashboard stats are informational only
+  }
+})();
+</script>
+{% endblock %}

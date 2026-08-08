@@ -14,6 +14,7 @@ from fde_agent.config.loader import load_agent_config
 from fde_agent.config.settings import settings
 from fde_agent.db.models import (
     AgentRun,
+    E902aiForecastRun,
     MemoryChunk,
     MemoryDocument,
     PropguruDeal,
@@ -165,6 +166,21 @@ def run_agent_task(
                         deal = session.get(PropguruDeal, uuid.UUID(deal_id_str))
                         if deal and deal.stage == "evaluation_pending":
                             deal.stage = "lead"
+
+                    # E902AI: mark the forecast run failed so it stops
+                    # showing as "running" forever and can be re-executed
+                    # (design doc §13 Phase 3) — same "unlock on final
+                    # failure" pattern as the Propguru deal above.
+                    forecast_run_id_str = (
+                        (run.input or {}).get("extra_context", {}).get("forecast_run_id")
+                    )
+                    if forecast_run_id_str:
+                        forecast_run = session.get(
+                            E902aiForecastRun, uuid.UUID(forecast_run_id_str)
+                        )
+                        if forecast_run and forecast_run.status == "running":
+                            forecast_run.status = "failed"
+                            forecast_run.error = str(exc)
                 session.commit()
         raise self.retry(exc=exc)
 

@@ -1298,6 +1298,340 @@ class MemoryDocument(Base):
     )
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# E902AI (SeekAlfred.ai) — Demand Forecasting domain
+# See docs/e902ai-demand-forecasting-design.md.
+#
+# Two schemas, same boundary principle Propguru's propguru_inventory schema
+# established (design doc §6.1): `e902ai_integration` mirrors external
+# ERP/CRM systems (synthetic, in this POC — see design doc §11) and can be
+# wholesale re-synced without touching anything this domain has authored;
+# `public` (e902ai_* prefix, alongside every other domain) holds data this
+# domain authors itself (client companies, users, holiday calendar, and —
+# once Phase 2+ lands — forecast runs/lines).
+#
+# client_company_id is a SOFT reference on every table (no cross-schema/
+# cross-table FK constraint) — same discipline as
+# PropguruProperty.source_inventory_id — so a bad sync can never cascade
+# into authored data via a DB-level constraint failure.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class E902aiClientCompany(Base):
+    """One row per FMCG company onboarded onto the platform (design doc §6.4).
+
+    Distinct from the platform-level `companies_to_show` UI-visibility toggle
+    (an env var controlling which DOMAIN's nav is shown) — this is genuine
+    multi-tenant customer data, design doc §4.
+    """
+
+    __tablename__ = "e902ai_client_company"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(200), nullable=False, unique=True)
+    industry_vertical: Mapped[str] = mapped_column(String(100), nullable=False, default="FMCG")
+    primary_contact_email: Mapped[str | None] = mapped_column(String(255))
+    timezone: Mapped[str] = mapped_column(String(50), nullable=False, default="UTC")
+    forecast_granularity: Mapped[str] = mapped_column(String(20), nullable=False, default="weekly")
+    api_key: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class E902aiUser(Base):
+    """A user belonging to exactly one client company (design doc §6.4)."""
+
+    __tablename__ = "e902ai_user"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("e902ai_client_company.id"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(30), nullable=False, default="demand_planner")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("client_company_id", "email", name="uq_e902ai_user_company_email"),
+    )
+
+
+class E902aiHolidayCalendar(Base):
+    """Ops-managed holiday/demand-impact reference data (design doc §6.3) —
+    NOT ERP-sourced, lives in `public` alongside every other authored table."""
+
+    __tablename__ = "e902ai_holiday_calendar"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    country: Mapped[str] = mapped_column(String(100), nullable=False)
+    holiday_date: Mapped[date] = mapped_column(Date, nullable=False)
+    holiday_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    demand_impact_hint: Mapped[str] = mapped_column(String(20), nullable=False, default="neutral")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiIntegrationProduct(Base):
+    """SKU master, mirrored from a simulated ERP sync (design doc §6.2/§11)."""
+
+    __tablename__ = "product"
+    __table_args__ = (
+        UniqueConstraint("client_company_id", "sku_code", name="uq_e902ai_product_company_sku"),
+        {"schema": "e902ai_integration"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    sku_code: Mapped[str] = mapped_column(String(50), nullable=False)
+    sku_name: Mapped[str | None] = mapped_column(String(255))
+    category: Mapped[str | None] = mapped_column(String(100))
+    subcategory: Mapped[str | None] = mapped_column(String(100))
+    brand: Mapped[str | None] = mapped_column(String(100))
+    unit_of_measure: Mapped[str | None] = mapped_column(String(20))
+    case_pack_size: Mapped[int | None] = mapped_column(Integer)
+    launch_date: Mapped[date | None] = mapped_column(Date)
+    discontinuation_date: Mapped[date | None] = mapped_column(Date)
+    source_system: Mapped[str] = mapped_column(String(50), nullable=False, default="synthetic")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiIntegrationLocation(Base):
+    """Plant / distribution center / manufacturing partner master (design doc §6.2)."""
+
+    __tablename__ = "location"
+    __table_args__ = (
+        UniqueConstraint(
+            "client_company_id", "location_code", name="uq_e902ai_location_company_code"
+        ),
+        {"schema": "e902ai_integration"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    location_code: Mapped[str] = mapped_column(String(50), nullable=False)
+    location_name: Mapped[str | None] = mapped_column(String(255))
+    location_type: Mapped[str | None] = mapped_column(String(30))
+    region: Mapped[str | None] = mapped_column(String(100))
+    country: Mapped[str | None] = mapped_column(String(100))
+    source_system: Mapped[str] = mapped_column(String(50), nullable=False, default="synthetic")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiIntegrationCustomer(Base):
+    """Sales hierarchy leaf — distributor/account/retail chain (design doc §6.2)."""
+
+    __tablename__ = "customer"
+    __table_args__ = (
+        UniqueConstraint(
+            "client_company_id", "customer_code", name="uq_e902ai_customer_company_code"
+        ),
+        {"schema": "e902ai_integration"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    customer_code: Mapped[str] = mapped_column(String(50), nullable=False)
+    customer_name: Mapped[str | None] = mapped_column(String(255))
+    channel: Mapped[str | None] = mapped_column(String(30))
+    sales_org: Mapped[str | None] = mapped_column(String(100))
+    region: Mapped[str | None] = mapped_column(String(100))
+    source_system: Mapped[str] = mapped_column(String(50), nullable=False, default="synthetic")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiIntegrationSalesHistory(Base):
+    """Historical sales signal — the core input to every forecasting agent
+    (design doc §6.2). `customer_code` nullable = an all-channel aggregate row."""
+
+    __tablename__ = "sales_history"
+    __table_args__ = (
+        UniqueConstraint(
+            "client_company_id",
+            "sku_code",
+            "location_code",
+            "customer_code",
+            "period",
+            name="uq_e902ai_sales_history_natural_key",
+        ),
+        {"schema": "e902ai_integration"},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    sku_code: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    location_code: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    customer_code: Mapped[str] = mapped_column(String(50), nullable=False, default="")
+    period: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    units_sold: Mapped[float | None] = mapped_column(Float)
+    net_revenue: Mapped[float | None] = mapped_column(Float)
+    list_price: Mapped[float | None] = mapped_column(Float)
+    promo_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    source_system: Mapped[str] = mapped_column(String(50), nullable=False, default="synthetic")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiIntegrationPromotion(Base):
+    """Planned/historical promotional events (design doc §6.2)."""
+
+    __tablename__ = "promotion"
+    __table_args__ = {"schema": "e902ai_integration"}
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    sku_code: Mapped[str | None] = mapped_column(String(50))
+    category: Mapped[str | None] = mapped_column(String(100))
+    location_code: Mapped[str | None] = mapped_column(String(50))
+    start_date: Mapped[date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[date] = mapped_column(Date, nullable=False)
+    promo_type: Mapped[str | None] = mapped_column(String(30))
+    discount_pct: Mapped[float | None] = mapped_column(Float)
+    source_system: Mapped[str] = mapped_column(String(50), nullable=False, default="synthetic")
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiIntegrationSyncRun(Base):
+    """Audit log for every simulated ERP/CRM sync (design doc §6.2/§11.3) —
+    same shape as PropguruInventorySyncRun."""
+
+    __tablename__ = "sync_run"
+    __table_args__ = {"schema": "e902ai_integration"}
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    source_system: Mapped[str] = mapped_column(String(50), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    rows_seen: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rows_upserted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rows_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    triggered_by: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class E902aiForecastRun(Base):
+    """One row per forecast cycle (design doc §6.5, §13 Phase 2/3).
+    `status` values: pending -> running (AI pipeline executing) ->
+    review (exceptions awaiting analyst decision at /approvals) |
+    approved (nothing needed review, or the analyst approved the batched
+    HITL proposal) | rejected | failed. `baseline_ready` (Phase 2, no AI
+    pipeline run yet) is also valid and is the state "execute" starts from.
+    `grader_flags`/`verification_retries` mirror
+    PropguruEvaluationReport's own verification-loop columns."""
+
+    __tablename__ = "e902ai_forecast_run"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    period_start: Mapped[str] = mapped_column(String(10), nullable=False)
+    period_end: Mapped[str] = mapped_column(String(10), nullable=False)
+    horizon_periods: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    triggered_by: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")
+    baseline_method: Mapped[str | None] = mapped_column(String(50))
+    agent_run_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    total_lines: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    auto_approved_lines: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    exception_lines: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    grader_flags: Mapped[list | None] = mapped_column(JSONB)
+    verification_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class E902aiForecastLine(Base):
+    """SKU x location x period forecast, one row per combination (design
+    doc §6.5). `statistical_baseline_units` is always populated by the
+    deterministic Phase 2 step, before any agent exists to touch the row;
+    `ai_adjusted_units` stays null until a Phase 3 agent proposes an
+    adjustment. `source="system"` is a Phase-2-only addition to the
+    original agent|analyst vocabulary — a plain deterministic computation
+    is neither."""
+
+    __tablename__ = "e902ai_forecast_line"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    forecast_run_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("e902ai_forecast_run.id"), nullable=False, index=True
+    )
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    sku_code: Mapped[str] = mapped_column(String(50), nullable=False)
+    location_code: Mapped[str] = mapped_column(String(50), nullable=False)
+    period: Mapped[str] = mapped_column(String(10), nullable=False)
+    statistical_baseline_units: Mapped[float | None] = mapped_column(Float)
+    ai_adjusted_units: Mapped[float | None] = mapped_column(Float)
+    final_units: Mapped[float | None] = mapped_column(Float)
+    confidence: Mapped[str | None] = mapped_column(String(20))
+    adjustment_reasoning: Mapped[str | None] = mapped_column(Text)
+    review_status: Mapped[str] = mapped_column(String(20), nullable=False, default="auto_approved")
+    exception_reason: Mapped[str | None] = mapped_column(String(50))
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("e902ai_user.id")
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="system")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint(
+            "forecast_run_id",
+            "sku_code",
+            "location_code",
+            "period",
+            name="uq_e902ai_forecast_line_natural_key",
+        ),
+    )
+
+
+class E902aiForecastAccuracy(Base):
+    """One row per forecast line once its (simulated) actual sales arrive
+    (design doc §6.5/§7.5, §13 Phase 5). Deliberately minimal — only the
+    real, once-known fact (`actual_units`) is persisted; MAPE/WAPE/bias/FVA
+    are all DERIVED metrics computed fresh on every read
+    (e902ai_forecast_accuracy.py) rather than stored here, so there is
+    never a second, potentially-drifting copy of those formulas (the same
+    "single source of truth" discipline as Propguru's own normalization
+    formula, CLAUDE.md hard stop #3)."""
+
+    __tablename__ = "e902ai_forecast_accuracy"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), nullable=False, index=True
+    )
+    forecast_line_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("e902ai_forecast_line.id"), nullable=False, unique=True
+    )
+    actual_units: Mapped[float] = mapped_column(Float, nullable=False)
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class MemoryChunk(Base):
     """A text chunk with its pgvector embedding for cosine similarity search."""
 

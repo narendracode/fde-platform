@@ -1,0 +1,366 @@
+{% extends "base.html" %}
+{% block title %}Master Data — E902AI{% endblock %}
+
+{% block head_extra %}
+  <style>
+    .main { max-width: 1200px; margin: 0 auto; padding: 24px 28px; }
+    h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+    .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 24px; }
+    .card { background: #fff; border-radius: 10px; padding: 22px;
+            box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 1px solid #e5e7eb;
+            margin-bottom: 20px; }
+    .card-title { font-size: 15px; font-weight: 700; margin-bottom: 4px; }
+    .card-desc { font-size: 13px; color: #6b7280; margin-bottom: 16px; line-height: 1.5; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 18px;
+           border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+           border: none; transition: opacity .15s; }
+    .btn:hover:not(:disabled) { opacity: .85; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: #7c3aed; color: #fff; }
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-outline { background: #fff; color: #1a1a2e; border: 1px solid #d1d5db; }
+    .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.4);
+               border-top-color: #fff; border-radius: 50%; animation: spin .6s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #toast { position: fixed; bottom: 24px; right: 24px; background: #1a1a2e; color: white;
+             padding: 10px 18px; border-radius: 8px; font-size: 13px; display: none;
+             box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 999; }
+    .company-select-row { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .company-select-row select { padding: 9px 12px; border: 1px solid #d1d5db; border-radius: 7px;
+      font-size: 14px; min-width: 260px; }
+    .company-badge { font-size: 11px; padding: 2px 8px; border-radius: 10px; font-weight: 700;
+      background: #ede9fe; color: #6d28d9; }
+    .integration-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .integration-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; }
+    .integration-card .icon { font-size: 22px; margin-bottom: 6px; }
+    .integration-card .name { font-weight: 700; font-size: 14px; margin-bottom: 2px; }
+    .integration-card .status { font-size: 12px; color: #6b7280; margin-bottom: 12px; }
+    .integration-card .status.synced { color: #16a34a; font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th { text-align: left; padding: 6px 10px; font-size: 10px; font-weight: 700; color: #9ca3af;
+         text-transform: uppercase; background: #fafafa; border-bottom: 1px solid #f3f4f6; }
+    td { padding: 7px 10px; border-bottom: 1px solid #f9fafb; }
+    .table-wrap { border: 1px solid #e5e7eb; border-radius: 8px; overflow: hidden; overflow-x: auto; max-height: 320px; overflow-y: auto; }
+    .empty-row { color: #9ca3af; text-align: center; padding: 20px; font-size: 13px; }
+    .data-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .badge { font-size: 10px; padding: 2px 7px; border-radius: 8px; font-weight: 700; }
+    .badge-surge { background: #fee2e2; color: #b91c1c; }
+    .badge-suppress { background: #dbeafe; color: #1e40af; }
+    .badge-neutral { background: #f3f4f6; color: #6b7280; }
+    .badge-promo { background: #fef3c7; color: #92400e; }
+    .warning-box { background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px;
+                   padding: 14px; margin-bottom: 16px; color: #92400e; font-size: 13px; }
+    .apikey { font-family: monospace; font-size: 11px; color: #6b7280; }
+    .subhead { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px;
+      color: #6b7280; margin: 4px 0 8px; }
+  </style>
+{% endblock %}
+
+{% block content %}
+<div class="main">
+  <h2>Master Data &amp; Integrations</h2>
+  <p class="subtitle">
+    Onboard client companies and simulate their ERP/CRM syncs — no real SAP/Oracle EBS/Salesforce
+    is connected in this environment, so each button below deterministically generates and upserts
+    ERP/CRM-shaped synthetic data directly into Postgres, exactly as a real nightly sync would.
+  </p>
+
+  <!-- Client Companies -->
+  <div class="card">
+    <div class="card-title">🏢 Client Companies</div>
+    <div class="card-desc">
+      Each client company is a separate FMCG tenant — its own users, its own synced ERP/CRM data,
+      never visible to another company. Seed the 2 demo companies to see tenant isolation in action.
+    </div>
+    <button class="btn btn-primary" id="seed-companies-btn" onclick="seedCompanies()">🌱 Seed Demo Client Companies</button>
+    <div class="table-wrap" style="margin-top:16px;">
+      <table>
+        <thead><tr><th>Company</th><th>Industry</th><th>Users</th><th>API Key</th><th>Status</th></tr></thead>
+        <tbody id="companies-tbody"><tr><td colspan="5" class="empty-row">Loading…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Company selector -->
+  <div class="company-select-row">
+    <label style="font-size:13px;font-weight:600;">Viewing data for:</label>
+    <select id="company-selector" onchange="onCompanyChange()">
+      <option value="">— select a client company —</option>
+    </select>
+    <span id="company-selected-badge"></span>
+  </div>
+
+  <div id="company-scoped-content" style="display:none;">
+    <!-- Integrations -->
+    <div class="card">
+      <div class="card-title">🔌 Integrations</div>
+      <div class="card-desc">Simulates the "connect existing business systems" onboarding step. Safe to click repeatedly — every sync is an idempotent upsert.</div>
+      <div class="integration-grid">
+        <div class="integration-card">
+          <div class="icon">🏭</div>
+          <div class="name">SAP ERP</div>
+          <div class="status" id="erp-status">Not yet synced</div>
+          <button class="btn btn-outline" id="erp-sync-btn" onclick="runSync('sap_erp')">Sync from SAP ERP</button>
+        </div>
+        <div class="integration-card">
+          <div class="icon">🤝</div>
+          <div class="name">Salesforce CRM</div>
+          <div class="status" id="crm-status">Not yet synced</div>
+          <button class="btn btn-outline" id="crm-sync-btn" onclick="runSync('salesforce_crm')">Sync from Salesforce CRM</button>
+        </div>
+      </div>
+      <div class="subhead" style="margin-top:18px;">Sync History</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Source</th><th>Started</th><th>Seen</th><th>Upserted</th><th>Failed</th></tr></thead>
+          <tbody id="sync-runs-tbody"><tr><td colspan="5" class="empty-row">No syncs yet</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Master data preview -->
+    <div class="card">
+      <div class="card-title">🗂 Master Data Preview</div>
+      <div class="card-desc">First rows of each synced table, for this company only.</div>
+      <div class="data-grid">
+        <div>
+          <div class="subhead">Products</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>SKU</th><th>Name</th><th>Category</th></tr></thead>
+              <tbody id="products-tbody"><tr><td colspan="3" class="empty-row">No data — sync ERP</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <div class="subhead">Locations</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Code</th><th>Name</th><th>Type</th></tr></thead>
+              <tbody id="locations-tbody"><tr><td colspan="3" class="empty-row">No data — sync ERP</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <div class="subhead">Customers</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Code</th><th>Name</th><th>Channel</th></tr></thead>
+              <tbody id="customers-tbody"><tr><td colspan="3" class="empty-row">No data — sync CRM</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div>
+          <div class="subhead">Holiday Calendar</div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Date</th><th>Name</th><th>Impact</th></tr></thead>
+              <tbody id="holidays-tbody"><tr><td colspan="3" class="empty-row">No data</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="subhead" style="margin-top:18px;">Sales History (most recent periods)</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>SKU</th><th>Location</th><th>Customer</th><th>Period</th><th>Units</th><th>Revenue</th><th>Promo</th></tr></thead>
+          <tbody id="sales-tbody"><tr><td colspan="7" class="empty-row">No data — sync ERP</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reset -->
+  <div class="card">
+    <div class="card-title">💣 Reset Demo Data</div>
+    <div class="warning-box">⚠️ Deletes every client company, user, and synced ERP/CRM row for this domain.</div>
+    <button class="btn btn-danger" onclick="runReset()">Reset E902AI Demo Data</button>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
+let _companies = [];
+let _selectedCompanyId = '';
+
+function toast(msg, ok = true) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.background = ok ? '#1a1a2e' : '#dc2626';
+  t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 3000);
+}
+
+function fmtDate(iso) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString();
+}
+
+async function loadCompanies() {
+  const r = await fetch('/api/v1/e902ai/client-companies', { headers: H });
+  const data = await r.json();
+  _companies = data.items || [];
+
+  const tbody = document.getElementById('companies-tbody');
+  if (!_companies.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty-row">No client companies yet — click "Seed Demo Client Companies"</td></tr>';
+  } else {
+    tbody.innerHTML = _companies.map(c => `
+      <tr>
+        <td><strong>${c.name}</strong></td>
+        <td>${c.industry_vertical}</td>
+        <td>${c.user_count}</td>
+        <td class="apikey">${c.api_key.slice(0, 12)}…</td>
+        <td>${c.is_active ? '<span class="company-badge">active</span>' : '—'}</td>
+      </tr>
+    `).join('');
+  }
+
+  const sel = document.getElementById('company-selector');
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">— select a client company —</option>' +
+    _companies.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+  if (prev && _companies.some(c => c.id === prev)) sel.value = prev;
+}
+
+async function seedCompanies() {
+  const btn = document.getElementById('seed-companies-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Seeding…';
+  try {
+    const r = await fetch('/api/v1/e902ai/simulation/seed-companies', { method: 'POST', headers: H });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Seed failed');
+    toast(`Seeded ${data.companies.length} client companies`);
+    await loadCompanies();
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = '🌱 Seed Demo Client Companies';
+  }
+}
+
+function onCompanyChange() {
+  _selectedCompanyId = document.getElementById('company-selector').value;
+  const badge = document.getElementById('company-selected-badge');
+  const content = document.getElementById('company-scoped-content');
+  if (!_selectedCompanyId) {
+    badge.innerHTML = '';
+    content.style.display = 'none';
+    return;
+  }
+  const c = _companies.find(x => x.id === _selectedCompanyId);
+  badge.innerHTML = `<span class="company-badge">${c ? c.name : ''}</span>`;
+  content.style.display = 'block';
+  refreshCompanyData();
+}
+
+async function runSync(sourceSystem) {
+  if (!_selectedCompanyId) { toast('Select a company first', false); return; }
+  const btnId = sourceSystem === 'sap_erp' ? 'erp-sync-btn' : 'crm-sync-btn';
+  const btn = document.getElementById(btnId);
+  btn.disabled = true;
+  const origLabel = btn.textContent;
+  btn.innerHTML = '<span class="spinner"></span> Syncing…';
+  try {
+    const r = await fetch('/api/v1/e902ai/integrations/sync', {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ client_company_id: _selectedCompanyId, source_system: sourceSystem }),
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Sync failed');
+    toast(`${sourceSystem}: ${data.rows_upserted} rows upserted${data.error ? ' (with errors)' : ''}`, !data.error);
+    await refreshCompanyData();
+  } catch (e) {
+    toast(e.message, false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origLabel;
+  }
+}
+
+async function refreshCompanyData() {
+  if (!_selectedCompanyId) return;
+  const cid = _selectedCompanyId;
+  const [readiness, syncRuns, products, locations, customers, holidays, sales] = await Promise.all([
+    fetch(`/api/v1/e902ai/integrations/readiness?client_company_id=${cid}`, { headers: H }).then(r => r.json()),
+    fetch(`/api/v1/e902ai/integrations/sync-runs?client_company_id=${cid}`, { headers: H }).then(r => r.json()),
+    fetch(`/api/v1/e902ai/products?client_company_id=${cid}&limit=15`, { headers: H }).then(r => r.json()),
+    fetch(`/api/v1/e902ai/locations?client_company_id=${cid}`, { headers: H }).then(r => r.json()),
+    fetch(`/api/v1/e902ai/customers?client_company_id=${cid}`, { headers: H }).then(r => r.json()),
+    fetch(`/api/v1/e902ai/holiday-calendar?client_company_id=${cid}`, { headers: H }).then(r => r.json()),
+    fetch(`/api/v1/e902ai/sales-history?client_company_id=${cid}&limit=15`, { headers: H }).then(r => r.json()),
+  ]);
+
+  document.getElementById('erp-status').innerHTML = readiness.erp_synced
+    ? `<span class="synced">✓ Synced — ${readiness.product_count} products, ${readiness.location_count} locations</span>`
+    : 'Not yet synced';
+  document.getElementById('crm-status').innerHTML = readiness.crm_synced
+    ? `<span class="synced">✓ Synced — ${readiness.customer_count} customers</span>`
+    : 'Not yet synced';
+
+  const runs = syncRuns.items || [];
+  document.getElementById('sync-runs-tbody').innerHTML = runs.length
+    ? runs.map(r => `
+        <tr>
+          <td>${r.source_system}</td>
+          <td>${fmtDate(r.started_at)}</td>
+          <td>${r.rows_seen}</td>
+          <td>${r.rows_upserted}</td>
+          <td>${r.rows_failed}${r.error ? ' ⚠️' : ''}</td>
+        </tr>
+      `).join('')
+    : '<tr><td colspan="5" class="empty-row">No syncs yet</td></tr>';
+
+  const prods = products.items || [];
+  document.getElementById('products-tbody').innerHTML = prods.length
+    ? prods.map(p => `<tr><td>${p.sku_code}</td><td>${p.sku_name || ''}</td><td>${p.category || ''}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty-row">No data — sync ERP</td></tr>';
+
+  const locs = locations.items || [];
+  document.getElementById('locations-tbody').innerHTML = locs.length
+    ? locs.map(l => `<tr><td>${l.location_code}</td><td>${l.location_name || ''}</td><td>${l.location_type || ''}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty-row">No data — sync ERP</td></tr>';
+
+  const custs = customers.items || [];
+  document.getElementById('customers-tbody').innerHTML = custs.length
+    ? custs.map(c => `<tr><td>${c.customer_code}</td><td>${c.customer_name || ''}</td><td>${c.channel || ''}</td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty-row">No data — sync CRM</td></tr>';
+
+  const hols = holidays.items || [];
+  document.getElementById('holidays-tbody').innerHTML = hols.length
+    ? hols.map(h => `<tr><td>${h.holiday_date}</td><td>${h.holiday_name}</td><td><span class="badge badge-${h.demand_impact_hint}">${h.demand_impact_hint}</span></td></tr>`).join('')
+    : '<tr><td colspan="3" class="empty-row">No data</td></tr>';
+
+  const salesRows = sales.items || [];
+  document.getElementById('sales-tbody').innerHTML = salesRows.length
+    ? salesRows.map(s => `
+        <tr>
+          <td>${s.sku_code}</td><td>${s.location_code}</td><td>${s.customer_code || '<em>all</em>'}</td>
+          <td>${s.period}</td><td>${s.units_sold}</td><td>$${(s.net_revenue || 0).toLocaleString()}</td>
+          <td>${s.promo_flag ? '<span class="badge badge-promo">promo</span>' : ''}</td>
+        </tr>
+      `).join('')
+    : '<tr><td colspan="7" class="empty-row">No data — sync ERP</td></tr>';
+}
+
+async function runReset() {
+  if (!confirm('This deletes every E902AI client company, user, synced row, and forecast run. Continue?')) return;
+  try {
+    const r = await fetch('/api/v1/e902ai/simulation/reset?full=true', { method: 'POST', headers: H });
+    if (!r.ok) throw new Error('Reset failed');
+    toast('E902AI demo data reset');
+    _selectedCompanyId = '';
+    document.getElementById('company-scoped-content').style.display = 'none';
+    await loadCompanies();
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+loadCompanies();
+</script>
+{% endblock %}

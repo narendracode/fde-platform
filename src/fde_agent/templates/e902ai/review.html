@@ -1,0 +1,357 @@
+{% extends "base.html" %}
+{% block title %}Review — E902AI{% endblock %}
+
+{% block head_extra %}
+  <style>
+    .main { max-width: 1100px; margin: 0 auto; padding: 24px 28px; }
+    h2 { font-size: 20px; font-weight: 700; margin-bottom: 4px; }
+    .subtitle { color: #6b7280; font-size: 13px; margin-bottom: 24px; line-height: 1.5; }
+    .card { background: #fff; border-radius: 10px; padding: 22px;
+            box-shadow: 0 1px 4px rgba(0,0,0,.08); border: 1px solid #e5e7eb;
+            margin-bottom: 20px; }
+    .form-group label { display: block; font-size: 11px; font-weight: 700; color: #374151;
+                         text-transform: uppercase; letter-spacing: .4px; margin-bottom: 5px; }
+    .form-group select { padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px;
+                          font-size: 14px; min-width: 260px; }
+    .btn { display: inline-flex; align-items: center; gap: 6px; padding: 9px 16px;
+           border-radius: 7px; font-size: 13px; font-weight: 600; cursor: pointer;
+           border: none; transition: opacity .15s; text-decoration: none; }
+    .btn:hover:not(:disabled) { opacity: .85; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: #7c3aed; color: #fff; }
+    .btn-success { background: #16a34a; color: #fff; }
+    .btn-outline { background: #fff; color: #1a1a2e; border: 1px solid #d1d5db; }
+    .btn-sm { padding: 6px 12px; font-size: 12px; }
+    .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid rgba(255,255,255,.4);
+               border-top-color: #fff; border-radius: 50%; animation: spin .6s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #toast { position: fixed; bottom: 24px; right: 24px; background: #1a1a2e; color: white;
+             padding: 10px 18px; border-radius: 8px; font-size: 13px; display: none;
+             box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 999; }
+    .empty { color: #9ca3af; font-size: 13px; text-align: center; padding: 24px; }
+    .run-pill-row { display: flex; flex-wrap: wrap; gap: 10px; }
+    .run-pill { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 14px; cursor: pointer;
+                font-size: 13px; transition: border-color .15s, background .15s; }
+    .run-pill:hover { border-color: #7c3aed; background: #faf5ff; }
+    .run-pill.selected { border-color: #7c3aed; background: #ede9fe; }
+    .run-pill .count { font-weight: 700; color: #92400e; }
+    .progress-bar-row { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .progress-track { flex: 1; height: 8px; background: #f3f4f6; border-radius: 4px; overflow: hidden; }
+    .progress-fill { height: 100%; background: #16a34a; transition: width .3s; }
+    .filter-tab-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+    .filter-tab { border: 1px solid #e5e7eb; border-radius: 20px; padding: 7px 14px; cursor: pointer;
+                  font-size: 12.5px; font-weight: 600; color: #6b7280; background: #fff;
+                  transition: border-color .15s, background .15s, color .15s; }
+    .filter-tab:hover { border-color: #7c3aed; color: #7c3aed; }
+    .filter-tab.active { border-color: #7c3aed; background: #7c3aed; color: #fff; }
+    .line-card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin-bottom: 12px; }
+    .line-card-header { display: flex; justify-content: space-between; align-items: flex-start;
+                         margin-bottom: 8px; flex-wrap: wrap; gap: 8px; }
+    .line-title { font-weight: 700; font-size: 14px; }
+    .line-sub { font-size: 12px; color: #6b7280; }
+    .badge { font-size: 10px; padding: 2px 8px; border-radius: 8px; font-weight: 700; }
+    .badge-large_deviation { background: #fee2e2; color: #dc2626; }
+    .badge-low_confidence { background: #fef3c7; color: #92400e; }
+    .badge-promo_no_comp { background: #dbeafe; color: #1e40af; }
+    .badge-approved, .badge-adjusted { background: #dcfce7; color: #16a34a; }
+    .badge-rejected { background: #f3f4f6; color: #6b7280; }
+    .badge-auto_approved { background: #f3f4f6; color: #6b7280; }
+    .badge-pending_review { background: #fef3c7; color: #92400e; }
+    .resolved-note { font-size: 11.5px; color: #16a34a; font-weight: 600; margin: 6px 0; }
+    .pagination { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12.5px; }
+    .metric-row { display: flex; gap: 24px; margin: 10px 0; font-size: 13px; }
+    .metric-label { color: #9ca3af; font-size: 10px; text-transform: uppercase; letter-spacing: .4px; }
+    .metric-value { font-weight: 700; font-size: 15px; }
+    .reasoning-text { font-size: 12.5px; color: #6b7280; margin: 8px 0; white-space: pre-wrap; }
+    .line-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .refine-box { margin-top: 10px; display: none; gap: 8px; }
+    .refine-box.show { display: flex; }
+    .refine-box input { flex: 1; padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; }
+  </style>
+{% endblock %}
+
+{% block content %}
+<div class="main">
+  <h2>Review Queue</h2>
+  <p class="subtitle">
+    Every forecast line in a run is visible here, not just the AI-flagged ones — use the tabs
+    below to switch between what needs your attention and what's already been decided. Approve
+    a line as-is, revert it to the statistical baseline, or ask AI to refine it in plain
+    English; every line stays editable regardless of its current status. Prefer to bulk-approve
+    everything flagged at once instead? Head to <a href="/approvals" target="_blank">/approvals</a>.
+    See <code>docs/e902ai-demand-forecasting-design.md</code> §13 Phase 4.
+  </p>
+
+  <div class="card">
+    <div class="form-group">
+      <label>Client Company</label>
+      <select id="company-selector" onchange="onCompanyChange()">
+        <option value="">— select a client company —</option>
+      </select>
+    </div>
+    <div class="run-pill-row" id="run-pills" style="margin-top:14px;"></div>
+  </div>
+
+  <div class="card" id="lines-card" style="display:none;">
+    <div class="progress-bar-row">
+      <div class="progress-track"><div class="progress-fill" id="progress-fill" style="width:0%"></div></div>
+      <span id="progress-label" style="font-size:13px;color:#6b7280;"></span>
+    </div>
+    <div class="filter-tab-row" id="filter-tabs"></div>
+    <div id="line-cards"></div>
+    <div class="pagination" id="lines-pagination"></div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const H = { 'X-API-Key': '{{ api_key }}', 'Content-Type': 'application/json' };
+let _selectedCompanyId = '';
+let _selectedRunId = '';
+let _currentFilter = 'all';   // 'all' | 'pending_review' | 'auto_approved' | 'resolved'
+let _currentPage = 1;
+const PAGE_SIZE = 15;
+
+const FILTERS = [
+  { key: 'all', label: 'All Lines' },
+  { key: 'pending_review', label: 'Needs Review' },
+  { key: 'auto_approved', label: 'Auto-Approved' },
+  { key: 'ai_adjusted', label: 'AI Adjusted' },
+  { key: 'resolved', label: 'Resolved by You' },
+];
+
+function toast(msg, ok = true) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.background = ok ? '#1a1a2e' : '#dc2626';
+  t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 3000);
+}
+
+function lineKey(l) { return `${l.sku_code}__${l.location_code}__${l.period}`; }
+
+// 'ai_adjusted' is a distinct dimension from review_status (design doc §7.2 —
+// a line can be ai_adjusted AND auto_approved, AND pending_review, etc.), so
+// it needs its own query param rather than fitting into review_status.
+function filterParams(filterKey, extra) {
+  const params = new URLSearchParams(extra);
+  if (filterKey === 'ai_adjusted') params.set('ai_adjusted', 'true');
+  else if (filterKey !== 'all') params.set('review_status', filterKey);
+  return params;
+}
+
+async function fetchLineCount(filterKey) {
+  const params = filterParams(filterKey, { page: 1, page_size: 1 });
+  const r = await fetch(`/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines?${params}`, { headers: H });
+  const data = await r.json();
+  return data.total || 0;
+}
+
+async function loadCompanies() {
+  const r = await fetch('/api/v1/e902ai/client-companies', { headers: H });
+  const data = await r.json();
+  const sel = document.getElementById('company-selector');
+  sel.innerHTML = '<option value="">— select a client company —</option>' +
+    (data.items || []).map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+}
+
+function onCompanyChange() {
+  _selectedCompanyId = document.getElementById('company-selector').value;
+  document.getElementById('lines-card').style.display = 'none';
+  _selectedRunId = '';
+  if (_selectedCompanyId) loadRunPills();
+  else document.getElementById('run-pills').innerHTML = '';
+}
+
+async function loadRunPills() {
+  const r = await fetch(`/api/v1/e902ai/forecast-runs?client_company_id=${_selectedCompanyId}`, { headers: H });
+  const data = await r.json();
+  const runs = (data.items || []).filter(run => run.total_lines > 0);
+  const wrap = document.getElementById('run-pills');
+  wrap.innerHTML = runs.length
+    ? runs.map(run => `
+        <div class="run-pill ${run.id === _selectedRunId ? 'selected' : ''}" onclick="selectRun('${run.id}')">
+          ${run.period_start} → ${run.period_end}
+          <span class="count">· ${run.total_lines} lines · ${run.status}</span>
+          ${run.exception_lines > 0 ? `<span class="count">· ${run.exception_lines} flagged</span>` : ''}
+        </div>
+      `).join('')
+    : '<div class="empty">No forecast runs with lines yet — generate one on the Forecast page first.</div>';
+}
+
+async function selectRun(runId) {
+  _selectedRunId = runId;
+  _currentFilter = 'all';
+  _currentPage = 1;
+  document.getElementById('lines-card').style.display = 'block';
+  await loadRunPills();
+  await refreshTabsAndProgress();
+  await loadLines(1);
+}
+
+async function refreshTabsAndProgress() {
+  const counts = {};
+  for (const f of FILTERS) {
+    counts[f.key] = await fetchLineCount(f.key);
+  }
+  const totalNeedingReview = counts.pending_review + counts.resolved;
+  const pct = totalNeedingReview ? Math.round((counts.resolved / totalNeedingReview) * 100) : 100;
+  document.getElementById('progress-fill').style.width = `${pct}%`;
+  document.getElementById('progress-label').textContent =
+    totalNeedingReview
+      ? `${counts.resolved} of ${totalNeedingReview} flagged line(s) resolved by you`
+      : 'No lines have ever been flagged for review in this run';
+
+  document.getElementById('filter-tabs').innerHTML = FILTERS.map(f => `
+    <div class="filter-tab ${f.key === _currentFilter ? 'active' : ''}" onclick="selectFilter('${f.key}')">
+      ${f.label} (${counts[f.key]})
+    </div>
+  `).join('');
+}
+
+function selectFilter(filterKey) {
+  _currentFilter = filterKey;
+  _currentPage = 1;
+  document.querySelectorAll('.filter-tab').forEach(el => el.classList.remove('active'));
+  loadLines(1);
+  refreshTabsAndProgress(); // re-render tabs with correct active state
+}
+
+async function loadLines(page) {
+  if (!_selectedRunId) return;
+  _currentPage = page;
+  const params = filterParams(_currentFilter, { page, page_size: PAGE_SIZE });
+  const r = await fetch(`/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines?${params}`, { headers: H });
+  const data = await r.json();
+  const lines = data.items || [];
+
+  const container = document.getElementById('line-cards');
+  container.innerHTML = lines.length
+    ? lines.map(renderLineCard).join('')
+    : '<div class="empty">No lines match this filter.</div>';
+
+  const pag = document.getElementById('lines-pagination');
+  pag.innerHTML = `
+    <button class="btn btn-outline btn-sm" ${page <= 1 ? 'disabled' : ''} onclick="loadLines(${page - 1})">← Prev</button>
+    <span>Page ${data.page} of ${data.total_pages || 1} (${data.total} line(s))</span>
+    <button class="btn btn-outline btn-sm" ${page >= data.total_pages ? 'disabled' : ''} onclick="loadLines(${page + 1})">Next →</button>
+  `;
+}
+
+function renderLineCard(l) {
+  const key = lineKey(l);
+  const isPending = l.review_status === 'pending_review';
+  const statusBadge = isPending
+    ? `<span class="badge badge-${l.exception_reason}">${l.exception_reason || 'review'}</span>`
+    : `<span class="badge badge-${l.review_status}">${l.review_status}</span>`;
+  const resolvedNote = !isPending && l.review_status !== 'auto_approved'
+    ? `<div class="resolved-note">✓ Already resolved (${l.review_status}) — you can still change this decision below.</div>`
+    : '';
+
+  return `
+    <div class="line-card" id="card-${key}">
+      <div class="line-card-header">
+        <div>
+          <div class="line-title">${l.sku_code} — ${l.location_code} — ${l.period}</div>
+          <div class="line-sub">confidence: ${l.confidence || '—'} · source: ${l.source}</div>
+        </div>
+        ${statusBadge}
+      </div>
+      ${resolvedNote}
+      <div class="metric-row">
+        <div><div class="metric-label">Baseline</div><div class="metric-value">${l.statistical_baseline_units}</div></div>
+        <div><div class="metric-label">AI Adjusted</div><div class="metric-value">${l.ai_adjusted_units ?? '—'}</div></div>
+        <div><div class="metric-label">Final</div><div class="metric-value">${l.final_units ?? l.statistical_baseline_units}</div></div>
+      </div>
+      <div class="reasoning-text">${l.adjustment_reasoning || 'No AI reasoning recorded.'}</div>
+      <div class="line-actions">
+        <button class="btn btn-success btn-sm" onclick="resolveLine('${l.sku_code}','${l.location_code}','${l.period}','approve')">✓ Keep As-Is</button>
+        <button class="btn btn-outline btn-sm" onclick="resolveLine('${l.sku_code}','${l.location_code}','${l.period}','reject')">↩ Revert to Baseline</button>
+        <button class="btn btn-outline btn-sm" onclick="toggleRefine('${key}')">💬 Refine with AI</button>
+      </div>
+      <div class="refine-box" id="refine-${key}">
+        <input type="text" id="refine-input-${key}" placeholder="e.g. 'increase by 20%, we're expanding into 2 new stores'">
+        <button class="btn btn-primary btn-sm" onclick="applyRefine('${l.sku_code}','${l.location_code}','${l.period}')">Apply</button>
+      </div>
+    </div>
+  `;
+}
+
+function toggleRefine(key) {
+  document.getElementById(`refine-${key}`).classList.toggle('show');
+}
+
+async function afterLineChange() {
+  await loadLines(_currentPage);
+  await refreshTabsAndProgress();
+  await loadRunPills();
+}
+
+async function resolveLine(skuCode, locationCode, period, decision) {
+  try {
+    const r = await fetch(
+      `/api/v1/e902ai/forecast-runs/${_selectedRunId}/lines/${skuCode}/${locationCode}/${period}/resolve`,
+      { method: 'PATCH', headers: H, body: JSON.stringify({ decision }) }
+    );
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || 'Failed to resolve line');
+    toast(`${skuCode}/${locationCode}/${period} — ${decision === 'approve' ? 'kept as-is' : 'reverted to baseline'}`);
+    await afterLineChange();
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+async function applyRefine(skuCode, locationCode, period) {
+  const key = `${skuCode}__${locationCode}__${period}`;
+  const input = document.getElementById(`refine-input-${key}`);
+  const instruction = input.value.trim();
+  if (!instruction) { toast('Enter an instruction first', false); return; }
+
+  const btn = event.target;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Applying…';
+  try {
+    const runResp = await fetch(`/api/v1/agents/e902ai-forecast-refiner/run/async`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({
+        message: instruction,
+        extra_context: {
+          forecast_run_id: _selectedRunId,
+          sku_code: skuCode,
+          location_code: locationCode,
+          period: period,
+          instruction: instruction,
+        },
+      }),
+    });
+    const runData = await runResp.json();
+    if (!runResp.ok) throw new Error(runData.detail || 'Failed to start refinement');
+    await pollRefineRun(runData.run_id || runData.id, skuCode, locationCode, period);
+  } catch (e) {
+    toast(e.message, false);
+    btn.disabled = false;
+    btn.textContent = 'Apply';
+  }
+}
+
+async function pollRefineRun(runId, skuCode, locationCode, period, attempt = 0) {
+  if (attempt > 30) { toast('Refinement is taking longer than expected — check /runs', false); return; }
+  const r = await fetch(`/api/v1/runs/${runId}`, { headers: H });
+  const data = await r.json();
+  if (data.status === 'completed') {
+    toast(`AI refinement applied to ${skuCode}/${locationCode}/${period}`);
+    await afterLineChange();
+    return;
+  }
+  if (data.status === 'failed') {
+    toast(`Refinement failed: ${data.error || 'unknown error'}`, false);
+    return;
+  }
+  setTimeout(() => pollRefineRun(runId, skuCode, locationCode, period, attempt + 1), 3000);
+}
+
+loadCompanies();
+</script>
+{% endblock %}

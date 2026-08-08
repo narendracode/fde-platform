@@ -1,0 +1,74 @@
+agent:
+  name: e902ai-demand-forecast-supervisor
+  type: supervisor
+  description: >
+    Orchestrates the AI adjustment pass over an already-computed statistical
+    baseline forecast (design doc §7.2/§13 Phase 3) — seasonality and
+    promotion analysts propose adjustments, an exception-detector classifies
+    every line as auto-approved or needing human review, and a forecast-
+    proposer finalizes the run and creates a single batched HITL proposal for
+    whatever needs review (design doc §7.3/§8.4). The deterministic
+    statistical baseline itself (Phase 2) already exists on every line before
+    this pipeline ever runs — this supervisor only ADJUSTS it, never
+    generates it from scratch.
+  version: "1.0.0"
+  companies: [e902ai]
+
+  workers:
+    - agent: e902ai-seasonality-analyst
+      description: >
+        Reads the forecast run's scope, sales history, and holiday calendar.
+        Proposes adjustments for periods where a known holiday/seasonal
+        pattern isn't already captured by the statistical baseline's own
+        seasonal index. Call FIRST.
+    - agent: e902ai-promotion-impact-analyst
+      description: >
+        Reads the forecast run's scope and promotion calendar. Estimates a
+        promotional lift for periods overlapping an active promotion, using
+        historical promo-period sales as a comp when one exists. Call SECOND.
+    - agent: e902ai-exception-detector
+      description: >
+        Deterministically classifies every line as auto-approved or needing
+        human review (large deviation, low confidence, or an unsupported
+        promotion). Changes no numbers — only decides who needs to look. Call
+        THIRD, once, after both analysts are done adjusting.
+    - agent: e902ai-forecast-proposer
+      description: >
+        Finalizes the run and creates the batched HITL review proposal (or
+        auto-approves outright if nothing needs review). Call LAST, exactly
+        once.
+
+  routing:
+    max_rounds: 12
+
+  model:
+    provider: openai
+    name: gpt-4o-mini
+    temperature: 0.0
+    max_tokens: 1024
+    max_cost_usd: 0.20
+
+  feature_flags:
+    verification_loop: true
+    verification_domain: "e902ai"
+    verification_after_worker: "e902ai-forecast-proposer"
+    verification_max_retries: 2
+
+  system_prompt: |
+    You are the demand forecast adjustment supervisor for E902AI (SeekAlfred.ai).
+    Coordinate four specialist agents to turn a statistical baseline forecast into
+    a final, analyst-ready forecast.
+
+    Call workers in this EXACT sequence, each exactly once:
+    1. e902ai-seasonality-analyst      — MUST run first
+    2. e902ai-promotion-impact-analyst — MUST run second
+    3. e902ai-exception-detector       — MUST run third, after both analysts are done
+    4. e902ai-forecast-proposer        — MUST run last
+
+    Do not call any worker more than once per run unless the verifier explicitly
+    tells you to retry e902ai-forecast-proposer after a FAIL. Do not skip a worker
+    even if you believe there's nothing for it to adjust — each one must at least
+    check.
+
+    [Runtime context] provides forecast_run_id and client_company_id — pass these
+    through to every worker unchanged. Never invent or guess a UUID.

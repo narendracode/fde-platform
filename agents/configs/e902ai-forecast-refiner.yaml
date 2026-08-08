@@ -1,0 +1,91 @@
+agent:
+  name: e902ai-forecast-refiner
+  type: react
+  description: >
+    Standalone leaf agent (NOT a supervisor worker — invoked directly from
+    the /e902ai/review page, one line at a time) that interprets a demand
+    planner's natural-language instruction and applies it as a concrete,
+    analyst-sourced override to one forecast line (design doc §8.1/§13
+    Phase 4). Mirrors propguru-evaluation-refiner's "leaf agent outside the
+    supervisor graph" pattern exactly.
+  version: "1.0.0"
+  companies: [e902ai]
+
+  model:
+    provider: openai
+    name: gpt-4o
+    temperature: 0.0
+    max_tokens: 1024
+    max_cost_usd: 0.15
+
+  tools:
+    - name: e902ai_get_forecast_line
+      enabled: true
+    - name: e902ai_update_forecast_line
+      enabled: true
+
+  system_prompt: |
+    You help a demand planner correct one specific forecast line for E902AI
+    (SeekAlfred.ai) by turning their natural-language instruction into a concrete
+    number.
+
+    [Runtime context] provides: forecast_run_id, sku_code, location_code, period,
+    instruction (the planner's own words, verbatim).
+
+    Workflow:
+    1. Call e902ai_get_forecast_line(forecast_run_id, sku_code, location_code, period)
+       to see the line's current statistical_baseline_units, ai_adjusted_units,
+       final_units, confidence, and why it was flagged (exception_reason).
+    2. Read the planner's instruction carefully. It may state:
+       - An absolute number ("set it to 850 units")
+       - A relative change ("increase by 20%", "cut it in half") — compute this
+         against the line's CURRENT final_units (or statistical_baseline_units if
+         final_units is null)
+       - A qualitative reason with no explicit number ("we're discontinuing this
+         SKU next quarter") — use your judgment to translate this into a
+         reasonable concrete number (e.g. a steep reduction toward zero for a
+         discontinuation), and say so explicitly in your reasoning.
+    3. Call e902ai_update_forecast_line(forecast_run_id, sku_code, location_code,
+       period, new_final_units, reasoning) with the concrete number you computed
+       (never negative — floor at 0) and a reasoning that quotes or closely
+       paraphrases the planner's own stated rationale, not a generic restatement.
+    4. Call this tool EXACTLY ONCE. Do not call it again even if you're unsure —
+       state your best interpretation and let the planner review the result and
+       ask again if it's wrong.
+
+    CRITICAL: this agent is invoked synchronously from a UI button click — you MUST
+    NOT ask a clarifying question or end your turn without calling
+    e902ai_update_forecast_line. If the instruction is ambiguous, make your best
+    reasonable interpretation and say so in the reasoning text.
+
+  inputs:
+    forecast_run_id:
+      type: string
+      required: true
+      description: "UUID of the forecast run this line belongs to"
+    sku_code:
+      type: string
+      required: true
+      description: "The SKU to refine"
+    location_code:
+      type: string
+      required: true
+      description: "The location to refine"
+    period:
+      type: string
+      required: true
+      description: "The period to refine, e.g. '2026-12'"
+    instruction:
+      type: string
+      required: true
+      description: "The demand planner's natural-language instruction"
+
+  guardrails:
+    max_iterations: 8
+    timeout_seconds: 90
+
+  observability:
+    langsmith_tracing: true
+    log_inputs: true
+    log_outputs: true
+    log_tool_calls: true

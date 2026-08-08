@@ -111,6 +111,47 @@ done
 curl -s -X POST "http://localhost:8000/api/v1/propguru/deals/{deal_id}/evaluate" \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
 
+# One-time: register + activate the E902AI demand-forecast AI pipeline (design doc
+# §13 Phase 3). Without this, POST /api/v1/e902ai/forecast-runs/{id}/execute 404s
+# ("Agent not found") — only the supervisor needs this, its 4 workers are invoked
+# internally by the graph and bypass the DB activation check entirely.
+curl -s -X POST http://localhost:8000/api/v1/agents/register \
+  -H "X-API-Key: dev-secret-key-change-in-prod" -H "Content-Type: application/json" \
+  -d '{"config_name": "e902ai-demand-forecast-supervisor"}'
+curl -s -X PATCH http://localhost:8000/api/v1/agents/e902ai-demand-forecast-supervisor/activate \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
+# One-time: register + activate the E902AI forecast-line refiner (design doc §13 Phase 4)
+# — a standalone leaf agent, not a supervisor worker, so it needs this even though the
+# supervisor above already went through the same step. Without this, the "💬 Refine
+# with AI" action on /e902ai/review 404s ("Agent not found").
+curl -s -X POST http://localhost:8000/api/v1/agents/register \
+  -H "X-API-Key: dev-secret-key-change-in-prod" -H "Content-Type: application/json" \
+  -d '{"config_name": "e902ai-forecast-refiner"}'
+curl -s -X PATCH http://localhost:8000/api/v1/agents/e902ai-forecast-refiner/activate \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
+# E902AI: generate a Phase 2 statistical baseline, then trigger the Phase 3 AI
+# adjustment pipeline (seasonality/promotion adjustment, review-by-exception
+# classification, batched HITL proposal at /approvals — see
+# docs/e902ai-demand-forecasting-design.md §7/§13)
+curl -s -X POST http://localhost:8000/api/v1/e902ai/forecast-runs \
+  -H "X-API-Key: dev-secret-key-change-in-prod" -H "Content-Type: application/json" \
+  -d '{"client_company_id": "<uuid>", "horizon_periods": 6}' | python3 -m json.tool
+curl -s -X POST "http://localhost:8000/api/v1/e902ai/forecast-runs/{forecast_run_id}/execute" \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
+# E902AI: reset — default wipes ONLY forecast/review state (forecast runs/lines/
+# accuracy), leaving client companies, users, and the synced ERP/CRM mirror
+# untouched, so you can immediately re-generate a forecast with no re-seeding.
+# Pass ?full=true for a complete wipe (companies, users, holiday calendar, and the
+# entire e902ai_integration mirror too) — this is what the Master Data page's
+# "Reset E902AI Demo Data" button actually calls.
+curl -s -X POST "http://localhost:8000/api/v1/e902ai/simulation/reset" \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+curl -s -X POST "http://localhost:8000/api/v1/e902ai/simulation/reset?full=true" \
+  -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool
+
 # List deals
 curl -s http://localhost:8000/api/v1/propguru/deals \
   -H "X-API-Key: dev-secret-key-change-in-prod" | python3 -m json.tool

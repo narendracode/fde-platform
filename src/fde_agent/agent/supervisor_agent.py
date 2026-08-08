@@ -707,6 +707,134 @@ def _make_verifier_node(
     return verifier_node
 
 
+def _make_e902ai_verifier_node(verification_worker: str, max_retries: int):
+    """Return a LangGraph node function that runs the E902AI demand-
+    forecast code grader (design doc §7.4/§13 Phase 3) — a single
+    deterministic check, same shape as Sandhar's verifier (no Phase 2
+    model-grading step, unlike Propguru's), extracting a `forecast_run_id`
+    from the message history instead of Sandhar's shift-scoped `plan_date`.
+    """
+    from fde_agent.agent.e902ai_verifier import (
+        dismiss_stale_action,
+        extract_action_id,
+        extract_forecast_run_id,
+        run_e902ai_code_grader,
+        save_grader_result,
+    )
+    from fde_agent.config.settings import settings as _settings
+
+    def verifier_node(state: SupervisorState) -> dict[str, Any]:
+        retries = state.get("verification_retries", 0)
+        messages = state.get("messages", [])
+
+        forecast_run_id = extract_forecast_run_id(messages)
+        if not forecast_run_id:
+            _log.warning(
+                "e902ai verifier: could not extract forecast_run_id from messages — passing through"
+            )
+            return {
+                "grader_verdict": "pass",
+                "grader_flags": [],
+                "messages": [
+                    AIMessage(
+                        content="[Verifier] forecast_run_id not found in message history — skipping checks.",
+                        name="verifier",
+                    )
+                ],
+            }
+
+        action_id = extract_action_id(messages)
+
+        _log.info(
+            "e902ai verifier: code-grading forecast run %s (attempt %d/%d)",
+            forecast_run_id,
+            retries + 1,
+            max_retries + 1,
+        )
+        result = run_e902ai_code_grader(forecast_run_id, _settings.api_base_url, _settings.api_key)
+
+        if result.passed:
+            _log.info("e902ai verifier: PASS — forecast run %s", forecast_run_id)
+            save_grader_result(
+                forecast_run_id, retries, [], _settings.api_base_url, _settings.api_key
+            )
+            return {
+                "grader_verdict": "pass",
+                "grader_flags": [],
+                "verification_retries": 0,
+                "messages": [
+                    AIMessage(
+                        content=f"[Verifier] PASS — forecast run {forecast_run_id} passed all code-grader checks.",
+                        name="verifier",
+                    )
+                ],
+            }
+
+        flag_str = ", ".join(result.flags)
+        save_grader_result(
+            forecast_run_id, retries + 1, result.flags, _settings.api_base_url, _settings.api_key
+        )
+
+        if retries >= max_retries:
+            _log.warning(
+                "e902ai verifier: ESCALATE — forecast run %s failed %d time(s): %s",
+                forecast_run_id,
+                retries + 1,
+                flag_str,
+            )
+            return {
+                "grader_verdict": "escalate",
+                "grader_flags": result.flags,
+                "verification_retries": 0,
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[Verifier] GRADER_FLAGGED — forecast run {forecast_run_id} did not pass "
+                            f"code-grader checks after {retries + 1} attempt(s). Flags: {flag_str}. "
+                            f"Escalating with grader-flag marker rather than blocking the pipeline. "
+                            f"STOP — do NOT call e902ai-forecast-proposer again this run; retrying will "
+                            f"not succeed and only creates duplicate stale proposals. The run is already "
+                            f"escalated with a proposal pending human review at /approvals — call FINISH."
+                        ),
+                        name="verifier",
+                    )
+                ],
+            }
+
+        if action_id:
+            dismiss_stale_action(
+                action_id,
+                f"Code grader rejected (attempt {retries + 1}/{max_retries + 1}): {flag_str}",
+                _settings.api_base_url,
+                _settings.api_key,
+            )
+
+        _log.info(
+            "e902ai verifier: FAIL (retry %d/%d) — forecast run %s: %s",
+            retries + 1,
+            max_retries,
+            forecast_run_id,
+            flag_str,
+        )
+        return {
+            "grader_verdict": "fail",
+            "grader_flags": result.flags,
+            "verification_retries": retries + 1,
+            "messages": [
+                AIMessage(
+                    content=(
+                        f"[Verifier] FAIL (attempt {retries + 1}/{max_retries + 1}) — "
+                        f"forecast run {forecast_run_id} did not pass code-grader checks: {flag_str}."
+                    ),
+                    name="verifier",
+                ),
+                HumanMessage(content=result.feedback),
+            ],
+        }
+
+    return verifier_node
+
+
 def _make_sandhar_final_check_node(max_retries: int):
     """Return a node that checks EVERY originally-requested shift after sandhar-plan-generator.
 
@@ -859,6 +987,41 @@ def _guard_escalated_shifts(inner_node, worker_name: str):
                 }
         return inner_node(state)
 
+
+def _guard_escalated_e902ai_run(inner_node, worker_name: str):
+    """Same hard-backstop pattern as _guard_escalated_shifts, for e902ai's
+    single-scope (one forecast_run_id per pipeline run, not Sandhar's
+    per-shift complexity) case. The verifier's escalate message tells the
+    supervisor to STOP and call FINISH, but that's a separate LLM decision
+    each round and can be ignored — confirmed live during Phase 3
+    development: after a real bug caused escalation, the supervisor kept
+    re-calling e902ai-forecast-proposer for several more rounds, creating
+    duplicate stale AgentActions each time, before max_rounds finally cut
+    it off. This makes a repeat call after escalation a free no-op instead
+    of another real (expensive, doomed) LLM invocation + another duplicate
+    proposal."""
+
+    def guarded(state: SupervisorState) -> dict[str, Any]:
+        if state.get("grader_verdict") == "escalate":
+            _log.warning(
+                "supervisor: blocked repeat call to '%s' — this run already escalated", worker_name
+            )
+            return {
+                "messages": [
+                    AIMessage(
+                        content=(
+                            f"[{worker_name} result] Skipped — this forecast run already escalated "
+                            f"after exhausting retries earlier. Retrying will not succeed and only "
+                            f"creates a duplicate stale proposal. Call FINISH."
+                        ),
+                        name=worker_name,
+                    )
+                ],
+            }
+        return inner_node(state)
+
+    return guarded
+
     return guarded
 
 
@@ -921,6 +1084,12 @@ def build_supervisor_graph(config: AgentConfig):
             and worker_key == verification_worker
         ):
             base_node = _guard_escalated_shifts(base_node, worker_key)
+        elif (
+            verification_enabled
+            and verification_domain == "e902ai"
+            and worker_key == verification_worker
+        ):
+            base_node = _guard_escalated_e902ai_run(base_node, worker_key)
         graph.add_node(worker_key, base_node)
 
     if verification_enabled and verification_worker and verification_worker in workers:
@@ -935,6 +1104,8 @@ def build_supervisor_graph(config: AgentConfig):
         )
         if verification_domain == "sandhar":
             verifier_node_fn = _make_sandhar_verifier_node(verification_worker, max_retries)
+        elif verification_domain == "e902ai":
+            verifier_node_fn = _make_e902ai_verifier_node(verification_worker, max_retries)
         else:
             verifier_node_fn = _make_verifier_node(
                 verification_worker,
